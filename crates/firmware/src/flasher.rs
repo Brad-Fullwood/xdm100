@@ -14,6 +14,15 @@ use xdm100_core::protocol::Firmware;
 
 const REPLY_TIMEOUT: Duration = Duration::from_millis(250);
 const PROGRAM_TIMEOUT: Duration = Duration::from_millis(500);
+/// How often a block is sent again after a refused or missing reply. This is our choice: RØDE UNIFY
+/// gives up at the first one (its block loop ends when the erase or program result is false).
+const BLOCK_RETRIES: u32 = 3;
+/// Time for a late reply to arrive, so that it is thrown away before the block is sent again.
+const RETRY_PAUSE: Duration = Duration::from_millis(100);
+/// UNIFY sends its first command 2.8 s after the mic appears in update mode.
+const BOOTLOADER_SETTLE: Duration = Duration::from_millis(2500);
+/// udev gives the user access to the update mode node shortly after the node appears.
+const PERMISSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct FlashOptions {
@@ -67,6 +76,37 @@ pub struct FlashOutcome {
     pub recovered_from_bootloader: bool,
 }
 
+/// The bootloader refused a command or did not answer. The connection still works, so the command
+/// can be sent again.
+#[derive(Debug)]
+struct NoAck(String);
+
+impl std::fmt::Display for NoAck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NoAck {}
+
+/// The image has more blocks than the bootloader reports.
+#[derive(Debug)]
+pub struct TooLarge {
+    needed: u16,
+    room: u16,
+}
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "This firmware is too large for the microphone. It has {} parts and the microphone \
+             reports room for {}. Nothing was erased",
+            self.needed, self.room
+        )
+    }
+}
+impl std::error::Error for TooLarge {}
+
 fn ask_ack(
     handle: &mut impl DeviceHandle,
     outgoing: &[u8],
@@ -81,17 +121,50 @@ fn ask_ack(
     loop {
         let wait = remaining.min(slice);
         if let Some(report) = handle.read_report(wait)?
-            && let Some(data) = parse_reply(&report, expected_cmd)?
+            && let Some(data) =
+                parse_reply(&report, expected_cmd).map_err(|e| NoAck(e.to_string()))?
         {
             return Ok(data.to_vec());
         }
         if remaining <= wait {
-            bail!(
+            bail!(NoAck(format!(
                 "timed out waiting for '{}' reply from bootloader",
                 expected_cmd as char
-            );
+            )));
         }
         remaining = remaining.saturating_sub(wait);
+    }
+}
+
+/// Erase and program one block. The program report carries no block number, the bootloader writes to
+/// the block it erased last, so a retry starts at the erase.
+fn write_block(
+    handle: &mut impl DeviceHandle,
+    block_idx: u16,
+    program_report: &[u8],
+) -> Result<()> {
+    ask_ack(handle, &cmd_erase(block_idx), CMD_ERASE, REPLY_TIMEOUT)
+        .with_context(|| format!("erase block {block_idx}"))?;
+    ask_ack(handle, program_report, CMD_PROGRAM_ACK, PROGRAM_TIMEOUT)
+        .with_context(|| format!("program block {block_idx}"))?;
+    Ok(())
+}
+
+fn open_bootloader<B: Bus>(
+    bus: &mut B,
+    device: &DeviceInfo,
+    poll_interval: Duration,
+) -> Result<B::Handle> {
+    let mut waited = Duration::ZERO;
+    loop {
+        match bus.open(device) {
+            Err(_) if waited < PERMISSION_TIMEOUT => {
+                let step = poll_interval.max(Duration::from_millis(1));
+                bus.sleep(step);
+                waited += step;
+            }
+            result => return result.context("open XDM-100 bootloader"),
+        }
     }
 }
 
@@ -163,6 +236,7 @@ pub fn flash<B: Bus>(
         ),
     );
 
+    bus.check_ready(image)?;
     let devices = bus.enumerate()?;
     let bootloader_dev = devices.iter().find(|d| d.pid == BOOTLOADER_PID).cloned();
     let app_dev = devices.iter().find(|d| d.pid == APP_PID).cloned();
@@ -212,25 +286,26 @@ pub fn flash<B: Bus>(
             bail!("no XDM-100 found in normal mode (19f7:0033) or bootloader mode (19f7:0034)");
         };
 
+    bus.sleep(BOOTLOADER_SETTLE);
     emit(
         Stage::QueryingBootloader,
         0,
         0,
         "Querying bootloader info".into(),
     );
-    let mut handle = bus.open(&boot_dev).context("open XDM-100 bootloader")?;
+    let mut handle = open_bootloader(bus, &boot_dev, options.poll_interval)?;
     let info_data = ask_ack(&mut handle, &cmd_info(), CMD_INFO, REPLY_TIMEOUT)
         .context("query bootloader info ('I')")?;
     let bl_info: BootloaderInfo = parse_info(&info_data)?;
 
     let block_size = bl_info.block_size as usize;
     let total_blocks = image.block_count(block_size)?;
-    if bl_info.max_blocks > 0 {
-        ensure!(
-            total_blocks <= bl_info.max_blocks,
-            "firmware needs {total_blocks} blocks of {block_size} bytes, bootloader holds {}",
-            bl_info.max_blocks
-        );
+    // UNIFY ignores this field. Stopping here is our choice, while the old firmware is still whole.
+    if bl_info.max_blocks > 0 && total_blocks > bl_info.max_blocks {
+        bail!(TooLarge {
+            needed: total_blocks,
+            room: bl_info.max_blocks,
+        });
     }
     let report3_len = if boot_dev.report3_payload_len > 0 {
         ensure!(
@@ -248,19 +323,18 @@ pub fn flash<B: Bus>(
             Stage::Flashing,
             block_idx,
             total_blocks,
-            format!("Writing block {} / {total_blocks}", block_idx + 1),
+            format!("Writing part {} of {total_blocks}", block_idx + 1),
         );
-        ask_ack(&mut handle, &cmd_erase(block_idx), CMD_ERASE, REPLY_TIMEOUT)
-            .with_context(|| format!("erase block {block_idx}"))?;
         let block_data = image.block(block_idx, block_size);
         let program_report = cmd_program(&block_data, report3_len)?;
-        ask_ack(
-            &mut handle,
-            &program_report,
-            CMD_PROGRAM_ACK,
-            PROGRAM_TIMEOUT,
-        )
-        .with_context(|| format!("program block {block_idx}"))?;
+        let mut retries = 0;
+        while let Err(error) = write_block(&mut handle, block_idx, &program_report) {
+            if retries == BLOCK_RETRIES || !error.is::<NoAck>() {
+                return Err(error);
+            }
+            retries += 1;
+            bus.sleep(RETRY_PAUSE);
+        }
     }
 
     emit(
@@ -269,9 +343,9 @@ pub fn flash<B: Bus>(
         total_blocks,
         "Rebooting XDM-100 into new firmware".into(),
     );
-    handle
-        .write_report(&cmd_reboot())
-        .context("send reboot-to-application command")?;
+    // The mic can leave USB before it has confirmed this command, which looks like a failed write.
+    // Whether the restart worked is decided below by the version the mic comes back with.
+    let _ = handle.write_report(&cmd_reboot());
     drop(handle);
 
     emit(

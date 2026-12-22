@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 use xdm100_core::protocol::Firmware;
 
-const MIN_IMAGE_BYTES: usize = 0x40;
+pub(crate) const MIN_IMAGE_BYTES: usize = 0x40;
 const MAX_IMAGE_BYTES: usize = 256 * 1024;
 const SRAM_START: u32 = 0x2000_0000;
 const SRAM_END: u32 = 0x2008_0000;
@@ -28,6 +28,41 @@ pub struct ImageSummary {
 pub struct FirmwareImage {
     bytes: Vec<u8>,
     pub summary: ImageSummary,
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Check the first 64 bytes of an image. Returns the version, stack pointer and reset vector.
+pub(crate) fn read_header(bytes: &[u8]) -> Result<(Firmware, u32, u32)> {
+    ensure!(
+        bytes.len() >= MIN_IMAGE_BYTES,
+        "firmware header is too short"
+    );
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let initial_sp = word(0);
+    let reset_handler = word(4);
+    ensure!(
+        (SRAM_START..=SRAM_END).contains(&initial_sp) && initial_sp.is_multiple_of(4),
+        "invalid Cortex-M initial stack pointer 0x{initial_sp:08x}"
+    );
+    ensure!(
+        (APP_FLASH_START..APP_FLASH_END).contains(&reset_handler) && (reset_handler & 1) == 1,
+        "invalid Cortex-M reset vector 0x{reset_handler:08x} (expected Thumb address >= 0x08004000)"
+    );
+    let ver_word = word(VERSION_OFFSET);
+    let version = Firmware((ver_word & 0xffff) as u16);
+    let magic = (ver_word >> 16) as u16;
+    ensure!(
+        magic == VERSION_MAGIC,
+        "unexpected header marker 0x{magic:04x} at offset 0x22 (expected 0x{VERSION_MAGIC:04x})"
+    );
+    ensure!(version.0 != 0, "firmware version word at 0x20 is zero");
+    Ok((version, initial_sp, reset_handler))
 }
 
 impl FirmwareImage {
@@ -53,34 +88,17 @@ impl FirmwareImage {
             bytes.len()
         );
 
-        let initial_sp = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-        let reset_handler = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        ensure!(
-            (SRAM_START..=SRAM_END).contains(&initial_sp) && initial_sp % 4 == 0,
-            "invalid Cortex-M initial stack pointer 0x{initial_sp:08x}"
-        );
-        ensure!(
-            (APP_FLASH_START..APP_FLASH_END).contains(&reset_handler) && (reset_handler & 1) == 1,
-            "invalid Cortex-M reset vector 0x{reset_handler:08x} (expected Thumb address >= 0x08004000)"
-        );
+        let (version, initial_sp, reset_handler) = read_header(&bytes)?;
 
-        let ver_word =
-            u32::from_le_bytes(bytes[VERSION_OFFSET..VERSION_OFFSET + 4].try_into().unwrap());
-        let version = Firmware((ver_word & 0xffff) as u16);
-        let magic = (ver_word >> 16) as u16;
+        let (body, trailer) = bytes.split_at(bytes.len() - 4);
+        let trailer = u32::from_le_bytes(trailer.try_into().unwrap());
+        let crc = crc32fast::hash(body);
         ensure!(
-            magic == VERSION_MAGIC,
-            "unexpected header marker 0x{magic:04x} at offset 0x22 (expected 0x{VERSION_MAGIC:04x})"
+            crc == trailer,
+            "firmware is damaged or has the wrong length: its last 4 bytes are 0x{trailer:08x}, \
+             the CRC-32 of the rest is 0x{crc:08x}"
         );
-        ensure!(version.0 != 0, "firmware version word at 0x20 is zero");
-
-        let trailer = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
-        let digest = Sha256::digest(&bytes);
-        let mut sha256 = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write;
-            let _ = write!(&mut sha256, "{b:02x}");
-        }
+        let sha256 = sha256_hex(&bytes);
 
         let summary = ImageSummary {
             size: bytes.len(),

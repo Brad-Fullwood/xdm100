@@ -7,7 +7,15 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-rustix.workspace = true
+cab = "0.6"
+cfb = "0.17"
+crc32fast = "1.5"
+libc = "0.2"
+rustix = { workspace = true, features = ["process"] }
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
+tempfile = "3"
+ureq = "3.6"
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 xdm100-core.workspace = true

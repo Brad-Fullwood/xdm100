@@ -18,6 +18,9 @@ use std::{
 };
 use xdm100_core::protocol::Firmware;
 
+/// The length of the 1.1.0 image. UNIFY writes nothing after it, so the simulated mic refuses to.
+pub const APP_BYTES: usize = 37_888;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
     App,
@@ -37,6 +40,13 @@ pub enum Fault {
     StallBootloaderReenum,
     StallAppReenum,
     ZeroBlockSize,
+    /// Refuse an erase or program of `block`, or lose its reply, `times` times and then recover.
+    Passing {
+        cmd: u8,
+        block: u16,
+        times: u8,
+        lost: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +99,22 @@ impl SimInner {
 
     fn has_fault(&self, target: &Fault) -> bool {
         self.faults.iter().any(|f| f == target)
+    }
+
+    /// Uses up one `Passing` fault. Returns whether the reply is lost.
+    fn take_passing(&mut self, wanted_cmd: u8, wanted_block: u16) -> Option<bool> {
+        self.faults.iter_mut().find_map(|f| match f {
+            Fault::Passing {
+                cmd,
+                block,
+                times,
+                lost,
+            } if *cmd == wanted_cmd && *block == wanted_block && *times > 0 => {
+                *times -= 1;
+                Some(*lost)
+            }
+            _ => None,
+        })
     }
 
     fn try_boot_flash(&mut self) -> bool {
@@ -262,10 +288,17 @@ impl DeviceHandle for SimHandle {
                             inner.mode = Mode::Disconnected;
                             bail!("simulated USB disconnect during erase of block {block}");
                         }
+                        let passing = inner.take_passing(CMD_ERASE, block);
+                        if passing == Some(true) {
+                            return Ok(());
+                        }
                         let mut reply = vec![0u8; 10];
                         reply[0] = REPORT_IN;
                         reply[1] = CMD_ERASE;
-                        if inner.has_fault(&Fault::RefuseErase(block)) || block >= inner.max_blocks
+                        if passing.is_some()
+                            || inner.has_fault(&Fault::RefuseErase(block))
+                            || block >= inner.max_blocks
+                            || block as usize * inner.block_size as usize >= APP_BYTES
                         {
                             reply[2] = b'N';
                         } else {
@@ -307,13 +340,23 @@ impl DeviceHandle for SimHandle {
                     inner.mode = Mode::Disconnected;
                     bail!("simulated USB disconnect during program of block {b}");
                 }
+                let passing = block.and_then(|b| inner.take_passing(CMD_PROGRAM_ACK, b));
+                if passing == Some(true) {
+                    return Ok(());
+                }
                 let mut reply = vec![0u8; 10];
                 reply[0] = REPORT_IN;
                 reply[1] = CMD_PROGRAM_ACK;
                 let bs = inner.block_size as usize;
                 match block {
                     Some(b)
-                        if !inner.has_fault(&Fault::RefuseProgram(b)) && report.len() > bs =>
+                        if passing.is_none()
+                            && !inner.has_fault(&Fault::RefuseProgram(b))
+                            && report.len() > bs
+                            && report[1..1 + bs]
+                                .iter()
+                                .skip(APP_BYTES.saturating_sub(b as usize * bs))
+                                .all(|&byte| byte == 0xff) =>
                     {
                         let start = b as usize * bs;
                         inner.flash[start..start + bs].copy_from_slice(&report[1..1 + bs]);
@@ -373,6 +416,49 @@ impl Bus for SimulatedXdm100 {
     }
 }
 
+/// The simulated mic at about the speed of a real one, for trying out the update window.
+/// A 37 part update takes about 10 seconds.
+pub struct PacedXdm100(pub SimulatedXdm100);
+
+pub struct PacedHandle(SimHandle);
+
+impl DeviceHandle for PacedHandle {
+    fn info(&self) -> &DeviceInfo {
+        self.0.info()
+    }
+
+    fn write_report(&mut self, report: &[u8]) -> Result<()> {
+        if report.first() == Some(&REPORT_DATA) {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        self.0.write_report(report)
+    }
+
+    fn read_report(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
+        self.0.read_report(timeout)
+    }
+}
+
+impl Bus for PacedXdm100 {
+    type Handle = PacedHandle;
+
+    fn enumerate(&mut self) -> Result<Vec<DeviceInfo>> {
+        self.0.enumerate()
+    }
+
+    fn open(&mut self, info: &DeviceInfo) -> Result<Self::Handle> {
+        std::thread::sleep(Duration::from_millis(400));
+        self.0.open(info).map(PacedHandle)
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        // The short sleeps are polls, and the simulated mic restarts after two of them.
+        let short = duration < Duration::from_secs(1);
+        std::thread::sleep(if short { duration * 4 } else { duration });
+        self.0.sleep(duration);
+    }
+}
+
 /// Build a synthetic valid XDM-100 firmware image for unit testing (no proprietary firmware bytes).
 pub fn synthetic_image(version: Firmware, size: usize) -> FirmwareImage {
     assert!(size >= 0x40 && size.is_multiple_of(4));
@@ -385,5 +471,7 @@ pub fn synthetic_image(version: Firmware, size: usize) -> FirmwareImage {
     for (i, b) in bytes[0x40..size - 4].iter_mut().enumerate() {
         *b = ((i * 37 + 13) & 0xff) as u8;
     }
+    let crc = crc32fast::hash(&bytes[..size - 4]);
+    bytes[size - 4..].copy_from_slice(&crc.to_le_bytes());
     FirmwareImage::parse(bytes).expect("synthetic image is valid")
 }

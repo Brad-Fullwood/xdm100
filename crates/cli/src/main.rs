@@ -20,6 +20,7 @@ use xdm100_firmware::{
     image::FirmwareImage,
     simulator::{Fault, SimulatedXdm100},
     transport::HidrawBus,
+    update,
 };
 
 const USAGE: &str = "usage: xdm100d <command>
@@ -41,7 +42,12 @@ const USAGE: &str = "usage: xdm100d <command>
   export <src.wav> <out> <spotify|apple|youtube|soundcloud|twitch|broadcast> [wav24|wav16|flac|mp3]
   firmware inspect <image.bin>      validate a firmware image and print its version and SHA-256
   firmware simulate <image.bin>     run full simulated upgrade + fault-recovery verification (no hardware touched)
-  firmware flash <image.bin> --confirm-sha256 <hex> [--allow-reinstall] [--allow-downgrade]";
+  firmware flash <image.bin> --confirm-sha256 <hex> [--allow-reinstall] [--allow-downgrade]
+  firmware check [--json]           check that the mic and this computer are ready for an update
+  firmware fetch [--json]           download the latest tested firmware from RØDE
+  firmware install-rules [--json]   allow this user to update the mic (asks for a password)
+  firmware update --yes [--json]    download and install the latest tested firmware
+  firmware update --simulate [--json]  show the same steps on a simulated mic";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -142,8 +148,34 @@ fn main() -> Result<()> {
         }
         ["firmware", "simulate", path] => simulate_firmware(&PathBuf::from(path)),
         ["firmware", "flash", path, rest @ ..] => flash_firmware(&PathBuf::from(path), rest),
+        ["firmware", command, flags @ ..] => firmware_command(command, flags),
         _ => bail!("{USAGE}"),
     }
+}
+
+/// The commands the window runs. They print their own errors, so a failure only sets the exit code.
+fn firmware_command(command: &str, flags: &[&str]) -> Result<()> {
+    let allowed: &[&str] = match command {
+        "check" | "fetch" | "install-rules" => &["--json"],
+        "update" | "update-worker" => &["--json", "--simulate", "--yes"],
+        _ => bail!("{USAGE}"),
+    };
+    if let Some(unknown) = flags.iter().find(|f| !allowed.contains(f)) {
+        bail!("unknown flag '{unknown}'");
+    }
+    let has = |flag| flags.contains(&flag);
+    let (json, simulate, yes) = (has("--json"), has("--simulate"), has("--yes"));
+    let code = match command {
+        "check" => {
+            update::check(json);
+            0
+        }
+        "fetch" => i32::from(!update::fetch(json)),
+        "install-rules" => i32::from(!update::install_rules(json)),
+        "update" => i32::from(!update::run(json, simulate, yes)),
+        _ => update::worker(json, simulate, yes),
+    };
+    std::process::exit(code)
 }
 
 fn simulate_firmware(path: &Path) -> Result<()> {
@@ -315,5 +347,85 @@ fn meters() -> Result<()> {
         if let Event::Meters(meters) = client.wait()? {
             println!("{:.1}", 20.0 * meters.output.max(1e-6).log10());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader},
+        path::PathBuf,
+        process::{Child, Command, Stdio},
+    };
+
+    /// Start `firmware update --simulate`. Cargo does not build the program itself for a unit test, so
+    /// this does.
+    fn simulated_update() -> Child {
+        let mut build = Command::new(env!("CARGO"));
+        build.args(["build", "-q", "-p", "xdm100d", "--message-format=json"]);
+        if !cfg!(debug_assertions) {
+            build.arg("--release");
+        }
+        let built = build.stderr(Stdio::inherit()).output().unwrap();
+        assert!(built.status.success());
+        let program = String::from_utf8(built.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|message| Some(message["executable"].as_str()?.to_owned()))
+            .expect("cargo names the program it built");
+        Command::new(program)
+            .args(["firmware", "update", "--json", "--simulate"])
+            .env("XDG_CACHE_HOME", "/nonexistent")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// `pid` and every process below it.
+    fn family(pid: u32) -> Vec<u32> {
+        let mut all = vec![pid];
+        let mut next = 0;
+        while next < all.len() {
+            let children = PathBuf::from(format!("/proc/{0}/task/{0}/children", all[next]));
+            let text = std::fs::read_to_string(children).unwrap_or_default();
+            all.extend(text.split_whitespace().map(|p| p.parse::<u32>().unwrap()));
+            next += 1;
+        }
+        all
+    }
+
+    #[test]
+    fn an_update_finishes_after_its_reader_has_gone() {
+        let mut update = simulated_update();
+        let mut first = String::new();
+        BufReader::new(update.stdout.take().unwrap())
+            .read_line(&mut first)
+            .unwrap();
+        assert!(first.starts_with("{\"stage\":\"download\""), "{first}");
+        drop(update.stderr.take());
+        // 0 only when the worker reached its last line.
+        assert_eq!(update.wait().unwrap().code(), Some(0));
+    }
+
+    #[test]
+    fn an_update_finishes_when_it_is_told_to_stop_while_writing() {
+        let mut update = simulated_update();
+        let mut lines = BufReader::new(update.stdout.take().unwrap()).lines();
+        assert!(lines.any(|l| l.unwrap().contains("Writing part 3 of 37")));
+        let pids = family(update.id());
+        assert!(pids.len() > 1, "the worker is a process of its own");
+        for signal in ["-HUP", "-INT", "-TERM"] {
+            let pids = pids.iter().map(u32::to_string);
+            assert!(Command::new("kill").arg(signal).args(pids).status().unwrap().success());
+        }
+        let rest: Vec<String> = lines.map(Result::unwrap).collect();
+        assert!(rest.iter().any(|l| l.contains("Writing part 37 of 37")));
+        let last: serde_json::Value = serde_json::from_str(rest.last().unwrap()).unwrap();
+        assert_eq!(last["done"], true);
+        assert_eq!(last["error"], serde_json::Value::Null);
+        assert_eq!(last["percent"], 100);
+        assert_eq!(update.wait().unwrap().code(), Some(0));
     }
 }
