@@ -3,6 +3,7 @@ use crate::{
     app::{MicApp, Page},
     controls::{Look, button, duration, icon, lamp, tip, title},
     theme,
+    voice::Pedal,
 };
 use gpui::{
     Bounds, Context, Div, FontWeight, Hsla, Role, SharedString, Toggled, canvas, div, fill, point,
@@ -211,7 +212,7 @@ pub fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         .child(div().h(px(4.)).w_full().bg(page_colour(app.page)))
 }
 
-/// Anything that went wrong.
+/// Anything that went wrong or is easy to forget.
 pub fn notices(app: &MicApp, cx: &mut Context<MicApp>) -> Vec<Div> {
     let mut shown = Vec::new();
     let bar = |text: String| {
@@ -229,6 +230,28 @@ pub fn notices(app: &MicApp, cx: &mut Context<MicApp>) -> Vec<Div> {
     };
     if let Some(error) = &app.state.error {
         shown.push(bar(error.clone()));
+    }
+    let pedals: Vec<_> = Pedal::ALL
+        .into_iter()
+        .filter(|p| p.is_on(&app.mixer.voice))
+        .map(Pedal::label)
+        .collect();
+    if !pedals.is_empty() {
+        let text = format!("Everyone hears you with: {}", pedals.join(", "));
+        shown.push(bar(text).child(button(
+            "effects-off",
+            Some("x"),
+            "Turn off voice effects",
+            Look::Ink,
+            cx,
+            |app, _, cx| {
+                app.edit_voice(false, cx, |voice| {
+                    for pedal in Pedal::ALL {
+                        pedal.set_on(voice, false);
+                    }
+                })
+            },
+        )));
     }
     if let Some(problem) = &app.problem {
         shown.push(bar(problem.clone()).child(button(

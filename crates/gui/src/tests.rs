@@ -1,6 +1,6 @@
 //! Drives the window with a pretend mouse and keyboard, and checks what it asks the service for.
 use crate::{
-    app::{Confirm, MicApp, Page},
+    app::{Confirm, MicApp, Page, Stage},
     controls::Control,
     voice::VoiceParam,
     workers::{
@@ -18,6 +18,7 @@ use xdm100_core::{
     protocol::{Effect, Firmware},
     recording::RecordingEntry,
     settings::{Param, Settings},
+    studio::Studio,
 };
 
 struct Sent {
@@ -46,7 +47,7 @@ fn open(
         app.presets.clear();
         app
     });
-    cx.simulate_resize(size(px(1280.), px(2400.)));
+    cx.simulate_resize(size(px(1280.), px(3600.)));
     app.update(cx, |app, cx| {
         app.receive(Update::Connected(true), cx);
         let state = State {
@@ -81,6 +82,14 @@ fn centre(cx: &mut VisualTestContext, id: &str) -> Point<Pixels> {
 fn click(cx: &mut VisualTestContext, id: &str) {
     let at = centre(cx, id);
     cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn show(app: &Entity<MicApp>, cx: &mut VisualTestContext, stage: Stage) {
+    app.update(cx, |app, cx| {
+        app.stage = stage;
+        cx.notify();
+    });
     cx.run_until_parked();
 }
 
@@ -125,6 +134,9 @@ fn every_page_draws_at_every_size(cx: &mut TestAppContext) {
     let (app, _, cx) = open(cx, OLD, Page::Mic);
     for (width, height) in [(1280., 1648.), (1160., 860.), (760., 540.)] {
         cx.simulate_resize(size(px(width), px(height)));
+        for stage in [Stage::Studio, Stage::Effects, Stage::Apps, Stage::Mic] {
+            show(&app, cx, stage);
+        }
         for page in Page::ALL {
             app.update(cx, |app, cx| app.open_page(page, cx));
             cx.run_until_parked();
@@ -229,7 +241,8 @@ fn a_sound_can_be_saved_and_used_again(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn pedals_change_the_mixers_voice(cx: &mut TestAppContext) {
-    let (_, sent, cx) = open(cx, OLD, Page::Mic);
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    show(&app, cx, Stage::Effects);
     click(cx, "pedal-reverb");
     let before = last_mixer(&sent).voice.reverb.expect("reverb on").mix;
     drag(cx, Control::Voice(VoiceParam::ReverbMix), 60.0, Modifiers::default());
@@ -478,6 +491,7 @@ fn an_app_is_given_the_voice_effects(cx: &mut TestAppContext) {
         let (app, sent, cx) = open(cx, OLD, page);
         app.update(cx, |app, cx| {
             let mut state = app.state.clone();
+            state.mixer.enabled = true;
             state.listeners = vec![Listener {
                 id: 155,
                 name: "Brave".into(),
@@ -486,6 +500,7 @@ fn an_app_is_given_the_voice_effects(cx: &mut TestAppContext) {
             app.receive(Update::Service(Event::State(state)), cx);
         });
         cx.run_until_parked();
+        show(&app, cx, Stage::Apps);
         click(cx, "listener-155-1");
         click(cx, "listener-155-0");
         assert_eq!(
@@ -601,4 +616,96 @@ fn mute_and_record_are_on_every_page(cx: &mut TestAppContext) {
             }
         ]
     );
+}
+
+fn last_studio(sent: &Sent) -> Studio {
+    let sets = sent.service.try_iter().filter_map(|r| match r {
+        Request::SetStudio(studio) => Some(studio),
+        _ => None,
+    });
+    sets.last().expect("a SetStudio request")
+}
+
+#[gpui::test]
+fn switching_one_studio_module_on_is_heard_and_brings_no_other(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    show(&app, cx, Stage::Studio);
+    app.update(cx, |app, _| app.studio.clean.on = true);
+    click(cx, "deess");
+    let studio = last_studio(&sent);
+    assert!(studio.on && studio.deess.on && !studio.clean.on && !studio.eq.on);
+    click(cx, "clean");
+    let studio = last_studio(&sent);
+    assert!(studio.deess.on && studio.clean.on);
+    click(cx, "studio");
+    let studio = last_studio(&sent);
+    assert!(!studio.on && studio.deess.on && studio.clean.on, "the modules wait for the main switch");
+}
+
+#[gpui::test]
+fn the_main_switch_never_does_nothing(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    show(&app, cx, Stage::Studio);
+    click(cx, "studio");
+    assert!(last_studio(&sent).is_active());
+}
+
+#[gpui::test]
+fn a_point_of_the_equaliser_follows_the_mouse(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    show(&app, cx, Stage::Studio);
+    let from = centre(cx, "band-3");
+    let plot = cx.debug_bounds("equaliser-plot").unwrap();
+    let to = point(from.x + plot.size.width * 0.1, plot.top() + plot.size.height * 0.25);
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    for step in 1..=5 {
+        let part = step as f32 / 5.0;
+        let at = point(from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part);
+        cx.simulate_mouse_move(at, MouseButton::Left, Modifiers::default());
+    }
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let studio = last_studio(&sent);
+    assert!(studio.is_active() && studio.eq.on);
+    let band = studio.eq.bands[3];
+    assert!((band.gain - 6.0).abs() < 0.2, "{} dB", band.gain);
+    // A tenth of the screen is a tenth of the way from 40 Hz to 16 kHz.
+    assert!((band.freq / 3500.0 / 400f64.powf(0.1) - 1.0).abs() < 0.03, "{} Hz", band.freq);
+    assert!((centre(cx, "band-3").y - to.y).abs() < px(2.));
+    app.update(cx, |app, _| assert_eq!(app.band, 3));
+    drag(cx, Control::BandGain(3), -100., Modifiers::default());
+    assert!((last_studio(&sent).eq.bands[3].gain + 6.0).abs() < 0.3);
+}
+
+#[gpui::test]
+fn spectra_are_asked_for_only_while_they_show(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    for (page, wanted) in [(Page::Pads, false), (Page::Mic, true)] {
+        app.update(cx, |app, cx| app.open_page(page, cx));
+        assert!(requests(&sent).contains(&Request::Spectrum(wanted)));
+    }
+}
+
+#[gpui::test]
+fn voice_effects_are_announced_and_turned_off_from_any_page(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    show(&app, cx, Stage::Effects);
+    assert!(!on_screen(cx, "effects-off"));
+    click(cx, "pedal-robot");
+    app.update(cx, |app, cx| app.open_page(Page::Recordings, cx));
+    cx.run_until_parked();
+    click(cx, "effects-off");
+    assert!(last_mixer(&sent).voice.robot.is_none());
+    assert!(!on_screen(cx, "effects-off"));
+}
+
+#[gpui::test]
+fn each_stop_on_the_voices_path_opens(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Mic);
+    for (stop, inside) in [("stage-1", "eq"), ("stage-2", "pedal-echo"), ("stage-0", "gate")] {
+        click(cx, stop);
+        assert!(on_screen(cx, inside), "{inside}");
+    }
+    click(cx, "stage-3");
+    app.update(cx, |app, _| assert_eq!(app.stage, Stage::Apps));
 }

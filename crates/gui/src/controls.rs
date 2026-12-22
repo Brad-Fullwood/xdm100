@@ -2,6 +2,7 @@
 //! menus.
 use crate::{
     app::MicApp,
+    studio_view::Module,
     theme,
     voice::VoiceParam,
 };
@@ -17,6 +18,7 @@ use xdm100_core::{
     gain,
     mixer::{FADER, Mix},
     settings::{MONITOR_LEVEL, Param, Spec},
+    studio::{AMOUNT, EQ_FREQ, EQ_GAIN, EQ_Q, Eq},
 };
 
 /// Everything with a dial or a fader.
@@ -25,6 +27,12 @@ pub enum Control {
     Gain,
     MonitorLevel,
     Param(Param),
+    /// The dial of a studio sound module.
+    Studio(Module),
+    /// A point of the equaliser.
+    BandGain(usize),
+    BandFreq(usize),
+    BandWidth(usize),
     /// The mixer's voice effects.
     Voice(VoiceParam),
     /// The selected pad's voice effects.
@@ -64,6 +72,10 @@ impl Control {
             ),
             Self::MonitorLevel => MONITOR_LEVEL,
             Self::Param(param) => param.spec(),
+            Self::Studio(_) => AMOUNT,
+            Self::BandGain(i) => Spec { default: Eq::default().bands[i].gain, ..EQ_GAIN },
+            Self::BandFreq(i) => Spec { default: Eq::default().bands[i].freq, ..EQ_FREQ },
+            Self::BandWidth(i) => Spec { label: "Focus", default: Eq::default().bands[i].q, ..EQ_Q },
             Self::Voice(param) | Self::PadVoice(param) => param.spec(),
             Self::Trim(_) => linear("Gain", "dB", -24.0, 60.0, 0.0),
             Self::Fader(_) => FADER,
@@ -109,6 +121,18 @@ impl Control {
                 BigBottomDrive => "How much warmth is added.",
                 BigBottomTune => "The pitch of the warmth. Lower is deeper.",
             },
+            Self::Studio(Module::Clean) => {
+                "How much of the noise goes. At 100% a very noisy room can make your voice sound \
+                 thin, so use what you need."
+            }
+            Self::Studio(Module::Deess) => "How much a sharp S is turned down.",
+            Self::Studio(Module::Steady) => {
+                "How closely your loudness is held. Lower keeps more of the difference between \
+                 quiet and loud."
+            }
+            Self::BandGain(_) => "More or less of this part of your voice.",
+            Self::BandFreq(_) => "Which part of your voice this point changes. Higher is brighter.",
+            Self::BandWidth(_) => "How narrow the change is. Higher touches fewer notes around it.",
             Self::Voice(param) | Self::PadVoice(param) => param.about(),
             Self::Trim(_) => "Makes this mic louder or quieter before its fader.",
             Self::Fader(_) => "How loud this is in the mix shown above. 0 dB leaves it as it is.",
@@ -139,6 +163,7 @@ pub fn format(spec: &Spec, value: f64) -> String {
     match spec.unit {
         "Hz" if value >= 1000.0 => format!("{:.1} kHz", value / 1000.0),
         "Hz" => format!("{value:.0} Hz"),
+        "" => format!("{value:.1}"),
         ":1" => format!("{value:.1}:1"),
         "%" => format!("{value:.0}%"),
         "s" => format!("{value:.1} s"),
@@ -385,7 +410,7 @@ pub fn dial(
     let spec = control.spec();
     // With nothing to control it rests at its default, dimmed.
     let position = Some(spec.position(value.unwrap_or(spec.default)) as f32);
-    let from = if spec.unit == "st" { 0.5 } else { 0.0 };
+    let from = if spec.min == -spec.max { 0.5 } else { 0.0 };
     adjustable(control, value, 200.0, cx)
         .flex()
         .flex_col()
@@ -543,6 +568,21 @@ pub fn led_row(level: f32, held: f32) -> Div {
 
 /// How far a stage turns the sound down, in dB, on a needle meter.
 pub fn needle(reduction: f32) -> Div {
+    gauge(
+        [0.0f32, 3.0, 6.0, 10.0, 15.0, 20.0].map(|db| (db / 20.0, db >= 10.0)),
+        reduction / 20.0,
+        -50.0,
+        -80.0,
+    )
+}
+
+/// How far a stage turns the sound up or down, in dB, on a needle meter that rests in the middle.
+pub fn swing(change: f32) -> Div {
+    gauge([-12.0f32, -6.0, 0.0, 6.0, 12.0].map(|db| (0.5 + db / 24.0, false)), 0.5 + change / 24.0, -130.0, 80.0)
+}
+
+/// Marks and the needle from 0 to 1 along an arc in degrees. A mark can be red.
+fn gauge<const N: usize>(marks: [(f32, bool); N], reading: f32, start: f32, sweep: f32) -> Div {
     div().rounded_md().overflow_hidden().child(
         canvas(|_, _, _| (), move |area, (), window, _| {
             window.paint_quad(quad(
@@ -559,20 +599,19 @@ pub fn needle(reduction: f32) -> Div {
             ));
             let pivot = point(area.center().x, area.bottom() + px(14.));
             let reach = f32::from(area.size.height);
-            let at = |db: f32| (-50.0 - 80.0 * (db / 20.0).clamp(0.0, 1.0)) * PI / 180.0;
-            for db in [0.0f32, 3.0, 6.0, 10.0, 15.0, 20.0] {
-                let colour = if db >= 10.0 { theme::red() } else { theme::ink() };
+            let at = |part: f32| (start + sweep * part.clamp(0.0, 1.0)) * PI / 180.0;
+            for (mark, hot) in marks {
                 line(
-                    around(pivot, reach - 6.0, at(db)),
-                    around(pivot, reach + 1.0, at(db)),
+                    around(pivot, reach - 6.0, at(mark)),
+                    around(pivot, reach + 1.0, at(mark)),
                     1.6,
-                    colour,
+                    if hot { theme::red() } else { theme::ink() },
                     window,
                 );
             }
             line(
-                around(pivot, 17.0, at(reduction)),
-                around(pivot, reach - 2.0, at(reduction)),
+                around(pivot, 17.0, at(reading)),
+                around(pivot, reach - 2.0, at(reading)),
                 1.8,
                 theme::ink(),
                 window,
@@ -1029,6 +1068,25 @@ pub fn plate(colour: Hsla) -> Div {
             .absolute()
             .inset_0(),
         )
+}
+
+/// A module in the rack.
+pub fn face(colour: Hsla) -> Div {
+    plate(colour)
+        .flex_1()
+        .min_w(px(330.))
+        .px(px(24.))
+        .py(px(18.))
+        .gap_3()
+}
+
+/// What a module does, on its plate.
+pub fn about(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(14.5))
+        .line_height(px(19.))
+        .text_color(theme::ink())
+        .child(text.into())
 }
 
 pub fn duration(secs: f64) -> String {

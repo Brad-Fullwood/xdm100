@@ -10,6 +10,7 @@ mod mic_view;
 mod mixer_view;
 mod pads_view;
 mod recordings_view;
+mod studio_view;
 mod theme;
 mod voice;
 mod workers;

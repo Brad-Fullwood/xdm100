@@ -2,7 +2,7 @@
 use crate::{
     calls_view,
     controls::{Control, Grab},
-    dictation_view, firmware_view, header, mic_view, mixer_view, pads_view, recordings_view, theme,
+    dictation_view, firmware_view, header, mic_view, mixer_view, pads_view, recordings_view, studio_view, theme,
     voice::Pedal,
     workers::{
         self, FirmwareCheck, FirmwareRequest, FirmwareTask, GainRequest, Progress, Update, Workers,
@@ -24,6 +24,7 @@ use xdm100_core::{
     protocol::Firmware,
     recording::{ExportFormat, ExportPreset, RecordingEntry},
     settings::{self, Preset, Settings, Sound},
+    studio::{Band, Studio, StudioMeters},
 };
 
 actions!(xdm100, [Tab, TabBack]);
@@ -72,6 +73,15 @@ impl Page {
     }
 }
 
+/// Where the voice passes on its way to other programs. The Mic page shows one at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Mic,
+    Studio,
+    Effects,
+    Apps,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputField {
     PresetName,
@@ -108,11 +118,17 @@ pub struct MicApp {
     pub(crate) state: State,
     pub(crate) settings: Settings,
     edited: Option<Instant>,
+    pub(crate) studio: Studio,
+    studio_edited: Option<Instant>,
+    pub(crate) studio_meters: StudioMeters,
+    /// The point of the equaliser that the dials turn.
+    pub(crate) band: usize,
     pub(crate) mixer: Mixer,
     mixer_edited: Option<Instant>,
     pub(crate) pads: Pads,
     pads_edited: Option<Instant>,
     pub(crate) page: Page,
+    pub(crate) stage: Stage,
     pub(crate) active_mix: Mix,
     /// The microphone whose sound the Mic page shows.
     pub(crate) sound_of: Source,
@@ -200,11 +216,16 @@ impl MicApp {
             state: State::default(),
             settings: Settings::default().complete(),
             edited: None,
+            studio: Studio::default(),
+            studio_edited: None,
+            studio_meters: StudioMeters::default(),
+            band: 1,
             mixer: Mixer::default().complete(),
             mixer_edited: None,
             pads: Pads::new(),
             pads_edited: None,
             page: Page::Mic,
+            stage: Stage::Mic,
             active_mix: Mix::Stream,
             sound_of: Source::Xdm100,
             bank: 0,
@@ -247,13 +268,18 @@ impl MicApp {
         match update {
             Update::Connected(on) => {
                 self.connected = on;
-                if !on {
+                if on {
+                    self.watch_sound();
+                } else {
                     self.state.mic = None;
                 }
             }
             Update::Service(Event::State(state)) => {
                 if !recent(self.edited) {
                     self.settings = state.settings.clone();
+                }
+                if !recent(self.studio_edited) {
+                    self.studio = state.studio.clone();
                 }
                 if !recent(self.mixer_edited) {
                     self.mixer = state.mixer.clone();
@@ -278,6 +304,7 @@ impl MicApp {
                         peak.update(read);
                     }
                 }
+                self.studio_meters = meters.studio;
                 self.scope.pop_front();
                 self.scope.push_back(meters.output);
                 update_all(&mut self.channel_meters, meters.channels);
@@ -335,6 +362,30 @@ impl MicApp {
             .service
             .send(Request::Set(self.settings.clone()));
         cx.notify();
+    }
+
+    pub(crate) fn edit_studio(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Studio)) {
+        change(&mut self.studio);
+        self.studio_edited = Some(Instant::now());
+        self.send(Request::SetStudio(self.studio.clone()));
+        cx.notify();
+    }
+
+    pub(crate) fn edit_band(
+        &mut self,
+        band: usize,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Band),
+    ) {
+        self.edit_studio(cx, |s| {
+            change(&mut s.eq.bands[band]);
+            studio_view::switch(s, |s| s.eq.on = true);
+        });
+    }
+
+    /// The spectra cost some work, so the service sends them only to the page that draws them.
+    fn watch_sound(&self) {
+        self.send(Request::Spectrum(self.page == Page::Mic));
     }
 
     pub(crate) fn edit_mixer(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Mixer)) {
@@ -403,6 +454,7 @@ impl MicApp {
 
     pub fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        self.watch_sound();
         self.menu = None;
         self.confirm = None;
         match page {
@@ -620,6 +672,15 @@ impl MicApp {
             }
             Control::MonitorLevel => self.edit(cx, |s| s.monitor_level = value),
             Control::Param(param) => self.edit_sound(cx, |s| s.set(param, value)),
+            Control::Studio(module) => self.edit_studio(cx, |s| {
+                if !(s.on && module.of(s).on) {
+                    studio_view::switch(s, |s| module.of(s).on = true);
+                }
+                module.of(s).amount = value;
+            }),
+            Control::BandGain(i) => self.edit_band(i, cx, |b| b.gain = value),
+            Control::BandFreq(i) => self.edit_band(i, cx, |b| b.freq = value),
+            Control::BandWidth(i) => self.edit_band(i, cx, |b| b.q = value),
             Control::Voice(param) => self.edit_voice(false, cx, |v| param.set(v, value)),
             Control::PadVoice(param) => self.edit_voice(true, cx, |v| param.set(v, value)),
             Control::Trim(i) => self.edit_mixer(cx, |m| {
@@ -715,7 +776,7 @@ impl MicApp {
                 self.naming = None;
                 self.active_input = None;
                 if !text.is_empty() {
-                    let studio = (self.sound_of == Source::Xdm100).then(|| self.state.studio.clone());
+                    let studio = (self.sound_of == Source::Xdm100).then(|| self.studio.clone());
                     let preset = Preset { sound: self.sound().clone(), studio };
                     self.presets.insert(text, preset);
                     self.store_presets(cx);
