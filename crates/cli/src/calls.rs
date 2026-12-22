@@ -107,7 +107,7 @@ struct Live {
     saved: Saved,
     found: Option<Found>,
     /// Since when it does not record, and what was heard since. That counts if it goes on.
-    lost: Option<(Instant, Duration)>,
+    lost: Option<Instant>,
     meanwhile: Vec<[bool; 2]>,
     since: Instant,
     /// It has gone on long enough to be a call.
@@ -122,6 +122,8 @@ struct Live {
     recorder: Option<Recorder>,
     nudged: bool,
     now: [Slot; 2],
+    /// Taken up after a restart, and its program not seen since.
+    restarted: bool,
 }
 
 impl Live {
@@ -144,7 +146,13 @@ impl Live {
             recorder: None,
             nudged: false,
             now: [SILENCE; 2],
+            restarted: false,
         }
+    }
+
+    fn is_over(&self) -> bool {
+        let pause = if self.found.is_some() || self.restarted { LONG_PAUSE } else { PAUSE };
+        self.lost.is_some_and(|since| !self.is_call || since.elapsed() >= pause)
     }
 
     fn event(&self) -> Event {
@@ -302,7 +310,8 @@ impl Calls {
         let notes = saved.notes.take();
         let mut live = Live::new(saved);
         live.is_call = true;
-        live.lost = Some((Instant::now(), LONG_PAUSE.saturating_sub(away)));
+        live.lost = Some(Instant::now());
+        live.restarted = true;
         let missed = (away.min(LONG_PAUSE).as_secs_f64() / SLOT) as usize;
         live.meanwhile = vec![[false; 2]; missed];
         if let Some(dir) = notes {
@@ -380,13 +389,11 @@ impl Calls {
             }
             return;
         };
-        match &found {
-            Some(found) if found.recording => live.lost = None,
-            waits => {
-                let pause = if waits.is_some() { LONG_PAUSE } else { PAUSE };
-                let (_, wait) = live.lost.get_or_insert((Instant::now(), pause));
-                *wait = pause.max(*wait);
-            }
+        if found.as_ref().is_some_and(|f| f.recording) {
+            live.lost = None;
+            live.restarted = false;
+        } else {
+            live.lost.get_or_insert(Instant::now());
         }
         live.found = found;
         live.listen();
@@ -396,7 +403,7 @@ impl Calls {
         loop {
             let Some(live) = &mut self.live else { return };
             let now = Instant::now();
-            if live.lost.is_some_and(|(since, wait)| !live.is_call || since.elapsed() >= wait) {
+            if live.is_over() {
                 self.end();
                 // Another program may be in a call too.
                 self.look();

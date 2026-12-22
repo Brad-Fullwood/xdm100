@@ -138,22 +138,23 @@ impl Queue {
     }
 }
 
-/// [`Talking`] goes on for 0.4 seconds after the last word. This takes them off again, by being
-/// half a second late.
+/// [`Talking`] goes on for 0.4 seconds after the last word. This takes most of it off again, by
+/// being half a second late. The rest makes up for the soft start and end that it does not notice.
 #[derive(Default)]
 pub struct Unhold {
     slots: VecDeque<Slot>,
 }
 
 impl Unhold {
-    const HOLD: usize = 4;
+    const LATE: usize = 4;
+    const CUT: usize = 2;
 
     pub fn add(&mut self, slot: Slot) -> Option<Slot> {
         if !slot.talking && self.slots.back().is_some_and(|s| s.talking) {
-            self.slots.iter_mut().rev().take(Self::HOLD).for_each(|s| s.talking = false);
+            self.slots.iter_mut().rev().take(Self::CUT).for_each(|s| s.talking = false);
         }
         self.slots.push_back(slot);
-        (self.slots.len() > Self::HOLD).then(|| self.slots.pop_front()).flatten()
+        (self.slots.len() > Self::LATE).then(|| self.slots.pop_front()).flatten()
     }
 }
 
@@ -208,9 +209,9 @@ mod tests {
     }
 
     #[test]
-    fn the_end_of_each_word_is_cut_where_it_was_said() {
+    fn the_time_added_to_each_word_is_taken_off() {
         let mut unhold = Unhold::default();
-        // One second of speech, held for 0.4 more, then a pause and another word.
+        // A second of speech with 0.4 added, then a pause and another word.
         let heard = [(14, true), (10, false), (9, true), (20, false)];
         let out: Vec<bool> = heard
             .iter()
@@ -218,8 +219,8 @@ mod tests {
             .filter_map(|talking| unhold.add(slot(talking, 0.0)))
             .map(|s| s.talking)
             .collect();
-        assert_eq!(out.iter().filter(|t| **t).count(), 10 + 5);
-        assert!(out[..10].iter().all(|t| *t) && !out[10]);
+        assert_eq!(out.iter().filter(|t| **t).count(), 12 + 7);
+        assert!(out[..12].iter().all(|t| *t) && !out[12]);
     }
 
     #[test]
