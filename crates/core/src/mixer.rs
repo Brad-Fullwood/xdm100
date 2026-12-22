@@ -69,13 +69,13 @@ impl Virtual {
 
     pub fn pipewire_description(self) -> &'static str {
         match self {
-            Self::System => "UNIFY System",
-            Self::Game => "UNIFY Game",
-            Self::Music => "UNIFY Music",
-            Self::Browser => "UNIFY Browser",
-            Self::Chat => "UNIFY Chat",
-            Self::Virtual1 => "UNIFY Virtual 1",
-            Self::Virtual2 => "UNIFY Virtual 2",
+            Self::System => "Mixer: System",
+            Self::Game => "Mixer: Game",
+            Self::Music => "Mixer: Music",
+            Self::Browser => "Mixer: Browser",
+            Self::Chat => "Mixer: Chat",
+            Self::Virtual1 => "Mixer: Virtual 1",
+            Self::Virtual2 => "Mixer: Virtual 2",
         }
     }
 }
@@ -165,8 +165,8 @@ impl Mix {
 
     pub fn pipewire_description(self) -> Option<&'static str> {
         match self {
-            Self::Stream => Some("UNIFY Stream"),
-            Self::Chat => Some("UNIFY Chat"),
+            Self::Stream => Some("Mixer: Stream microphone"),
+            Self::Chat => Some("Mixer: Call microphone"),
             _ => None,
         }
     }
@@ -247,11 +247,14 @@ impl Channel {
     }
 
     /// Callers do not get their own voices back, and mics stay out of the speakers, until asked for.
+    /// A mic goes into the recording at 0 dB whatever its fader says.
     pub fn send(&self, mix: Mix) -> Send {
         self.sends.get(&mix).copied().unwrap_or({
             let callers_to_callers =
                 mix == Mix::Chat && self.source == Source::Virtual(Virtual::Chat);
-            if callers_to_callers || (mix.is_output() && self.source.is_mic()) {
+            if mix == Mix::Recording && self.source.is_mic() {
+                Send::Unlinked(0.0)
+            } else if callers_to_callers || (mix.is_output() && self.source.is_mic()) {
                 Send::Off
             } else {
                 Send::Linked(0.0)
@@ -688,6 +691,16 @@ mod tests {
         let mic = Channel::new(Source::Xdm100);
         assert_eq!(mic.send(Mix::Headphones1), Send::Off);
         assert_eq!(mic.level_in(Mix::Chat), Some(0.0));
+    }
+
+    #[test]
+    fn a_mic_records_at_full_level_whatever_its_fader_says() {
+        let mut mic = Channel::new(Source::Xdm100);
+        mic.level = -25.0;
+        assert_eq!(mic.level_in(Mix::Recording), Some(0.0));
+        assert_eq!(mic.level_in(Mix::Stream), Some(-25.0));
+        let music = Channel::new(Source::Virtual(Virtual::Music));
+        assert_eq!(music.send(Mix::Recording), Send::Linked(0.0));
     }
 
     #[test]

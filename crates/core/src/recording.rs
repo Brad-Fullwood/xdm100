@@ -195,21 +195,60 @@ pub fn save_recording_meta(entry: &RecordingEntry) -> Result<()> {
     Ok(())
 }
 
-pub fn delete_recording(dir: &Path) -> Result<()> {
+/// Resolves `dir` and checks that it is a folder inside the recordings directory. Changing or
+/// deleting anything outside it is refused.
+fn checked_recording_dir(dir: &Path) -> Result<PathBuf> {
     let root = recordings_dir()?;
     let canon_root = fs::canonicalize(&root).unwrap_or(root);
     let canon_dir = fs::canonicalize(dir)?;
     anyhow::ensure!(
         canon_dir.starts_with(&canon_root) && canon_dir != canon_root,
-        "refusing to delete path outside recordings directory"
+        "refusing to touch path outside recordings directory"
     );
+    Ok(canon_dir)
+}
+
+pub fn delete_recording(dir: &Path) -> Result<()> {
+    let canon_dir = checked_recording_dir(dir)?;
     fs::remove_dir_all(&canon_dir)?;
     Ok(())
+}
+
+/// Trims a recording name. Returns `None` when nothing is left, and cuts it to 80 characters.
+pub fn clean_recording_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    (!trimmed.is_empty()).then(|| trimmed.chars().take(80).collect())
+}
+
+/// Renames a recording folder's entry. Only a folder directly inside the recordings directory
+/// is accepted. An empty name leaves the recording as it is.
+pub fn rename_recording(dir: &Path, name: &str) -> Result<()> {
+    let Some(name) = clean_recording_name(name) else {
+        return Ok(());
+    };
+    let canon_dir = checked_recording_dir(dir)?;
+    let root = fs::canonicalize(recordings_dir()?)?;
+    anyhow::ensure!(
+        canon_dir.parent() == Some(root.as_path()),
+        "refusing to rename a folder that is not a recording"
+    );
+    let meta = canon_dir.join("recording.json");
+    let mut entry: RecordingEntry = serde_json::from_str(&fs::read_to_string(&meta)?)?;
+    entry.name = name;
+    save_recording_meta(&entry)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_names_are_trimmed_capped_and_empty_is_none() {
+        assert_eq!(clean_recording_name("  Band practice  "), Some("Band practice".into()));
+        assert_eq!(clean_recording_name(" \t "), None);
+        let long = "x".repeat(100);
+        assert_eq!(clean_recording_name(&long).map(|n| n.chars().count()), Some(80));
+    }
 
     #[test]
     fn export_presets_have_valid_loudness_and_custom_clamps() {

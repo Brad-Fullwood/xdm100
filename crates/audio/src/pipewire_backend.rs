@@ -1,5 +1,7 @@
 //! Native Rust PipeWire backend (`libpipewire-0.3`): dynamically creates virtual UNIFY
 //! sinks and sources ONLY while the mixer is enabled, leaving the raw XDM-100 untouched.
+//! With the mixer off, the mic captures and the Monitor playback stream open only while a
+//! recording, an audition or a pad needs them, and close after `DEMAND_HOLD` of quiet.
 use crate::{dsp::SAMPLE_RATE, engine::MixEngine};
 use anyhow::{Context, Result};
 use pipewire::{
@@ -22,7 +24,7 @@ use std::{
     rc::Rc,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use xdm100_core::{
     ipc::{AudioDevice, AudioDevices, Meters},
@@ -36,6 +38,8 @@ const BLOCK_FRAMES: usize = 256;
 const MAX_RING_FRAMES: usize = 4096;
 const XDM_PREFIX: &str = "alsa_input.usb-R__DE_R__DE_XDM-100_";
 const XDM_HEADPHONES_PREFIX: &str = "alsa_output.usb-R__DE_R__DE_XDM-100_";
+/// How long the on-demand streams stay open after nothing needs them.
+const DEMAND_HOLD: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Default)]
 pub struct AudioSnapshot {
@@ -44,6 +48,8 @@ pub struct AudioSnapshot {
     pub pad_status: BTreeMap<u8, PadStatus>,
     pub actions: ActiveActions,
     pub recorder: RecorderState,
+    /// Changes when a recording's loudness and peaks are saved. See `recorder::analysis_generation`.
+    pub analysis_generation: u64,
     pub error: Option<String>,
 }
 
@@ -64,6 +70,7 @@ enum EngineCmd {
     RecordStop,
     RecordMarker(String),
     PlayRecording(Option<PathBuf>),
+    SeekRecording(f64),
     Shutdown,
 }
 
@@ -140,6 +147,10 @@ impl AudioHandle {
     pub fn play_recording(&self, path: Option<PathBuf>) {
         let _ = self.tx.send(EngineCmd::PlayRecording(path));
     }
+
+    pub fn seek_recording(&self, seconds: f64) {
+        let _ = self.tx.send(EngineCmd::SeekRecording(seconds));
+    }
 }
 
 impl Drop for AudioHandle {
@@ -165,7 +176,30 @@ struct GraphState {
     out_rings: HashMap<Mix, Ring>,
     streams: Vec<ActiveStream>,
     active_key: String,
+    /// Streams are open: the mixer's streams, or the on-demand streams while the mixer is off.
     active: bool,
+    /// Mixer off, and the on-demand streams are wanted.
+    demand_open: bool,
+}
+
+impl GraphState {
+    /// Virtual devices exist. The on-demand streams do not count.
+    fn mixer_running(&self) -> bool {
+        self.active && self.engine.mixer.enabled
+    }
+}
+
+/// Decides whether the on-demand streams stay open. They open while something is busy, stay
+/// open until `DEMAND_HOLD` after the last busy tick, and stay closed otherwise.
+fn demand_stays_open(busy: bool, open: bool, idle_since: Option<Instant>, now: Instant) -> (bool, Option<Instant>) {
+    if busy {
+        return (true, None);
+    }
+    if !open {
+        return (false, None);
+    }
+    let since = idle_since.unwrap_or(now);
+    (now.duration_since(since) < DEMAND_HOLD, Some(since))
 }
 
 fn audio_format_pod(channels: u32) -> Vec<u8> {
@@ -332,9 +366,18 @@ fn spawn_output_stream(
     })
 }
 
-fn topology_key(mixer: &Mixer) -> String {
+fn topology_key(mixer: &Mixer, demand: bool) -> String {
     if !mixer.enabled {
-        return "disabled".into();
+        if !demand {
+            return "disabled".into();
+        }
+        let mics: Vec<String> = mixer
+            .channels
+            .iter()
+            .filter(|c| c.source.is_mic())
+            .map(|c| c.source.key())
+            .collect();
+        return format!("demand|{}", mics.join(","));
     }
     let chs: Vec<String> = mixer.channels.iter().map(|c| c.source.key()).collect();
     let outs: Vec<String> = Mix::ALL
@@ -372,7 +415,7 @@ fn node_channels(node_name: &str) -> u32 {
 }
 
 fn rebuild_streams(core: &pw::core::CoreRc, state: &mut GraphState) -> Result<()> {
-    let key = topology_key(&state.engine.mixer);
+    let key = topology_key(&state.engine.mixer, state.demand_open);
     if key == state.active_key {
         return Ok(());
     }
@@ -381,7 +424,9 @@ fn rebuild_streams(core: &pw::core::CoreRc, state: &mut GraphState) -> Result<()
     state.out_rings.clear();
     state.active_key = key;
 
-    if !state.engine.mixer.enabled {
+    // Mixer off: only the mic captures and the Monitor playback, and only while demanded.
+    let on_demand = !state.engine.mixer.enabled;
+    if on_demand && !state.demand_open {
         state.active = false;
         return Ok(());
     }
@@ -396,6 +441,9 @@ fn rebuild_streams(core: &pw::core::CoreRc, state: &mut GraphState) -> Result<()
 
     // 1. Input streams: Virtual sinks (Audio/Sink) + Hardware mic captures
     for ch in &state.engine.mixer.channels {
+        if on_demand && !ch.source.is_mic() {
+            continue;
+        }
         match &ch.source {
             Source::Pads => {}
             Source::Virtual(v) => {
@@ -405,6 +453,7 @@ fn rebuild_streams(core: &pw::core::CoreRc, state: &mut GraphState) -> Result<()
                     "media.class" => "Audio/Sink",
                     "node.name" => v.pipewire_name(),
                     "node.description" => v.pipewire_description(),
+                    "application.name" => "XDM-100",
                     "audio.position" => "FL,FR",
                     "node.latency" => latency,
                     "node.virtual" => "true",
@@ -426,7 +475,8 @@ fn rebuild_streams(core: &pw::core::CoreRc, state: &mut GraphState) -> Result<()
                         "media.category" => "Capture",
                         "media.role" => "Production",
                         "node.name" => "unify_capture_xdm100",
-                        "node.description" => "UNIFY XDM-100 Input",
+                        "node.description" => "XDM-100 Input",
+                        "application.name" => "XDM-100",
                         "audio.position" => if mono { "MONO" } else { "FL,FR" },
                         "target.object" => target.as_str(),
                         "node.link-group" => "xdm100.unify",
@@ -434,7 +484,7 @@ fn rebuild_streams(core: &pw::core::CoreRc, state: &mut GraphState) -> Result<()
                         "node.dont-move" => "true",
                         "node.latency" => latency,
                     };
-                    match spawn_input_stream(core, "UNIFY XDM-100 Input", props, ring.clone(), mono) {
+                    match spawn_input_stream(core, "XDM-100 Input", props, ring.clone(), mono) {
                         Ok(s) => {
                             state.in_rings.insert(Source::Xdm100, ring);
                             state.streams.push(s);
@@ -455,6 +505,7 @@ fn rebuild_streams(core: &pw::core::CoreRc, state: &mut GraphState) -> Result<()
                     "media.role" => "Production",
                     "node.name" => name.as_str(),
                     "node.description" => ch.label().as_str(),
+                    "application.name" => "XDM-100",
                     "audio.position" => if mono { "MONO" } else { "FL,FR" },
                     "target.object" => node.as_str(),
                     "node.link-group" => "xdm100.unify",
@@ -476,7 +527,7 @@ fn rebuild_streams(core: &pw::core::CoreRc, state: &mut GraphState) -> Result<()
     // 2. Output streams: Virtual capture sources (Stream, Chat) + Playback mixes (Monitor, Headphones 1..4)
     for mix in Mix::ALL {
         let out_cfg = state.engine.mixer.output(mix);
-        if !out_cfg.enabled || mix == Mix::Recording {
+        if mix == Mix::Recording || (on_demand && mix != Mix::Monitor) || (!on_demand && !out_cfg.enabled) {
             continue;
         }
         let ring: Ring = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RING_FRAMES)));
@@ -486,6 +537,7 @@ fn rebuild_streams(core: &pw::core::CoreRc, state: &mut GraphState) -> Result<()
                 "media.class" => "Audio/Source",
                 "node.name" => pw_name,
                 "node.description" => pw_desc,
+                "application.name" => "XDM-100",
                 "audio.position" => "FL,FR",
                 "node.latency" => latency,
                 "node.virtual" => "true",
@@ -503,13 +555,14 @@ fn rebuild_streams(core: &pw::core::CoreRc, state: &mut GraphState) -> Result<()
                 }
             });
             let pw_name = format!("unify_out_{mix:?}").to_lowercase();
-            let desc = format!("UNIFY {}", mix.label());
+            let desc = format!("XDM-100 {}", mix.label());
             let mut props = properties! {
                 "media.type" => "Audio",
                 "media.category" => "Playback",
                 "media.role" => "Production",
                 "node.name" => pw_name.as_str(),
                 "node.description" => desc.as_str(),
+                "application.name" => "XDM-100",
                 "node.link-group" => "xdm100.unify",
                 "node.latency" => latency,
             };
@@ -549,6 +602,7 @@ fn run_pipewire_loop(
         streams: vec![],
         active_key: String::new(),
         active: false,
+        demand_open: false,
     }));
 
     if let Err(e) = rebuild_streams(&core, &mut state.borrow_mut()) {
@@ -567,6 +621,7 @@ fn run_pipewire_loop(
             match cmd {
                 EngineCmd::SetMixer(m) => {
                     st.engine.set_mixer(m);
+                    st.demand_open = false;
                     if let Err(e) = rebuild_streams(&core, &mut st) {
                         err = Some(format!("{e:#}"));
                     }
@@ -600,18 +655,21 @@ fn run_pipewire_loop(
                     }
                 }
                 EngineCmd::RecordStop => {
-                    if let Err(e) = st.engine.recorder.stop() {
+                    let auto_level = st.engine.mixer.auto_level;
+                    if let Err(e) = st.engine.recorder.stop(auto_level) {
                         err = Some(format!("{e:#}"));
                     }
                 }
                 EngineCmd::RecordMarker(label) => st.engine.recorder.add_marker(label),
+                EngineCmd::SeekRecording(seconds) => st.engine.recorder.seek(seconds),
                 EngineCmd::PlayRecording(path) => {
                     if let Err(e) = st.engine.recorder.start_audition(path.as_deref()) {
                         err = Some(format!("{e:#}"));
                     }
                 }
                 EngineCmd::Shutdown => {
-                    let _ = st.engine.recorder.stop();
+                    let auto_level = st.engine.mixer.auto_level;
+                    let _ = st.engine.recorder.stop(auto_level);
                     st.streams.clear();
                     if let Some(loop_ref) = ml.upgrade() {
                         loop_ref.quit();
@@ -620,7 +678,8 @@ fn run_pipewire_loop(
                 }
             }
             let mut snap = snapshot.lock().unwrap();
-            snap.running = st.active;
+            snap.running = st.mixer_running();
+            snap.analysis_generation = crate::recorder::analysis_generation();
             snap.pad_status = st.engine.pad_status();
             snap.actions = st.engine.active_actions();
             snap.recorder = st.engine.recorder.state();
@@ -634,10 +693,26 @@ fn run_pipewire_loop(
     let tick = Duration::from_nanos(5_333_333);
     let timer = mainloop.loop_().add_timer({
         let state = state.clone();
+        let core = core.clone();
         let snapshot = snapshot.clone();
         let tick_count = std::cell::Cell::new(0u32);
+        let idle_since = std::cell::Cell::new(None::<Instant>);
         move |_| {
             let mut st = state.borrow_mut();
+            if !st.engine.mixer.enabled {
+                let busy = st.engine.recorder.is_recording()
+                    || st.engine.recorder.is_auditioning()
+                    || st.engine.pads.is_busy();
+                let (open, since) =
+                    demand_stays_open(busy, st.demand_open, idle_since.get(), Instant::now());
+                idle_since.set(since);
+                if open != st.demand_open {
+                    st.demand_open = open;
+                    if let Err(e) = rebuild_streams(&core, &mut st) {
+                        snapshot.lock().unwrap().error = Some(format!("{e:#}"));
+                    }
+                }
+            }
             if !st.active {
                 let mut snap = snapshot.lock().unwrap();
                 snap.running = false;
@@ -675,8 +750,9 @@ fn run_pipewire_loop(
             if next.is_multiple_of(6)
                 && let Ok(mut snap) = snapshot.try_lock()
             {
-                snap.running = st.active;
+                snap.running = st.mixer_running();
                 snap.meters = out.meters;
+                snap.analysis_generation = crate::recorder::analysis_generation();
                 snap.pad_status = st.engine.pad_status();
                 snap.actions = st.engine.active_actions();
                 snap.recorder = st.engine.recorder.state();
@@ -730,4 +806,28 @@ pub fn list_audio_devices() -> AudioDevices {
     result.inputs.sort_by(|a, b| a.description.cmp(&b.description));
     result.outputs.sort_by(|a, b| a.description.cmp(&b.description));
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_demand_streams_open_when_busy_and_close_after_the_hold() {
+        let t0 = Instant::now();
+        // Busy opens them.
+        assert_eq!(demand_stays_open(true, false, None, t0), (true, None));
+        // Idle while open starts the hold timer and keeps them open.
+        let (open, since) = demand_stays_open(false, true, None, t0);
+        assert_eq!((open, since), (true, Some(t0)));
+        let (open, _) = demand_stays_open(false, true, since, t0 + Duration::from_millis(1999));
+        assert!(open);
+        // The hold has run out, so they close.
+        let (open, since) = demand_stays_open(false, true, since, t0 + DEMAND_HOLD);
+        assert_eq!((open, since), (false, Some(t0)));
+        // Idle while closed stays closed with no timer running.
+        assert_eq!(demand_stays_open(false, false, None, t0), (false, None));
+        // Busy again clears the idle timer.
+        assert_eq!(demand_stays_open(true, true, Some(t0), t0 + Duration::from_secs(1)), (true, None));
+    }
 }

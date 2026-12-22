@@ -332,6 +332,11 @@ impl PadEngine {
         let _ = conn.send(&msg);
     }
 
+    /// A pad sound is playing, or a voice or action pad is held.
+    pub fn is_busy(&self) -> bool {
+        !self.playing.is_empty() || !self.active_voice_pads.is_empty() || !self.active_action_pads.is_empty()
+    }
+
     pub fn active_voice(&self) -> Option<Voice> {
         let id = *self.active_voice_pads.last()?;
         match &self.pads.get(&id)?.action {

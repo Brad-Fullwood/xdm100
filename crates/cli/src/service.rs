@@ -1,11 +1,15 @@
 //! One daemon owns the XDM-100 HID interface, PipeWire virtual mixer, SMART Pads and recorder.
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     io::{ErrorKind, Read},
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender, channel},
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -14,8 +18,10 @@ use xdm100_audio::{
     pipewire_backend::{AudioHandle, list_audio_devices},
 };
 use xdm100_core::{
+    apps,
     device::Mic,
-    ipc::{self, Event, MicState, Request, State},
+    ipc::{self, AppStream, Event, MicState, Request, State},
+    mixer::Virtual,
     protocol::{self, Command, DeviceParam, Effect, Refused, Stage},
     recording,
     settings::{self, ButtonMode, Settings},
@@ -24,6 +30,8 @@ use xdm100_core::{
 /// How often to look for the mic, and to read the button.
 const SLOW: Duration = Duration::from_millis(500);
 const METER_INTERVAL: Duration = Duration::from_millis(50);
+/// How often the program list is read while a client has meters on.
+const APPS_INTERVAL: Duration = Duration::from_secs(2);
 /// The mic drops its effects 3 to 3.5 seconds after the last heartbeat. It does not bring them back
 /// at the next one (firmware 1.0.0), so after a longer gap everything is sent again.
 const HEARTBEAT_GAP: Duration = Duration::from_millis(2500);
@@ -52,6 +60,12 @@ struct Service {
     reapply_at: Option<Instant>,
     export_tx: Sender<ExportDone>,
     export_rx: Receiver<ExportDone>,
+    /// Last `AudioSnapshot::analysis_generation` seen. A new value means a recording was levelled.
+    analysis_generation: u64,
+    /// Program lists read by the refresh thread.
+    apps_rx: Receiver<Vec<AppStream>>,
+    /// Set while a client has meters on, so the refresh thread reads the list.
+    apps_wanted: Arc<AtomicBool>,
 }
 
 pub fn run() -> Result<()> {
@@ -74,6 +88,22 @@ pub fn run() -> Result<()> {
         Err(e) => (None, Some(format!("audio engine: {e:#}"))),
     };
     let (export_tx, export_rx) = channel();
+    let (apps_tx, apps_rx) = channel();
+    let apps_wanted = Arc::new(AtomicBool::new(false));
+    {
+        let wanted = Arc::clone(&apps_wanted);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(APPS_INTERVAL);
+                if wanted.load(Ordering::Relaxed)
+                    && let Ok(list) = read_apps()
+                    && apps_tx.send(list).is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
 
     let mut service = Service {
         mic: None,
@@ -92,6 +122,9 @@ pub fn run() -> Result<()> {
         reapply_at: None,
         export_tx,
         export_rx,
+        analysis_generation: 0,
+        apps_rx,
+        apps_wanted,
     };
 
     let mut next_slow = Instant::now();
@@ -103,9 +136,13 @@ pub fn run() -> Result<()> {
         }
         service.drain_exports();
         let metering = service.peers.iter().any(|p| p.meters);
+        service.apps_wanted.store(metering, Ordering::Relaxed);
         if metering {
             service.read_meters();
+        } else if !service.state.apps.is_empty() {
+            service.set_apps(Vec::new());
         }
+        service.drain_apps();
         let wait = next_slow
             .saturating_duration_since(Instant::now())
             .min(if metering { METER_INTERVAL } else { SLOW });
@@ -130,6 +167,34 @@ impl Service {
                 self.state.error = Some(err);
             }
             self.broadcast(&Event::State(self.state.clone()), |_| true);
+        }
+        if snap.analysis_generation != self.analysis_generation {
+            self.analysis_generation = snap.analysis_generation;
+            self.send_recordings();
+        }
+    }
+
+    /// Sends the recordings list to every client. Recordings without loudness or peaks get
+    /// them computed in the background, and the list goes out again when they are saved.
+    fn send_recordings(&mut self) {
+        let list = recording::list_recordings().unwrap_or_default();
+        xdm100_audio::recorder::backfill_analysis(&list);
+        self.broadcast(&Event::Recordings(list), |_| true);
+    }
+
+    /// Store a new program list and tell the clients when it changed.
+    fn set_apps(&mut self, list: Vec<AppStream>) {
+        if list != self.state.apps {
+            self.state.apps = list;
+            self.broadcast(&Event::State(self.state.clone()), |_| true);
+        }
+    }
+
+    fn drain_apps(&mut self) {
+        while let Ok(list) = self.apps_rx.try_recv() {
+            if self.apps_wanted.load(Ordering::Relaxed) {
+                self.set_apps(list);
+            }
         }
     }
 
@@ -398,11 +463,9 @@ impl Service {
                 }
             }
             Request::RecordStop => {
+                // The list goes out from sync_audio_state once levelling has saved the recording.
                 if let Some(audio) = &self.audio {
                     audio.record_stop();
-                }
-                if let Ok(list) = recording::list_recordings() {
-                    self.broadcast(&Event::Recordings(list), |_| true);
                 }
             }
             Request::RecordMarker(label) => {
@@ -411,8 +474,7 @@ impl Service {
                 }
             }
             Request::ListRecordings => {
-                let list = recording::list_recordings().unwrap_or_default();
-                self.broadcast(&Event::Recordings(list), |_| true);
+                self.send_recordings();
                 return;
             }
             Request::PlayRecording(path) => {
@@ -424,8 +486,7 @@ impl Service {
                 if let Err(e) = recording::delete_recording(&dir) {
                     self.state.error = Some(format!("{e:#}"));
                 }
-                let list = recording::list_recordings().unwrap_or_default();
-                self.broadcast(&Event::Recordings(list), |_| true);
+                self.send_recordings();
             }
             Request::ExportRecording {
                 source,
@@ -452,7 +513,24 @@ impl Service {
             Request::ListDevices => {
                 self.state.devices = list_audio_devices();
             }
-            Request::SeekRecording(_) | Request::RenameRecording { .. } | Request::RouteApp { .. } => {}
+            Request::SeekRecording(seconds) => {
+                if let Some(audio) = &self.audio {
+                    audio.seek_recording(seconds);
+                }
+            }
+            Request::RenameRecording { dir, name } => {
+                if let Err(e) = recording::rename_recording(&dir, &name) {
+                    self.state.error = Some(format!("{e:#}"));
+                }
+                self.send_recordings();
+            }
+            Request::RouteApp { id, to } => {
+                let routed = route_app(id, to).and_then(|()| read_apps());
+                match routed {
+                    Ok(list) => self.set_apps(list),
+                    Err(e) => self.state.error = Some(format!("{e:#}")),
+                }
+            }
             Request::Get | Request::Meters(_) => {}
         }
         self.sync_audio_state();
@@ -485,4 +563,28 @@ impl Peer {
         }
         true
     }
+}
+
+/// Program streams now playing, from `pw-dump`.
+fn read_apps() -> Result<Vec<AppStream>> {
+    let out = std::process::Command::new("pw-dump").output().context("run pw-dump")?;
+    ensure!(out.status.success(), "pw-dump exited with {}", out.status);
+    Ok(apps::parse_app_streams(std::str::from_utf8(&out.stdout)?)?)
+}
+
+/// Send a program stream into a mixer channel, or back to the default output when `to` is `None`.
+/// The target is set through the PipeWire metadata, which is how `pavucontrol` moves streams.
+fn route_app(id: u32, to: Option<Virtual>) -> Result<()> {
+    let id = id.to_string();
+    let status = match to {
+        Some(channel) => std::process::Command::new("pw-metadata")
+            .args([id.as_str(), "target.object", channel.pipewire_name(), "Spa:String"])
+            .status(),
+        None => std::process::Command::new("pw-metadata")
+            .args(["-d", id.as_str(), "target.object"])
+            .status(),
+    }
+    .context("run pw-metadata")?;
+    ensure!(status.success(), "pw-metadata exited with {status}");
+    Ok(())
 }
