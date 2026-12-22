@@ -48,6 +48,11 @@ pub enum Request {
     ListRecordings,
     /// Start or stop auditioning a recording through the Monitor mix.
     PlayRecording(Option<PathBuf>),
+    /// Turn the mic check on or off: it plays back what you say, over and over. It ends by itself
+    /// when no client has meters on.
+    MicCheck(bool),
+    /// Play the last words of the mic check again.
+    MicCheckReplay,
     /// Move the recording being played to this many seconds from its start.
     SeekRecording(f64),
     RenameRecording {
@@ -68,6 +73,9 @@ pub enum Request {
     /// Send a program's sound to a mixer channel, or back to the default speakers. The id is
     /// [`AppStream::id`].
     RouteApp { id: u32, to: Option<Virtual> },
+    /// Let a program record a mix, or the XDM-100 itself for `None`. Turns the mixer and the mix
+    /// on when needed. The id is [`Listener::id`].
+    RouteListener { id: u32, to: Option<Mix> },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -107,6 +115,45 @@ pub struct AudioDevices {
     pub outputs: Vec<AudioDevice>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckPhase {
+    #[default]
+    Waiting,
+    Speaking,
+    Playing,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckState {
+    pub phase: CheckPhase,
+    /// How loud the last words were, as an average in dB below full scale.
+    pub level_db: Option<i32>,
+    /// How much louder they are played.
+    pub raised_db: Option<i32>,
+}
+
+/// What a program that uses a microphone hears.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hears {
+    /// The XDM-100 itself, without voice pedals and pads.
+    Xdm100,
+    Mix(Mix),
+    /// Another microphone, by its description.
+    Other(String),
+}
+
+/// A program that is using a microphone now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listener {
+    /// PipeWire node id.
+    pub id: u32,
+    pub name: String,
+    pub hears: Hears,
+}
+
 /// A program that is playing sound now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStream {
@@ -134,6 +181,9 @@ pub struct State {
     pub recorder: RecorderState,
     pub devices: AudioDevices,
     pub apps: Vec<AppStream>,
+    pub listeners: Vec<Listener>,
+    /// `None` while the mic check is off.
+    pub check: Option<CheckState>,
     /// Why the last attempt to reach the mic or audio engine failed.
     pub error: Option<String>,
 }

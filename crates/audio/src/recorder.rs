@@ -73,13 +73,19 @@ impl Recorder {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let id = format!("rec-{now}");
         let display_name = name
             .map(|n| n.trim().to_owned())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| default_recording_name(now));
-        let dir = recordings_dir()?.join(&id);
-        std::fs::create_dir_all(&dir)?;
+        let parent = recordings_dir()?;
+        std::fs::create_dir_all(&parent)?;
+        // Two recordings can start in the same second.
+        let id = (0..)
+            .map(|n| if n == 0 { format!("rec-{now}") } else { format!("rec-{now}-{n}") })
+            .find(|id| !parent.join(id).exists())
+            .context("name the recording")?;
+        let dir = parent.join(&id);
+        std::fs::create_dir(&dir)?;
 
         let mix_file = dir.join("mix.wav");
         let spec = WavSpec {
@@ -301,12 +307,12 @@ pub struct Analysis {
 }
 
 /// Levels `frames` to -16 LUFS with a -1 dBFS ceiling when `auto_level` is on and the mix is
-/// above -65 LUFS. Gain is limited to -12..=+40 dB. Peaks and loudness describe the frames
+/// above -55 LUFS, so that an empty room stays quiet. Gain is limited to -12..=+30 dB. Peaks and loudness describe the frames
 /// as they are after this call.
 pub fn level_mix(frames: &mut [[f32; 2]], sample_rate: u32, auto_level: bool) -> Analysis {
     let measured = integrated_lufs(frames, sample_rate);
-    let levelled_db = (auto_level && measured > -65.0).then(|| {
-        level_to_target(frames, sample_rate, measured, -16.0, -1.0, (-12.0, 40.0))
+    let levelled_db = (auto_level && measured > -55.0).then(|| {
+        level_to_target(frames, sample_rate, measured, -16.0, -1.0, (-12.0, 30.0))
     });
     let loudness = if levelled_db.is_some() {
         integrated_lufs(frames, sample_rate)

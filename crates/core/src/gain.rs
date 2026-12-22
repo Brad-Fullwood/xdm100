@@ -8,7 +8,7 @@ use std::{
 };
 
 pub const MAX_DB: f32 = 36.0;
-const NODE: &str = "alsa_input.usb-R__DE_R__DE_XDM-100_";
+pub const NODE: &str = "alsa_input.usb-R__DE_R__DE_XDM-100_";
 const RATE: usize = 48_000;
 /// Loudest speech peaks end up here, which leaves room for a raised voice.
 const TARGET_PEAK_DB: f32 = -9.0;

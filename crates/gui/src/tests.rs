@@ -13,7 +13,7 @@ use gpui::{
 };
 use std::sync::mpsc::{Receiver, channel};
 use xdm100_core::{
-    ipc::{AppStream, Event, MicState, Request, State},
+    ipc::{AppStream, CheckPhase, CheckState, Event, Hears, Listener, MicState, Request, State},
     mixer::{Mix, Mixer, MixerAction, PadAction, Send, Source, Virtual},
     protocol::{Effect, Firmware},
     recording::RecordingEntry,
@@ -384,10 +384,11 @@ fn recordings_play_seek_rename_and_delete(cx: &mut TestAppContext) {
     cx.run_until_parked();
     click(cx, "play");
     let dir = std::path::PathBuf::from("/recordings/one");
-    assert_eq!(requests(&sent), vec![Request::PlayRecording(Some(dir.clone()))]);
+    let sound = dir.join("mix.wav");
+    assert_eq!(requests(&sent), vec![Request::PlayRecording(Some(sound.clone()))]);
     app.update(cx, |app, cx| {
         let mut state = app.state.clone();
-        state.recorder.playing = Some("one".into());
+        state.recorder.playing = Some(sound.display().to_string());
         state.recorder.play_duration_secs = 60.0;
         app.receive(Update::Service(Event::State(state)), cx);
     });
@@ -413,6 +414,88 @@ fn recordings_play_seek_rename_and_delete(cx: &mut TestAppContext) {
     assert!(requests(&sent).is_empty());
     click(cx, "delete-yes");
     assert_eq!(requests(&sent), vec![Request::DeleteRecording(dir)]);
+}
+
+#[gpui::test]
+fn a_copy_is_made_from_the_sound_file(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Recordings);
+    app.update(cx, |app, cx| {
+        app.receive(Update::Service(Event::Recordings(vec![recording("one", 1)])), cx)
+    });
+    cx.run_until_parked();
+    click(cx, "export");
+    cx.simulate_new_path_selection(|_| Some("/music/one.mp3".into()));
+    cx.run_until_parked();
+    let sent = requests(&sent);
+    let [Request::ExportRecording { source, output, .. }] = sent.as_slice() else {
+        panic!("expected an export, got {sent:?}");
+    };
+    assert_eq!(source, &std::path::PathBuf::from("/recordings/one/mix.wav"));
+    assert_eq!(output, &std::path::PathBuf::from("/music/one.mp3"));
+}
+
+#[gpui::test]
+fn a_muted_mic_is_said_where_it_matters(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Recordings);
+    assert!(!on_screen(cx, "unmute-here"));
+    app.update(cx, |app, cx| {
+        let mut state = app.state.clone();
+        state.mic.as_mut().unwrap().muted = true;
+        app.receive(Update::Service(Event::State(state)), cx);
+    });
+    cx.run_until_parked();
+    click(cx, "unmute-here");
+    assert_eq!(requests(&sent), vec![Request::Mute(false)]);
+}
+
+#[gpui::test]
+fn the_mic_check_starts_repeats_and_stops(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    click(cx, "mic-check");
+    for phase in [CheckPhase::Speaking, CheckPhase::Playing, CheckPhase::Waiting] {
+        app.update(cx, |app, cx| {
+            let mut state = app.state.clone();
+            state.check = Some(CheckState {
+                phase,
+                level_db: Some(-34),
+                raised_db: Some(14),
+            });
+            app.receive(Update::Service(Event::State(state)), cx);
+        });
+        cx.run_until_parked();
+    }
+    click(cx, "mic-check-again");
+    click(cx, "mic-check");
+    assert_eq!(
+        requests(&sent),
+        vec![Request::MicCheck(true), Request::MicCheckReplay, Request::MicCheck(false)]
+    );
+}
+
+#[gpui::test]
+fn an_app_is_given_the_voice_effects(cx: &mut TestAppContext) {
+    for page in [Page::Mic, Page::Mixer] {
+        let (app, sent, cx) = open(cx, OLD, page);
+        app.update(cx, |app, cx| {
+            let mut state = app.state.clone();
+            state.listeners = vec![Listener {
+                id: 155,
+                name: "Brave".into(),
+                hears: Hears::Xdm100,
+            }];
+            app.receive(Update::Service(Event::State(state)), cx);
+        });
+        cx.run_until_parked();
+        click(cx, "listener-155-1");
+        click(cx, "listener-155-0");
+        assert_eq!(
+            requests(&sent),
+            vec![
+                Request::RouteListener { id: 155, to: Some(Mix::Chat) },
+                Request::RouteListener { id: 155, to: None },
+            ]
+        );
+    }
 }
 
 #[gpui::test]

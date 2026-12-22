@@ -1,70 +1,115 @@
-//! Lists the programs that are playing sound, from `pw-dump` output.
+//! Lists the programs that are playing sound or using a microphone, from `pw-dump` output.
 
-use crate::{ipc::AppStream, mixer::Virtual};
+use crate::{
+    gain,
+    ipc::{AppStream, Hears, Listener},
+    mixer::{Mix, Virtual},
+};
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Returns the program streams in a `pw-dump` dump, sorted by name then id.
-///
-/// Streams from our own `unify_*` nodes and from the XDM-100 app are left out.
-/// `to` is the mixer channel the stream links into, or `None` when it links
-/// to anything else (a real device, or nothing).
-pub fn parse_app_streams(dump: &str) -> serde_json::Result<Vec<AppStream>> {
-    let objects: Vec<Value> = serde_json::from_str(dump)?;
+/// The nodes and links of a `pw-dump` dump.
+struct Graph<'a> {
+    /// Node id and properties.
+    nodes: HashMap<u64, &'a Value>,
+    /// Output node and input node.
+    links: Vec<(u64, u64)>,
+}
 
-    let mut node_names: HashMap<u64, String> = HashMap::new();
-    let mut streams: Vec<(u64, &Value)> = Vec::new();
-    let mut links: HashMap<u64, u64> = HashMap::new();
-
-    for obj in &objects {
-        let kind = obj["type"].as_str().unwrap_or_default();
-        let Some(id) = obj["id"].as_u64() else { continue };
-        let info = &obj["info"];
-        match kind {
-            "PipeWire:Interface:Node" => {
-                let props = &info["props"];
-                let node_name = props["node.name"].as_str().unwrap_or_default();
-                node_names.insert(id, node_name.to_string());
-                let is_ours = node_name.starts_with("unify_")
-                    || props["application.name"].as_str() == Some("XDM-100");
-                if props["media.class"].as_str() == Some("Stream/Output/Audio") && !is_ours {
-                    streams.push((id, props));
+impl<'a> Graph<'a> {
+    fn new(objects: &'a [Value]) -> Self {
+        let mut graph = Self { nodes: HashMap::new(), links: vec![] };
+        for obj in objects {
+            let info = &obj["info"];
+            match obj["type"].as_str() {
+                Some("PipeWire:Interface:Node") => {
+                    if let Some(id) = obj["id"].as_u64() {
+                        graph.nodes.insert(id, &info["props"]);
+                    }
                 }
-            }
-            "PipeWire:Interface:Link" => {
-                if let (Some(out), Some(input)) =
-                    (info["output-node-id"].as_u64(), info["input-node-id"].as_u64())
-                {
-                    links.entry(out).or_insert(input);
+                Some("PipeWire:Interface:Link") => {
+                    let end = |key: &str| info[key].as_u64();
+                    graph.links.extend(end("output-node-id").zip(end("input-node-id")));
                 }
+                _ => {}
             }
-            _ => {}
         }
+        graph
     }
 
-    let mut apps: Vec<AppStream> = streams
-        .into_iter()
+    /// Streams of other programs with this media class. Ours are left out.
+    fn streams(&self, class: &str) -> impl Iterator<Item = (u64, &'a Value)> {
+        self.nodes.iter().map(|(id, props)| (*id, *props)).filter(move |(_, props)| {
+            props["media.class"] == class
+                && props["application.name"] != "XDM-100"
+                && !node_name(props).starts_with("unify_")
+        })
+    }
+}
+
+fn node_name(props: &Value) -> &str {
+    props["node.name"].as_str().unwrap_or_default()
+}
+
+fn program_name(props: &Value) -> &str {
+    let text = |key: &str| props[key].as_str().filter(|s| !s.is_empty());
+    text("application.name")
+        .or_else(|| text("application.process.binary"))
+        .unwrap_or(node_name(props))
+}
+
+/// Programs that are playing sound and programs that are using a microphone, from the output of
+/// `pw-dump`. Both are sorted by name then id.
+pub fn parse_programs(dump: &str) -> serde_json::Result<(Vec<AppStream>, Vec<Listener>)> {
+    let objects: Vec<Value> = serde_json::from_str(dump)?;
+    let graph = Graph::new(&objects);
+
+    let mut apps: Vec<AppStream> = graph
+        .streams("Stream/Output/Audio")
         .map(|(id, props)| {
-            let node_name = props["node.name"].as_str().unwrap_or_default();
-            let name = props["application.name"]
-                .as_str()
-                .or_else(|| props["application.process.binary"].as_str())
-                .unwrap_or(node_name)
-                .to_string();
-            let media = props["media.name"]
-                .as_str()
-                .filter(|m| *m != name)
-                .unwrap_or_default()
-                .to_string();
-            let to = links
-                .get(&id)
-                .and_then(|input| node_names.get(input))
-                .and_then(|target| Virtual::ALL.into_iter().find(|v| v.pipewire_name() == target));
-            AppStream { id: id as u32, name, media, to }
+            let name = program_name(props).to_owned();
+            let media = props["media.name"].as_str().filter(|m| *m != name).unwrap_or_default();
+            let target = graph.links.iter().find(|(from, _)| *from == id);
+            let to = target
+                .and_then(|(_, to)| graph.nodes.get(to))
+                .and_then(|p| Virtual::ALL.into_iter().find(|v| v.pipewire_name() == node_name(p)));
+            AppStream { id: id as u32, media: media.to_owned(), name, to }
         })
         .collect();
     apps.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-    Ok(apps)
+
+    let mut listeners: Vec<Listener> = graph
+        .streams("Stream/Input/Audio")
+        .filter_map(|(id, props)| {
+            let (from, _) = graph.links.iter().find(|(_, to)| *to == id)?;
+            let from = graph.nodes.get(from)?;
+            // Level meters and visualisers listen to a playback device.
+            if !from["media.class"].as_str()?.starts_with("Audio/Source") {
+                return None;
+            }
+            let source = node_name(from);
+            let hears = if source.starts_with(gain::NODE) {
+                Hears::Xdm100
+            } else if let Some(mix) = Mix::ALL.into_iter().find(|m| m.pipewire_name() == Some(source)) {
+                Hears::Mix(mix)
+            } else {
+                Hears::Other(from["node.description"].as_str().unwrap_or(source).to_owned())
+            };
+            // Chromium names its streams "Brave input".
+            let name = program_name(props);
+            let name = name.strip_suffix(" input").unwrap_or(name).to_owned();
+            Some(Listener { id: id as u32, name, hears })
+        })
+        .collect();
+    listeners.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    Ok((apps, listeners))
+}
+
+/// The full name of the first node whose name starts with `prefix`.
+pub fn find_node(dump: &str, prefix: &str) -> serde_json::Result<Option<String>> {
+    let objects: Vec<Value> = serde_json::from_str(dump)?;
+    let names = objects.iter().filter_map(|o| o["info"]["props"]["node.name"].as_str());
+    Ok(names.into_iter().find(|name| name.starts_with(prefix)).map(str::to_owned))
 }
 
 #[cfg(test)]
@@ -101,7 +146,7 @@ mod tests {
 
     #[test]
     fn lists_other_program_streams_with_their_channel() {
-        let apps = parse_app_streams(DUMP).unwrap();
+        let (apps, _) = parse_programs(DUMP).unwrap();
         assert_eq!(
             apps,
             vec![
@@ -114,6 +159,41 @@ mod tests {
 
     #[test]
     fn empty_dump_has_no_streams() {
-        assert_eq!(parse_app_streams("[]").unwrap(), vec![]);
+        assert_eq!(parse_programs("[]").unwrap(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn lists_programs_that_use_a_microphone() {
+        let node = |id: u32, class: &str, name: &str, app: &str| {
+            serde_json::json!({"id": id, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "node.name": name, "media.class": class, "application.name": app,
+                "node.description": format!("About {name}")}}})
+        };
+        let link = |from: u32, to: u32| {
+            serde_json::json!({"id": from * 100 + to, "type": "PipeWire:Interface:Link",
+                "info": {"output-node-id": from, "input-node-id": to}})
+        };
+        let mic = format!("{}SERIAL-00.mono-fallback", gain::NODE);
+        let input = "Stream/Input/Audio";
+        let dump = serde_json::json!([
+            node(1, "Audio/Source", &mic, ""),
+            node(2, "Audio/Source", "unify_chat_mic", "XDM-100"),
+            node(3, "Audio/Source", "webcam", ""),
+            node(4, "Audio/Sink", "speakers", ""),
+            node(10, input, "Brave input", "Brave input"),
+            node(11, input, "teams", "Teams"),
+            node(12, input, "obs", "OBS"),
+            node(13, input, "visualiser", "Cava"),
+            node(14, input, "unify_capture_xdm100", "XDM-100"),
+            node(15, input, "idle", "Not connected"),
+            link(1, 10), link(2, 11), link(3, 12), link(4, 13), link(1, 14),
+        ]);
+        let (_, listeners) = parse_programs(&dump.to_string()).unwrap();
+        let listener = |id, name: &str, hears| Listener { id, name: name.into(), hears };
+        assert_eq!(listeners, vec![
+            listener(10, "Brave", Hears::Xdm100),
+            listener(12, "OBS", Hears::Other("About webcam".into())),
+            listener(11, "Teams", Hears::Mix(Mix::Chat)),
+        ]);
     }
 }

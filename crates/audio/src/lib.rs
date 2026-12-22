@@ -1,10 +1,12 @@
 //! Native Rust PipeWire audio engine, DSP, Voice FX, SMART Pads, Recorder and Exporter.
+pub mod check;
 pub mod dsp;
 pub mod engine;
 pub mod export;
 pub mod pads;
 pub mod pipewire_backend;
 pub mod recorder;
+mod ring;
 pub mod voice_fx;
 
 #[cfg(test)]

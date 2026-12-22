@@ -1,0 +1,253 @@
+//! Mic check: say something, stop, and hear it back. Then it listens again, so both hands stay
+//! free for the dials.
+//!
+//! The take is kept as it came from the mic. The voice pedals are applied while it plays, so a
+//! pedal that is changed during playback is heard at once. What runs inside the mic is already in
+//! the take and needs new words.
+use crate::{
+    dsp::{SAMPLE_RATE, db_to_lin},
+    voice_fx::VoiceFxProcessor,
+};
+use std::collections::VecDeque;
+use xdm100_core::{
+    ipc::{CheckPhase, CheckState},
+    mixer::Voice,
+};
+
+type Frame = [f32; 2];
+
+const RATE: usize = SAMPLE_RATE as usize;
+/// Kept from before the first word, so that its start is not cut off.
+const PRE_ROLL: usize = RATE / 4;
+/// This much sound counts as speech. A mouse click is shorter.
+const SPEECH: usize = RATE * 12 / 100;
+/// Speaking has ended after this much quiet.
+const PAUSE: usize = RATE * 11 / 10;
+const TAIL: usize = RATE * 3 / 10;
+const MAX: usize = RATE * 20;
+/// After playing, wait until the sound has left the speakers and the room.
+const SETTLE: usize = RATE / 2;
+/// Quieter than any room: the mic is muted or its gate is closed.
+const SILENT_DB: f32 = -85.0;
+/// Takes are played at this average level, so that a quiet mic can be judged by its sound.
+const PLAY_DB: f32 = -20.0;
+
+pub struct MicCheck {
+    phase: CheckPhase,
+    take: VecDeque<Frame>,
+    pos: usize,
+    settle: usize,
+    /// Level of the room, in dB.
+    floor: f32,
+    voiced: usize,
+    quiet: usize,
+    /// Sum of squares and count of the frames with speech, for the level of the take.
+    power: (f64, usize),
+    peak: f32,
+    level_db: Option<f32>,
+    gain_db: f32,
+    voice: VoiceFxProcessor,
+}
+
+impl Default for MicCheck {
+    fn default() -> Self {
+        Self {
+            phase: CheckPhase::Waiting,
+            take: VecDeque::new(),
+            pos: 0,
+            settle: 0,
+            floor: -60.0,
+            voiced: 0,
+            quiet: 0,
+            power: (0.0, 0),
+            peak: 0.0,
+            level_db: None,
+            gain_db: 0.0,
+            voice: VoiceFxProcessor::new(SAMPLE_RATE),
+        }
+    }
+}
+
+impl MicCheck {
+    pub fn state(&self) -> CheckState {
+        CheckState {
+            phase: self.phase,
+            level_db: self.level_db.map(|db| db.round() as i32),
+            raised_db: self.level_db.map(|_| self.gain_db.round() as i32),
+        }
+    }
+
+    /// Play the last take again, with the pedals as they are now.
+    pub fn replay(&mut self) {
+        if self.level_db.is_some() && self.phase != CheckPhase::Speaking {
+            self.pos = 0;
+            self.phase = CheckPhase::Playing;
+        }
+    }
+
+    /// One block from the mic, before the voice pedals.
+    pub fn hear(&mut self, block: &[Frame]) {
+        if self.phase == CheckPhase::Playing {
+            return;
+        }
+        if self.settle > 0 {
+            self.settle = self.settle.saturating_sub(block.len());
+            return;
+        }
+        let power: f64 = block.iter().map(|f| f64::from(f[0]).powi(2) + f64::from(f[1]).powi(2)).sum::<f64>() / 2.0;
+        let level = 10.0 * (power / block.len() as f64 + 1e-12).log10() as f32;
+        let speaking = self.phase == CheckPhase::Speaking;
+        // Words get quieter towards their end, so less is enough to go on than to start.
+        let over = if speaking { 6.0 } else { 10.0 };
+        let voiced = level > (self.floor + over).max(-62.0);
+        if !speaking && level > SILENT_DB {
+            let rise = 3.0 * block.len() as f32 / SAMPLE_RATE;
+            self.floor = level.min(self.floor + rise);
+        }
+
+        if !speaking && self.voiced == 0 && self.take.len() > PRE_ROLL {
+            // A finished take stays for `replay` until somebody speaks again.
+            if self.level_db.is_none() {
+                self.take.drain(..self.take.len() - PRE_ROLL);
+            }
+        }
+        if voiced && self.voiced == 0 && self.level_db.is_some() {
+            self.take.clear();
+        }
+        if self.level_db.is_none() || voiced || self.voiced > 0 {
+            self.take.extend(block);
+        }
+        if voiced {
+            self.voiced += block.len();
+            self.quiet = 0;
+            self.power.0 += power;
+            self.power.1 += block.len();
+            self.peak = block.iter().flatten().fold(self.peak, |max, s| max.max(s.abs()));
+        } else {
+            self.quiet += block.len();
+        }
+
+        if speaking {
+            if self.quiet >= PAUSE || self.take.len() >= MAX {
+                self.finish();
+            }
+        } else if self.voiced >= SPEECH {
+            self.phase = CheckPhase::Speaking;
+            self.level_db = None;
+        } else if self.quiet > RATE / 10 {
+            self.reset_counts();
+        }
+    }
+
+    fn finish(&mut self) {
+        self.take.truncate(self.take.len() - self.quiet.saturating_sub(TAIL));
+        let level = 10.0 * (self.power.0 / self.power.1.max(1) as f64 + 1e-12).log10() as f32;
+        let headroom = -1.0 - 20.0 * self.peak.max(1e-6).log10();
+        self.gain_db = (PLAY_DB - level).clamp(-12.0, 36.0).min(headroom);
+        self.level_db = Some(level);
+        self.pos = 0;
+        self.phase = CheckPhase::Playing;
+        self.reset_counts();
+    }
+
+    fn reset_counts(&mut self) {
+        self.voiced = 0;
+        self.quiet = 0;
+        self.power = (0.0, 0);
+        self.peak = 0.0;
+    }
+
+    /// Add the take to what the speakers play.
+    pub fn play(&mut self, out: &mut [Frame], pedals: &Voice) {
+        if self.phase != CheckPhase::Playing {
+            return;
+        }
+        let mut block = vec![[0.0; 2]; out.len()];
+        for (to, from) in block.iter_mut().zip(self.take.iter().skip(self.pos)) {
+            *to = *from;
+        }
+        if pedals.is_active() {
+            self.voice.process(&mut block, pedals);
+        }
+        let gain = db_to_lin(self.gain_db);
+        for (to, from) in out.iter_mut().zip(&block) {
+            for c in 0..2 {
+                to[c] = (to[c] + from[c] * gain).clamp(-1.0, 1.0);
+            }
+        }
+        self.pos += out.len();
+        if self.pos >= self.take.len() {
+            self.phase = CheckPhase::Waiting;
+            self.settle = SETTLE;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BLOCK: usize = 256;
+
+    /// Feed `seconds` of a tone at `amplitude` and return what is played meanwhile.
+    fn feed(check: &mut MicCheck, seconds: f32, amplitude: f32) -> Vec<Frame> {
+        let mut played = vec![];
+        for b in 0..(seconds * SAMPLE_RATE) as usize / BLOCK {
+            let block: [Frame; BLOCK] = std::array::from_fn(|i| {
+                [((b * BLOCK + i) as f32 * 0.05).sin() * amplitude; 2]
+            });
+            check.hear(&block);
+            let mut out = [[0.0; 2]; BLOCK];
+            check.play(&mut out, &Voice::default());
+            played.extend(out);
+        }
+        played
+    }
+
+    fn peak(frames: &[Frame]) -> f32 {
+        frames.iter().flatten().fold(0.0, |m, s| m.max(s.abs()))
+    }
+
+    #[test]
+    fn plays_back_what_was_said_and_listens_again() {
+        let mut check = MicCheck::default();
+        for _ in 0..2 {
+            assert_eq!(peak(&feed(&mut check, 1.0, 0.0005)), 0.0);
+            assert_eq!(peak(&feed(&mut check, 2.0, 0.02)), 0.0);
+            assert_eq!(check.state().phase, CheckPhase::Speaking);
+            // It starts after the pause, louder than it was said.
+            let played = feed(&mut check, 4.0, 0.0005);
+            assert!((0.1..0.2).contains(&peak(&played)), "{}", peak(&played));
+            let sounding = played.iter().filter(|f| f[0].abs() > 0.005).count() as f32 / SAMPLE_RATE;
+            assert!((1.8..2.2).contains(&sounding), "{sounding} s");
+            assert_eq!(check.state().phase, CheckPhase::Waiting);
+        }
+        assert_eq!(check.state().level_db, Some(-37));
+        assert_eq!(check.state().raised_db, Some(17));
+    }
+
+    #[test]
+    fn the_last_take_can_be_played_again() {
+        let mut check = MicCheck::default();
+        feed(&mut check, 1.0, 0.0005);
+        feed(&mut check, 1.0, 0.02);
+        feed(&mut check, 6.0, 0.0005);
+        assert_eq!(check.state().phase, CheckPhase::Waiting);
+        check.replay();
+        assert!(peak(&feed(&mut check, 1.0, 0.0005)) > 0.1);
+    }
+
+    #[test]
+    fn a_click_and_a_muted_mic_play_nothing() {
+        let mut check = MicCheck::default();
+        for _ in 0..5 {
+            feed(&mut check, 1.0, 0.0005);
+            feed(&mut check, 0.03, 0.3);
+        }
+        assert_eq!(peak(&feed(&mut check, 3.0, 0.0005)), 0.0);
+        assert_eq!(peak(&feed(&mut check, 3.0, 0.0)), 0.0);
+        assert_eq!(check.state(), CheckState::default());
+        check.replay();
+        assert_eq!(check.state().phase, CheckPhase::Waiting);
+    }
+}

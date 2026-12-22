@@ -1,5 +1,6 @@
 //! Deterministic, pure-Rust multi-bus UNIFY mixing engine.
 use crate::{
+    check::MicCheck,
     dsp::{ChannelDsp, SAMPLE_RATE, db_to_lin},
     pads::PadEngine,
     recorder::Recorder,
@@ -24,6 +25,8 @@ pub struct MixEngine {
     pub xdm_firmware: Option<Firmware>,
     pub pads: PadEngine,
     pub recorder: Recorder,
+    /// Set while the mic check is on.
+    pub check: Option<MicCheck>,
     dsp: HashMap<Source, ChannelDsp>,
     voice_fx: HashMap<Source, VoiceFxProcessor>,
 }
@@ -42,6 +45,7 @@ impl MixEngine {
             xdm_firmware: None,
             pads: PadEngine::new(),
             recorder: Recorder::new(),
+            check: None,
             dsp: HashMap::new(),
             voice_fx: HashMap::new(),
         }
@@ -133,6 +137,12 @@ impl MixEngine {
                     dsp.process(&mut buf, &self.xdm_sound, true);
                 }
                 _ => {}
+            }
+
+            if ch.source == Source::Xdm100
+                && let Some(check) = &mut self.check
+            {
+                check.hear(&buf);
             }
 
             // Voice FX on microphone channels
@@ -243,6 +253,9 @@ impl MixEngine {
 
             if mix == Mix::Monitor {
                 self.recorder.mix_audition(&mut bus);
+                if let Some(check) = &mut self.check {
+                    check.play(&mut bus, &effective_voice);
+                }
             }
             if mix == Mix::Recording && self.recorder.is_recording() {
                 self.recorder.push_mix(&bus);

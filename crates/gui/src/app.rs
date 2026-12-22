@@ -493,8 +493,8 @@ impl MicApp {
             entry.name.replace(['/', ':'], "-"),
             self.export_format.extension()
         );
-        let source = entry.dir.clone();
-        let folder = std::env::var_os("HOME").map_or_else(|| source.clone(), PathBuf::from);
+        let source = entry.mix_file.clone();
+        let folder = std::env::var_os("HOME").map_or_else(|| entry.dir.clone(), PathBuf::from);
         let answer = cx.prompt_for_new_path(&folder, Some(&suggested));
         cx.spawn(async move |this, cx| {
             let result = answer.await;

@@ -20,8 +20,9 @@ use xdm100_audio::{
 use xdm100_core::{
     apps,
     device::Mic,
-    ipc::{self, AppStream, Event, MicState, Request, State},
-    mixer::Virtual,
+    gain,
+    ipc::{self, AppStream, Event, Listener, MicState, Request, State},
+    mixer::{Mix, Virtual},
     protocol::{self, Command, DeviceParam, Effect, Refused, Stage},
     recording,
     settings::{self, ButtonMode, Settings},
@@ -48,10 +49,18 @@ struct ExportDone {
     error: Option<String>,
 }
 
+type Programs = (Vec<AppStream>, Vec<Listener>);
+
 struct Service {
     mic: Option<Mic>,
     audio: Option<AudioHandle>,
     state: State,
+    /// Why the mic cannot be reached.
+    mic_error: Option<String>,
+    /// Why the last request failed. The next one clears it.
+    request_error: Option<String>,
+    /// Why there is no audio engine.
+    audio_error: Option<String>,
     peers: Vec<Peer>,
     heartbeat_next: bool,
     /// Wall clock, because `Instant` stands still while the laptop sleeps.
@@ -62,8 +71,9 @@ struct Service {
     export_rx: Receiver<ExportDone>,
     /// Last `AudioSnapshot::analysis_generation` seen. A new value means a recording was levelled.
     analysis_generation: u64,
-    /// Program lists read by the refresh thread.
-    apps_rx: Receiver<Vec<AppStream>>,
+    /// Program lists read by other threads.
+    apps_tx: Sender<Result<Programs>>,
+    apps_rx: Receiver<Result<Programs>>,
     /// Set while a client has meters on, so the refresh thread reads the list.
     apps_wanted: Arc<AtomicBool>,
 }
@@ -92,12 +102,13 @@ pub fn run() -> Result<()> {
     let apps_wanted = Arc::new(AtomicBool::new(false));
     {
         let wanted = Arc::clone(&apps_wanted);
+        let apps_tx = apps_tx.clone();
         thread::spawn(move || {
             loop {
                 thread::sleep(APPS_INTERVAL);
                 if wanted.load(Ordering::Relaxed)
                     && let Ok(list) = read_apps()
-                    && apps_tx.send(list).is_err()
+                    && apps_tx.send(Ok(list)).is_err()
                 {
                     break;
                 }
@@ -113,9 +124,12 @@ pub fn run() -> Result<()> {
             mixer,
             pads,
             devices,
-            error: audio_err,
+            error: audio_err.clone(),
             ..State::default()
         },
+        mic_error: None,
+        request_error: None,
+        audio_error: audio_err,
         peers: vec![],
         heartbeat_next: false,
         last_heartbeat: SystemTime::UNIX_EPOCH,
@@ -123,6 +137,7 @@ pub fn run() -> Result<()> {
         export_tx,
         export_rx,
         analysis_generation: 0,
+        apps_tx,
         apps_rx,
         apps_wanted,
     };
@@ -139,8 +154,14 @@ pub fn run() -> Result<()> {
         service.apps_wanted.store(metering, Ordering::Relaxed);
         if metering {
             service.read_meters();
-        } else if !service.state.apps.is_empty() {
-            service.set_apps(Vec::new());
+        } else {
+            service.set_apps(Programs::default());
+            // The window that asked for it has closed.
+            if service.state.check.is_some()
+                && let Some(audio) = &service.audio
+            {
+                audio.mic_check(false);
+            }
         }
         service.drain_apps();
         let wait = next_slow
@@ -157,21 +178,34 @@ impl Service {
         let changed = self.state.mixer_running != snap.running
             || self.state.pad_status != snap.pad_status
             || self.state.actions != snap.actions
-            || self.state.recorder != snap.recorder;
+            || self.state.recorder != snap.recorder
+            || self.state.check != snap.check;
+        if let Some(error) = audio.take_error() {
+            self.request_error = Some(error);
+        }
+        if snap.failed.is_some() {
+            self.audio_error = snap.failed;
+        }
+        let error = self.error();
+        let changed = changed || self.state.error != error;
         if changed {
             self.state.mixer_running = snap.running;
             self.state.pad_status = snap.pad_status;
             self.state.actions = snap.actions;
             self.state.recorder = snap.recorder;
-            if let Some(err) = snap.error {
-                self.state.error = Some(err);
-            }
+            self.state.check = snap.check;
+            self.state.error = error;
             self.broadcast(&Event::State(self.state.clone()), |_| true);
         }
         if snap.analysis_generation != self.analysis_generation {
             self.analysis_generation = snap.analysis_generation;
             self.send_recordings();
         }
+    }
+
+    fn error(&self) -> Option<String> {
+        let errors = [&self.request_error, &self.mic_error, &self.audio_error];
+        errors.into_iter().flatten().next().cloned()
     }
 
     /// Sends the recordings list to every client. Recordings without loudness or peaks get
@@ -183,17 +217,20 @@ impl Service {
     }
 
     /// Store a new program list and tell the clients when it changed.
-    fn set_apps(&mut self, list: Vec<AppStream>) {
-        if list != self.state.apps {
-            self.state.apps = list;
+    fn set_apps(&mut self, (apps, listeners): Programs) {
+        if apps != self.state.apps || listeners != self.state.listeners {
+            self.state.apps = apps;
+            self.state.listeners = listeners;
             self.broadcast(&Event::State(self.state.clone()), |_| true);
         }
     }
 
     fn drain_apps(&mut self) {
         while let Ok(list) = self.apps_rx.try_recv() {
-            if self.apps_wanted.load(Ordering::Relaxed) {
-                self.set_apps(list);
+            match list {
+                Ok(list) if self.apps_wanted.load(Ordering::Relaxed) => self.set_apps(list),
+                Ok(_) => {}
+                Err(e) => self.request_error = Some(format!("{e:#}")),
             }
         }
     }
@@ -320,11 +357,13 @@ impl Service {
     fn set_muted(&mut self, muted: bool) {
         if let Some(mut mic) = self.state.mic.clone() {
             mic.muted = muted;
-            self.update(Some(mic), self.state.error.clone());
+            self.update(Some(mic), self.mic_error.clone());
         }
     }
 
     fn update(&mut self, mic: Option<MicState>, error: Option<String>) {
+        self.mic_error = error;
+        let error = self.error();
         if self.state.mic != mic || self.state.error != error {
             self.state.mic = mic;
             self.state.error = error;
@@ -371,6 +410,10 @@ impl Service {
             }
         }
         self.broadcast(&Event::Meters(meters), |p| p.meters);
+        // The words on the mic check change as fast as the meters.
+        if self.audio.as_ref().is_some_and(|a| a.snapshot().check != self.state.check) {
+            self.sync_audio_state();
+        }
     }
 
     /// Sleep until a client writes or connects, or `wait` ends.
@@ -407,19 +450,25 @@ impl Service {
     }
 
     fn handle(&mut self, request: Request) {
+        if !matches!(
+            request,
+            Request::Get | Request::Meters(_) | Request::ListRecordings | Request::ListDevices
+        ) {
+            self.request_error = None;
+        }
         match request {
             Request::Set(new) => {
                 let old = std::mem::replace(&mut self.state.settings, new.complete());
                 self.apply(Some(&old));
                 if let Err(e) = settings::save(&self.state.settings) {
-                    self.state.error = Some(format!("{e:#}"));
+                    self.request_error = Some(format!("{e:#}"));
                 }
             }
             Request::Mute(on) => {
                 if let Some(mic) = &mut self.mic {
                     match mic.ask(&Command::set_device(DeviceParam::Muted, on as u8)) {
                         Ok(_) => self.set_muted(on),
-                        Err(e) if e.is::<Refused>() => self.state.error = Some(format!("{e:#}")),
+                        Err(e) if e.is::<Refused>() => self.request_error = Some(format!("{e:#}")),
                         Err(e) => self.lost(e),
                     }
                 }
@@ -430,7 +479,7 @@ impl Service {
                     audio.set_mixer(self.state.mixer.clone());
                 }
                 if let Err(e) = settings::save_mixer(&self.state.mixer) {
-                    self.state.error = Some(format!("{e:#}"));
+                    self.request_error = Some(format!("{e:#}"));
                 }
             }
             Request::SetPads(pads) => {
@@ -439,7 +488,7 @@ impl Service {
                     audio.set_pads(self.state.pads.clone());
                 }
                 if let Err(e) = settings::save_pads(&self.state.pads) {
-                    self.state.error = Some(format!("{e:#}"));
+                    self.request_error = Some(format!("{e:#}"));
                 }
             }
             Request::PadPress(id) => {
@@ -484,7 +533,7 @@ impl Service {
             }
             Request::DeleteRecording(dir) => {
                 if let Err(e) = recording::delete_recording(&dir) {
-                    self.state.error = Some(format!("{e:#}"));
+                    self.request_error = Some(format!("{e:#}"));
                 }
                 self.send_recordings();
             }
@@ -520,7 +569,7 @@ impl Service {
             }
             Request::RenameRecording { dir, name } => {
                 if let Err(e) = recording::rename_recording(&dir, &name) {
-                    self.state.error = Some(format!("{e:#}"));
+                    self.request_error = Some(format!("{e:#}"));
                 }
                 self.send_recordings();
             }
@@ -528,13 +577,40 @@ impl Service {
                 let routed = route_app(id, to).and_then(|()| read_apps());
                 match routed {
                     Ok(list) => self.set_apps(list),
-                    Err(e) => self.state.error = Some(format!("{e:#}")),
+                    Err(e) => self.request_error = Some(format!("{e:#}")),
+                }
+            }
+            Request::RouteListener { id, to } => self.route_listener(id, to),
+            Request::MicCheck(on) => {
+                if let Some(audio) = &self.audio {
+                    audio.mic_check(on);
+                }
+            }
+            Request::MicCheckReplay => {
+                if let Some(audio) = &self.audio {
+                    audio.mic_check_replay();
                 }
             }
             Request::Get | Request::Meters(_) => {}
         }
         self.sync_audio_state();
+        self.state.error = self.error();
         self.broadcast(&Event::State(self.state.clone()), |_| true);
+    }
+
+    fn route_listener(&mut self, id: u32, to: Option<Mix>) {
+        if let Some(mix) = to
+            && !(self.state.mixer.enabled && self.state.mixer.output(mix).enabled)
+        {
+            let mut mixer = self.state.mixer.clone();
+            mixer.enabled = true;
+            mixer.outputs.entry(mix).or_default().enabled = true;
+            self.handle(Request::SetMixer(mixer));
+        }
+        let tx = self.apps_tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(route_listener(id, to).and_then(|()| read_apps()));
+        });
     }
 }
 
@@ -565,11 +641,41 @@ impl Peer {
     }
 }
 
-/// Program streams now playing, from `pw-dump`.
-fn read_apps() -> Result<Vec<AppStream>> {
+/// Programs now playing or using a microphone, from `pw-dump`.
+fn read_apps() -> Result<Programs> {
+    Ok(apps::parse_programs(&pw_dump()?)?)
+}
+
+fn pw_dump() -> Result<String> {
     let out = std::process::Command::new("pw-dump").output().context("run pw-dump")?;
     ensure!(out.status.success(), "pw-dump exited with {}", out.status);
-    Ok(apps::parse_app_streams(std::str::from_utf8(&out.stdout)?)?)
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+/// Let a program record a mix, or the XDM-100 itself. WirePlumber remembers the choice.
+fn route_listener(id: u32, to: Option<Mix>) -> Result<()> {
+    let wanted = match to {
+        None => gain::NODE,
+        Some(mix) => mix.pipewire_name().context("this mix has no microphone")?,
+    };
+    // A mix that was off gets its device after the mixer has started.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let node = loop {
+        if let Some(node) = apps::find_node(&pw_dump()?, wanted)? {
+            break node;
+        }
+        ensure!(Instant::now() < deadline, "the microphone {wanted} did not appear");
+        thread::sleep(Duration::from_millis(200));
+    };
+    let status = std::process::Command::new("pw-metadata")
+        .args([&id.to_string(), "target.object", &node, "Spa:String"])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .context("run pw-metadata")?;
+    ensure!(status.success(), "pw-metadata exited with {status}");
+    // Give WirePlumber time to move the stream before the list is read again.
+    thread::sleep(Duration::from_millis(300));
+    Ok(())
 }
 
 /// Send a program stream into a mixer channel, or back to the default output when `to` is `None`.

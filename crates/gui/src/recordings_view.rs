@@ -143,11 +143,32 @@ fn recorder(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .gap_4()
         .child(div().flex().items_center().gap_5().child(big).child(right.flex_1().min_w_0()))
         .child(led_row(level[0], level[1]))
+        .when(app.state.mic.as_ref().is_some_and(|m| m.muted), |s| {
+            s.child(muted_warning("Your mic is muted, so your voice is not recorded.", cx))
+        })
+        .when(!app.connected, |s| {
+            s.child("The mic is not connected, so your voice is not recorded.")
+        })
+}
+
+/// Says what a muted mic means here, with the way out next to it.
+pub fn muted_warning(text: &'static str, cx: &mut Context<MicApp>) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_3()
+        .child(icon("mic-off", 20., theme::red()))
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(text))
+        .child(button("unmute-here", Some("mic"), "Unmute", Look::Lit(theme::amber()), cx, |app, _, _| {
+            app.send(Request::Mute(false))
+        }))
 }
 
 fn describe_loudness(entry: &RecordingEntry) -> Option<String> {
     let loudness = entry.loudness?;
     let words = match loudness {
+        l if l < -60.0 => return Some("Silent: the mic was muted or switched off".into()),
         l if l < -30.0 => "very quiet",
         l if l < -20.0 => "a little quiet",
         l if l < -12.0 => "a normal level",
@@ -216,7 +237,7 @@ fn waveform(peaks: Vec<f32>, played: Option<f32>, colour: Hsla, markers: Vec<f32
 fn progress(app: &MicApp, entry: &RecordingEntry) -> Option<f32> {
     let state = &app.state.recorder;
     let playing = state.playing.as_deref()?;
-    (playing == entry.id || playing == entry.name || entry.dir.to_string_lossy() == playing).then(|| {
+    (entry.mix_file.to_string_lossy() == playing).then(|| {
         (state.play_position_secs / state.play_duration_secs.max(0.01)).clamp(0.0, 1.0) as f32
     })
 }
@@ -229,7 +250,7 @@ fn player(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Contex
         .iter()
         .map(|m| (m.time_secs / length).clamp(0.0, 1.0) as f32)
         .collect();
-    let dir = entry.dir.clone();
+    let sound = entry.mix_file.clone();
     let folder = entry.dir.clone();
     let doomed = entry.dir.clone();
     let sure = app.confirm == Some(Confirm::DeleteRecording(entry.dir.clone()));
@@ -315,7 +336,7 @@ fn player(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Contex
         })
     } else {
         button("play", Some("play"), "Play", Look::Lit(theme::amber()), cx, move |app, _, _| {
-            app.send(Request::PlayRecording(Some(dir.clone())))
+            app.send(Request::PlayRecording(Some(sound.clone())))
         })
     };
     let time = match played {

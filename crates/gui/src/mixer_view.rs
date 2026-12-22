@@ -170,6 +170,7 @@ pub fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     page.child(destinations(app, cx))
         .child(strips(app, cx))
         .child(programs(app, cx))
+        .child(crate::mic_view::listeners(app, cx))
         .child(options(app, cx))
 }
 

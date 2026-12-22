@@ -3,16 +3,18 @@
 use crate::{
     app::{Assist, InputField, MicApp},
     controls::{
-        Control, Look, blocked, button, choices, dial, lamp, led_row, needle, note, on_plate, on_rack,
-        plate, tip, title, toggle,
+        Control, Look, blocked, button, choices, dial, icon, lamp, led_row, needle, note, on_plate,
+        on_rack, panel, plate, tip, title, toggle,
     },
+    recordings_view::muted_warning,
     theme,
     voice::{Pedal, ROOMS},
     workers::{GainRequest, LISTEN},
 };
-use gpui::{Context, Div, Hsla, Window, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
 use xdm100_core::{
-    mixer::{Source, Voice},
+    ipc::{CheckPhase, Hears, Request},
+    mixer::{Mix, Source, Voice},
     protocol::{Effect, Firmware},
     settings::{self, ButtonMode, HighPass, Param, Sound},
 };
@@ -58,6 +60,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 )
                 .children(which_mic(app, cx)),
         )
+        .when(xdm, |s| s.child(mic_check(app, cx)))
         .child(presets(app, window, cx))
         .child(rack)
         .child(pedals(app, cx))
@@ -457,10 +460,10 @@ fn pedals(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         .gap_3()
         .child(title("Voice effects", 26.))
         .child(note(
-            "Pedals for fun and for streams. They run on this computer, so people hear them when \
-             their app uses the mixer's microphone, and in your recordings. A normal call that uses \
-             the XDM-100 directly does not.",
+            "Pedals for fun and for streams. They run on this computer, not in the mic. Your \
+             recordings have them. For a call or a stream, pick \"With effects\" for its app below.",
         ))
+        .child(listeners(app, cx))
         .when(!running, |s| {
             s.child(
                 div()
@@ -474,6 +477,143 @@ fn pedals(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             )
         })
         .child(pedal_row(&app.mixer.voice, false, cx).when(!running, |s| s.opacity(0.5)))
+}
+
+/// Programs that use a microphone, each with a choice of what it hears.
+pub fn listeners(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let options: Vec<(Hears, SharedString)> = vec![
+        (Hears::Xdm100, "Just the mic".into()),
+        (Hears::Mix(Mix::Chat), "With effects (Call mix)".into()),
+        (Hears::Mix(Mix::Stream), "With effects (Stream mix)".into()),
+    ];
+    let mut list = div().flex().flex_col().gap_2();
+    for listener in &app.state.listeners {
+        let id = listener.id;
+        let other = match &listener.hears {
+            Hears::Other(mic) => Some(format!("Uses {mic}")),
+            _ => None,
+        };
+        list = list.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(icon("mic", 18., theme::amber()))
+                .child(
+                    div()
+                        .w(px(200.))
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(listener.name.clone()))
+                        .children(other.map(|o| {
+                            div().text_size(px(13.)).text_color(theme::dim()).truncate().child(o)
+                        })),
+                )
+                .child(choices(
+                    format!("listener-{id}"),
+                    options.clone(),
+                    &listener.hears,
+                    theme::amber(),
+                    cx,
+                    move |app, hears, cx| {
+                        let to = match hears {
+                            Hears::Mix(mix) => Some(mix),
+                            _ => None,
+                        };
+                        if let Some(l) = app.state.listeners.iter_mut().find(|l| l.id == id) {
+                            l.hears = hears;
+                        }
+                        app.send(Request::RouteListener { id, to });
+                        cx.notify();
+                    },
+                )),
+        );
+    }
+    panel()
+        .child(title("Apps using your mic now", 22.))
+        .child(if app.state.listeners.is_empty() {
+            note("None. Start a call or a recording in any app and it shows up here.")
+        } else {
+            list
+        })
+        .child(note(
+            "\"Just the mic\" is the XDM-100 with the modules inside it. \"With effects\" adds the \
+             pedals, the pads and whatever else the mix holds. The choice is remembered for each app.",
+        ))
+}
+
+/// Plays back what was said, again and again, while the dials are being turned.
+fn mic_check(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let Some(check) = &app.state.check else {
+        return panel().child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_4()
+                .child(if app.connected {
+                    button("mic-check", Some("headphones"), "Hear yourself", Look::Lit(theme::amber()), cx, |app, _, _| {
+                        app.send(Request::MicCheck(true))
+                    })
+                } else {
+                    blocked("mic-check", "Hear yourself", "The mic is not connected")
+                })
+                .child(
+                    div().flex_1().min_w(px(280.)).child(note(
+                        "Say something, then stop. It plays back what you said and listens again, so \
+                         you can turn a dial, talk, and hear the difference.",
+                    )),
+                ),
+        );
+    };
+    let (words, colour) = match (check.phase, check.level_db) {
+        (CheckPhase::Waiting, None) => ("Say something", theme::live()),
+        (CheckPhase::Waiting, _) => ("Turn a dial, then talk again", theme::live()),
+        (CheckPhase::Speaking, _) => ("Stop talking to hear it back", theme::red()),
+        (CheckPhase::Playing, _) => ("This is what you sounded like", theme::amber()),
+    };
+    let level = check.level_db.zip(check.raised_db).map(|(level, raised)| {
+        let words = match level {
+            l if l < -45 => "very quiet, so turn up the gain",
+            l if l < -32 => "a little quiet",
+            l if l < -14 => "a good level",
+            _ => "loud, so turn down the gain",
+        };
+        let played = match raised {
+            0 => String::new(),
+            r if r > 0 => format!(" Played {r} dB louder than it was, to make it easy to judge."),
+            r => format!(" Played {} dB quieter than it was.", -r),
+        };
+        format!("Your voice was {words} ({level} dB on average).{played}")
+    });
+    let muted = app.state.mic.as_ref().is_some_and(|m| m.muted);
+    panel()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_4()
+                .child(button("mic-check", Some("square"), "Stop", Look::Lit(theme::red()), cx, |app, _, _| {
+                    app.send(Request::MicCheck(false))
+                }))
+                .child(lamp(true, colour, 14.))
+                .child(title(words, 26.).flex_1().min_w(px(280.)))
+                .when(check.level_db.is_some(), |s| {
+                    s.child(
+                        button("mic-check-again", Some("play"), "Play it again", Look::Quiet, cx, |app, _, _| {
+                            app.send(Request::MicCheckReplay)
+                        })
+                        .tooltip(tip(
+                            "Plays the same words with the voice effects as they are now. The modules \
+                             run inside the mic, so for those you need to talk again.",
+                        )),
+                    )
+                }),
+        )
+        .children(level.map(note))
+        .when(muted, |s| s.child(muted_warning("Your mic is muted, so nothing is heard.", cx)))
 }
 
 fn paint_of(pedal: Pedal) -> Hsla {
