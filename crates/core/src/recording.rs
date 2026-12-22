@@ -128,7 +128,18 @@ pub struct RecordingEntry {
     pub sample_rate: u32,
     #[serde(default)]
     pub markers: Vec<Marker>,
+    /// Loudness of the mix as saved, in LUFS.
+    #[serde(default)]
+    pub loudness: Option<f64>,
+    /// How much automatic levelling changed the mix, in dB.
+    #[serde(default)]
+    pub levelled_db: Option<f64>,
+    /// Up to [`PEAKS`] peaks from 0.0 to 1.0, evenly spread over the mix, for drawing it.
+    #[serde(default)]
+    pub peaks: Vec<f32>,
 }
+
+pub const PEAKS: usize = 600;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

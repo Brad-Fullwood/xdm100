@@ -127,6 +127,9 @@ impl Recorder {
             tracks,
             sample_rate: SAMPLE_RATE as u32,
             markers: vec![],
+            loudness: None,
+            levelled_db: None,
+            peaks: vec![],
         };
         save_recording_meta(&entry)?;
         self.active = Some(ActiveSession {

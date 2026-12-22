@@ -1,6 +1,6 @@
 //! Messages between the service and its clients: one JSON object per line on a Unix socket.
 use crate::{
-    mixer::{ActiveActions, Mix, Mixer, PadStatus, Pads, Tracks},
+    mixer::{ActiveActions, Mix, Mixer, PadStatus, Pads, Tracks, Virtual},
     protocol::Firmware,
     recording::{ExportFormat, ExportPreset, RecorderState, RecordingEntry},
     settings::Settings,
@@ -48,6 +48,12 @@ pub enum Request {
     ListRecordings,
     /// Start or stop auditioning a recording through the Monitor mix.
     PlayRecording(Option<PathBuf>),
+    /// Move the recording being played to this many seconds from its start.
+    SeekRecording(f64),
+    RenameRecording {
+        dir: PathBuf,
+        name: String,
+    },
     /// Delete a saved recording directory.
     DeleteRecording(PathBuf),
     /// Export a recording with loudness normalization and format conversion.
@@ -59,6 +65,9 @@ pub enum Request {
     },
     /// Refresh available PipeWire input/output hardware devices.
     ListDevices,
+    /// Send a program's sound to a mixer channel, or back to the default speakers. The id is
+    /// [`AppStream::id`].
+    RouteApp { id: u32, to: Option<Virtual> },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -98,6 +107,19 @@ pub struct AudioDevices {
     pub outputs: Vec<AudioDevice>,
 }
 
+/// A program that is playing sound now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppStream {
+    /// PipeWire node id.
+    pub id: u32,
+    /// The program, such as "Firefox".
+    pub name: String,
+    /// What it is playing, when it says so.
+    pub media: String,
+    /// The mixer channel it plays into. `None` when it goes straight to a real device.
+    pub to: Option<Virtual>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -111,6 +133,7 @@ pub struct State {
     pub actions: ActiveActions,
     pub recorder: RecorderState,
     pub devices: AudioDevices,
+    pub apps: Vec<AppStream>,
     /// Why the last attempt to reach the mic or audio engine failed.
     pub error: Option<String>,
 }

@@ -308,6 +308,8 @@ pub struct Mixer {
     /// Optional software voice effects applied to mic channels (outside pad triggers).
     pub voice: Voice,
     pub ultra_low_latency: bool,
+    /// Bring a finished recording to a normal listening level.
+    pub auto_level: bool,
 }
 
 impl Default for Mixer {
@@ -337,6 +339,7 @@ impl Default for Mixer {
             hears: BTreeMap::new(),
             voice: Voice::default(),
             ultra_low_latency: false,
+            auto_level: true,
         }
     }
 }

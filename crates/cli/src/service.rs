@@ -452,6 +452,7 @@ impl Service {
             Request::ListDevices => {
                 self.state.devices = list_audio_devices();
             }
+            Request::SeekRecording(_) | Request::RenameRecording { .. } | Request::RouteApp { .. } => {}
             Request::Get | Request::Meters(_) => {}
         }
         self.sync_audio_state();
