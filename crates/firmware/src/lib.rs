@@ -1,9 +1,12 @@
 //! Verified firmware updater and simulator for the RØDE XDM-100.
+pub mod download;
 pub mod flasher;
 pub mod image;
+pub mod preflight;
 pub mod protocol;
 pub mod simulator;
 pub mod transport;
+pub mod update;
 
 #[cfg(test)]
 mod tests {
@@ -190,6 +193,40 @@ mod tests {
         ] {
             let mut sim = SimulatedXdm100::new("SIM-F", Firmware(0x0100), 512, 32).with_fault(fault);
             assert!(flash(&mut sim, &img, &fast_opts(), |_| {}).is_err());
+        }
+    }
+
+    #[test]
+    fn a_block_is_sent_again_after_a_bad_or_missing_reply() {
+        let img = synthetic_image(Firmware(0x0110), 4096);
+        for cmd in [CMD_ERASE, CMD_PROGRAM_ACK] {
+            for lost in [false, true] {
+                let fault = |times| Fault::Passing {
+                    cmd,
+                    block: 3,
+                    times,
+                    lost,
+                };
+                let sends = |sim: &SimulatedXdm100| {
+                    let erase = vec![REPORT_CMD, CMD_ERASE, 3, 0, 0, 0, 0, 0, 0, 0];
+                    sim.transcript()
+                        .iter()
+                        .filter(|e| matches!(e, WireEvent::Out { report, .. } if *report == erase))
+                        .count()
+                };
+
+                let mut sim =
+                    SimulatedXdm100::new("SIM-R", Firmware(0x0100), 512, 32).with_fault(fault(3));
+                flash(&mut sim, &img, &fast_opts(), |_| {}).expect("the third retry succeeds");
+                assert_eq!(sends(&sim), 4);
+                assert_eq!(&sim.flash_memory()[..4096], img.bytes());
+
+                let mut sim =
+                    SimulatedXdm100::new("SIM-R", Firmware(0x0100), 512, 32).with_fault(fault(4));
+                assert!(flash(&mut sim, &img, &fast_opts(), |_| {}).is_err());
+                assert_eq!(sends(&sim), 4);
+                assert_eq!(sim.mode(), Mode::Bootloader);
+            }
         }
     }
 

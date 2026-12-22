@@ -1,6 +1,6 @@
 //! Transport abstraction for HID devices: real Linux `hidraw` or simulated XDM-100.
 use crate::protocol::{APP_PID, APP_VID, BOOTLOADER_PID, REPORT_DATA};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     fs::{self, File, OpenOptions},
@@ -33,6 +33,21 @@ pub trait Bus {
     fn enumerate(&mut self) -> Result<Vec<DeviceInfo>>;
     fn open(&mut self, info: &DeviceInfo) -> Result<Self::Handle>;
     fn sleep(&mut self, duration: Duration);
+
+    /// Called before anything is sent. An error stops the update while the mic is untouched.
+    fn check_ready(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Another program has the mic open.
+#[derive(Debug)]
+pub struct DeviceBusy;
+
+impl std::fmt::Display for DeviceBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another program is using the mic (stop xdm100.service first)")
+    }
 }
 
 /// Real Linux `hidraw` bus. Only constructed when performing a real confirmed hardware update.
@@ -63,7 +78,11 @@ impl DeviceHandle for HidrawHandle {
                 tv_nsec: left.subsec_nanos() as _,
             };
             let mut fds = [PollFd::new(&self.file, PollFlags::IN)];
-            poll(&mut fds, Some(&ts))?;
+            match poll(&mut fds, Some(&ts)) {
+                // A signal arrived. Wait again for the time that is left.
+                Err(rustix::io::Errno::INTR) => continue,
+                result => result?,
+            };
             let mut buf = [0u8; 64];
             match self.file.read(&mut buf) {
                 Ok(0) => bail!("device was disconnected"),
@@ -140,7 +159,7 @@ impl Bus for HidrawBus {
             .open(&info.node)
             .with_context(|| format!("open {}", info.node.display()))?;
         rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-            .context("another program holds the device (stop xdm100.service first)")?;
+            .context(DeviceBusy)?;
         Ok(HidrawHandle {
             file,
             info: info.clone(),
@@ -149,6 +168,17 @@ impl Bus for HidrawBus {
 
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+
+    /// In update mode the mic is a different USB product. Without a udev rule for it the update
+    /// would stop halfway, with the mic waiting and no permission to write to it.
+    fn check_ready(&self) -> Result<()> {
+        ensure!(
+            crate::preflight::update_rule_installed(),
+            "the system rule for update mode (19f7:0034) is missing. \
+             Install udev/70-rode-xdm100.rules before updating"
+        );
+        Ok(())
     }
 }
 

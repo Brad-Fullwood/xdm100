@@ -1,3 +1,5 @@
 # Let the logged-in user open the RØDE XDM-100 control interface (HID, vendor page).
+# 0033 is the mic in normal use. 0034 is the same mic in update mode, while firmware is written.
 # The number must stay below 73 so that systemd's uaccess rule sees the tag.
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="19f7", ATTRS{idProduct}=="0033", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="19f7", ATTRS{idProduct}=="0034", TAG+="uaccess"
