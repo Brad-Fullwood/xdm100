@@ -7,9 +7,15 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+hound = "3.5"
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+ureq = "3.6"
 xdm100-audio.workspace = true
 xdm100-core.workspace = true
 xdm100-firmware.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

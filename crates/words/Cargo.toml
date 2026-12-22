@@ -1,0 +1,13 @@
+[package]
+name = "xdm100-words"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rustix = { workspace = true, features = ["process"] }
+serde_json.workspace = true
+sherpa-onnx = "2.0.4"
+xdm100-core.workspace = true

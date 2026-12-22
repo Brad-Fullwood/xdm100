@@ -10,4 +10,5 @@ pub mod recording;
 pub mod settings;
 pub mod studio;
 pub mod values;
+pub mod transcript;
 pub mod words;

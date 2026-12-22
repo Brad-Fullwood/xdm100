@@ -16,6 +16,7 @@ use xdm100_core::{
     mixer::Tracks,
     protocol::Firmware,
     recording::{self, ExportFormat, ExportPreset},
+    words::Dictation,
 };
 use xdm100_firmware::{
     flasher::{FlashOptions, flash},
@@ -42,6 +43,8 @@ const USAGE: &str = "usage: xdm100d <command>
   record marker <label>
   record list
   export <src.wav> <out> <spotify|apple|youtube|soundcloud|twitch|broadcast> [wav24|wav16|flac|mp3]
+  dictate on|off|toggle             type what you say into the window you are in
+  transcribe <recording folder>     make a transcript of a recording
   firmware inspect <image.bin>      validate a firmware image and print its version and SHA-256
   firmware simulate <image.bin>     run full simulated upgrade + fault-recovery verification (no hardware touched)
   firmware flash <image.bin> --confirm-sha256 <hex> [--allow-reinstall] [--allow-downgrade]
@@ -143,6 +146,12 @@ fn main() -> Result<()> {
             println!("exported {}", written.display());
             Ok(())
         }
+        ["dictate", on @ ("on" | "off")] => dictate(*on == "on"),
+        ["dictate", "toggle"] => {
+            let dictation = ask(Request::Get)?.words.dictation;
+            dictate(matches!(dictation, Dictation::Off | Dictation::Finishing))
+        }
+        ["transcribe", dir] => print_state(&ask(Request::Transcribe(std::fs::canonicalize(dir)?))?),
         ["firmware", "inspect", path] => {
             let img = FirmwareImage::from_file(&PathBuf::from(path))?;
             println!("{}", serde_json::to_string_pretty(&img.summary)?);
@@ -312,6 +321,14 @@ fn print_state(state: &State) -> Result<()> {
         bail!("{error}");
     }
     Ok(())
+}
+
+fn dictate(on: bool) -> Result<()> {
+    let words = ask(Request::Dictate(on))?.words;
+    match words.notice {
+        Some(notice) if on => bail!("{notice}"),
+        _ => Ok(()),
+    }
 }
 
 /// For status bars. A line with no mic is printed while the service is down.
