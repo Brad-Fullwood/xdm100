@@ -90,7 +90,14 @@ impl FirmwareImage {
 
         let (version, initial_sp, reset_handler) = read_header(&bytes)?;
 
-        let trailer = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        let (body, trailer) = bytes.split_at(bytes.len() - 4);
+        let trailer = u32::from_le_bytes(trailer.try_into().unwrap());
+        let crc = crc32fast::hash(body);
+        ensure!(
+            crc == trailer,
+            "firmware is damaged or has the wrong length: its last 4 bytes are 0x{trailer:08x}, \
+             the CRC-32 of the rest is 0x{crc:08x}"
+        );
         let sha256 = sha256_hex(&bytes);
 
         let summary = ImageSummary {

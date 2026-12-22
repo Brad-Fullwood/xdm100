@@ -5,7 +5,7 @@
 //! Neither stops when the window that started them is closed.
 use crate::{
     download::{self, FetchProgress, LATEST},
-    flasher::{self, FlashOptions, FlashOutcome, Stage, flash},
+    flasher::{self, FlashOptions, FlashOutcome, Stage, TooLarge, flash},
     image::FirmwareImage,
     preflight::{self, Check, preflight},
     protocol::{APP_PID, BOOTLOADER_PID},
@@ -280,9 +280,9 @@ pub fn worker(json: bool, simulate: bool, yes: bool) -> i32 {
 fn simulated_update(out: &mut Output) -> Result<String> {
     let image = match download::cached() {
         Some(path) => download::load(&path)?,
-        None => synthetic_image(LATEST, 37_904),
+        None => synthetic_image(LATEST, 37_888),
     };
-    let mic = SimulatedXdm100::new("SIMULATED", Firmware(0x0100), 1024, 256);
+    let mic = SimulatedXdm100::new("SIMULATED", Firmware(0x0100), 1024, 46);
     let outcome = install(&mut PacedXdm100(mic), &image, out, || Ok(()))?;
     Ok(updated(&outcome))
 }
@@ -407,6 +407,9 @@ fn report(out: &mut Output, p: &flasher::Progress) {
 fn explain<B: Bus>(bus: &mut B, error: &anyhow::Error) -> String {
     if error.is::<DeviceBusy>() {
         return "Another program is using the microphone, so close it and try again".into();
+    }
+    if let Some(too_large) = error.downcast_ref::<TooLarge>() {
+        return too_large.to_string();
     }
     let devices = bus.enumerate().unwrap_or_default();
     if devices.iter().any(|d| d.pid == BOOTLOADER_PID) {

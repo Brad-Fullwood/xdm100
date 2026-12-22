@@ -18,6 +18,9 @@ use std::{
 };
 use xdm100_core::protocol::Firmware;
 
+/// The length of the 1.1.0 image. UNIFY writes nothing after it, so the simulated mic refuses to.
+pub const APP_BYTES: usize = 37_888;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
     App,
@@ -295,6 +298,7 @@ impl DeviceHandle for SimHandle {
                         if passing.is_some()
                             || inner.has_fault(&Fault::RefuseErase(block))
                             || block >= inner.max_blocks
+                            || block as usize * inner.block_size as usize >= APP_BYTES
                         {
                             reply[2] = b'N';
                         } else {
@@ -348,7 +352,11 @@ impl DeviceHandle for SimHandle {
                     Some(b)
                         if passing.is_none()
                             && !inner.has_fault(&Fault::RefuseProgram(b))
-                            && report.len() > bs =>
+                            && report.len() > bs
+                            && report[1..1 + bs]
+                                .iter()
+                                .skip(APP_BYTES.saturating_sub(b as usize * bs))
+                                .all(|&byte| byte == 0xff) =>
                     {
                         let start = b as usize * bs;
                         inner.flash[start..start + bs].copy_from_slice(&report[1..1 + bs]);
@@ -409,7 +417,7 @@ impl Bus for SimulatedXdm100 {
 }
 
 /// The simulated mic at about the speed of a real one, for trying out the update window.
-/// A 38 part update takes about 10 seconds.
+/// A 37 part update takes about 10 seconds.
 pub struct PacedXdm100(pub SimulatedXdm100);
 
 pub struct PacedHandle(SimHandle);
@@ -421,7 +429,7 @@ impl DeviceHandle for PacedHandle {
 
     fn write_report(&mut self, report: &[u8]) -> Result<()> {
         if report.first() == Some(&REPORT_DATA) {
-            std::thread::sleep(Duration::from_millis(210));
+            std::thread::sleep(Duration::from_millis(150));
         }
         self.0.write_report(report)
     }
@@ -444,7 +452,9 @@ impl Bus for PacedXdm100 {
     }
 
     fn sleep(&mut self, duration: Duration) {
-        std::thread::sleep(duration * 4);
+        // The short sleeps are polls, and the simulated mic restarts after two of them.
+        let short = duration < Duration::from_secs(1);
+        std::thread::sleep(if short { duration * 4 } else { duration });
         self.0.sleep(duration);
     }
 }
@@ -461,5 +471,7 @@ pub fn synthetic_image(version: Firmware, size: usize) -> FirmwareImage {
     for (i, b) in bytes[0x40..size - 4].iter_mut().enumerate() {
         *b = ((i * 37 + 13) & 0xff) as u8;
     }
+    let crc = crc32fast::hash(&bytes[..size - 4]);
+    bytes[size - 4..].copy_from_slice(&crc.to_le_bytes());
     FirmwareImage::parse(bytes).expect("synthetic image is valid")
 }

@@ -19,6 +19,8 @@ const PROGRAM_TIMEOUT: Duration = Duration::from_millis(500);
 const BLOCK_RETRIES: u32 = 3;
 /// Time for a late reply to arrive, so that it is thrown away before the block is sent again.
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
+/// UNIFY sends its first command 2.8 s after the mic appears in update mode.
+const BOOTLOADER_SETTLE: Duration = Duration::from_millis(2500);
 /// udev gives the user access to the update mode node shortly after the node appears.
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -85,6 +87,25 @@ impl std::fmt::Display for NoAck {
     }
 }
 impl std::error::Error for NoAck {}
+
+/// The image has more blocks than the bootloader reports.
+#[derive(Debug)]
+pub struct TooLarge {
+    needed: u16,
+    room: u16,
+}
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "This firmware is too large for the microphone. It has {} parts and the microphone \
+             reports room for {}. Nothing was erased",
+            self.needed, self.room
+        )
+    }
+}
+impl std::error::Error for TooLarge {}
 
 fn ask_ack(
     handle: &mut impl DeviceHandle,
@@ -215,7 +236,7 @@ pub fn flash<B: Bus>(
         ),
     );
 
-    bus.check_ready()?;
+    bus.check_ready(image)?;
     let devices = bus.enumerate()?;
     let bootloader_dev = devices.iter().find(|d| d.pid == BOOTLOADER_PID).cloned();
     let app_dev = devices.iter().find(|d| d.pid == APP_PID).cloned();
@@ -265,6 +286,7 @@ pub fn flash<B: Bus>(
             bail!("no XDM-100 found in normal mode (19f7:0033) or bootloader mode (19f7:0034)");
         };
 
+    bus.sleep(BOOTLOADER_SETTLE);
     emit(
         Stage::QueryingBootloader,
         0,
@@ -278,12 +300,12 @@ pub fn flash<B: Bus>(
 
     let block_size = bl_info.block_size as usize;
     let total_blocks = image.block_count(block_size)?;
-    if bl_info.max_blocks > 0 {
-        ensure!(
-            total_blocks <= bl_info.max_blocks,
-            "firmware needs {total_blocks} blocks of {block_size} bytes, bootloader holds {}",
-            bl_info.max_blocks
-        );
+    // UNIFY ignores this field. Stopping here is our choice, while the old firmware is still whole.
+    if bl_info.max_blocks > 0 && total_blocks > bl_info.max_blocks {
+        bail!(TooLarge {
+            needed: total_blocks,
+            room: bl_info.max_blocks,
+        });
     }
     let report3_len = if boot_dev.report3_payload_len > 0 {
         ensure!(

@@ -9,6 +9,7 @@ publish.workspace = true
 anyhow.workspace = true
 cab = "0.6"
 cfb = "0.17"
+crc32fast = "1.5"
 libc = "0.2"
 rustix = { workspace = true, features = ["process"] }
 serde.workspace = true

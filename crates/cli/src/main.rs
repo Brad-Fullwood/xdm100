@@ -413,7 +413,7 @@ mod tests {
     fn an_update_finishes_when_it_is_told_to_stop_while_writing() {
         let mut update = simulated_update();
         let mut lines = BufReader::new(update.stdout.take().unwrap()).lines();
-        assert!(lines.any(|l| l.unwrap().contains("Writing part 3 of 38")));
+        assert!(lines.any(|l| l.unwrap().contains("Writing part 3 of 37")));
         let pids = family(update.id());
         assert!(pids.len() > 1, "the worker is a process of its own");
         for signal in ["-HUP", "-INT", "-TERM"] {
@@ -421,7 +421,7 @@ mod tests {
             assert!(Command::new("kill").arg(signal).args(pids).status().unwrap().success());
         }
         let rest: Vec<String> = lines.map(Result::unwrap).collect();
-        assert!(rest.iter().any(|l| l.contains("Writing part 38 of 38")));
+        assert!(rest.iter().any(|l| l.contains("Writing part 37 of 37")));
         let last: serde_json::Value = serde_json::from_str(rest.last().unwrap()).unwrap();
         assert_eq!(last["done"], true);
         assert_eq!(last["error"], serde_json::Value::Null);

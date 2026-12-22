@@ -1,5 +1,8 @@
 //! Transport abstraction for HID devices: real Linux `hidraw` or simulated XDM-100.
-use crate::protocol::{APP_PID, APP_VID, BOOTLOADER_PID, REPORT_DATA};
+use crate::{
+    image::FirmwareImage,
+    protocol::{APP_PID, APP_VID, BOOTLOADER_PID, REPORT_DATA},
+};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
@@ -35,7 +38,7 @@ pub trait Bus {
     fn sleep(&mut self, duration: Duration);
 
     /// Called before anything is sent. An error stops the update while the mic is untouched.
-    fn check_ready(&self) -> Result<()> {
+    fn check_ready(&self, _image: &FirmwareImage) -> Result<()> {
         Ok(())
     }
 }
@@ -172,7 +175,12 @@ impl Bus for HidrawBus {
 
     /// In update mode the mic is a different USB product. Without a udev rule for it the update
     /// would stop halfway, with the mic waiting and no permission to write to it.
-    fn check_ready(&self) -> Result<()> {
+    fn check_ready(&self, image: &FirmwareImage) -> Result<()> {
+        ensure!(
+            crate::download::is_known(image),
+            "this is not a firmware file this app has been tested with, so it is not written to \
+             the mic"
+        );
         ensure!(
             crate::preflight::update_rule_installed(),
             "the system rule for update mode (19f7:0034) is missing. \

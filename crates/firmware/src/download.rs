@@ -33,8 +33,11 @@ pub const LATEST: Firmware = Firmware(0x0110);
 
 pub const KNOWN: &[Known] = &[Known {
     version: LATEST,
-    sha256: "7c68a8235368469408afffa29c511913e731507452f8a0740b1a697f554d1cea",
-    len: 37_904,
+    sha256: "ee243036409b1568669e8644d5e2c1517bb3413cd5177544dca53f4d6fd55b84",
+    // The size in UNIFY's own resource table (`mov qword [rax+0x10], 0x9400` in RodeUnify.exe
+    // 1.1.0 at 0x1405bcd9c) and the number of bytes UNIFY sends. The 16 zero bytes after it in the
+    // program are the gap before the next resource.
+    len: 37_888,
 }];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,14 +67,23 @@ pub fn load(path: &Path) -> Result<FirmwareImage> {
     load_known(path, KNOWN)
 }
 
+/// Whether this app has been tested with the image. Only such an image goes to a real mic.
+pub fn is_known(image: &FirmwareImage) -> bool {
+    is_in(image, KNOWN)
+}
+
+fn is_in(image: &FirmwareImage, known: &[Known]) -> bool {
+    known.iter().any(|k| {
+        k.version == image.summary.version
+            && k.len == image.summary.size
+            && k.sha256 == image.summary.sha256
+    })
+}
+
 fn load_known(path: &Path, known: &[Known]) -> Result<FirmwareImage> {
     let image = FirmwareImage::from_file(path)?;
     ensure!(
-        known.iter().any(|k| {
-            k.version == image.summary.version
-                && k.len == image.summary.size
-                && k.sha256 == image.summary.sha256
-        }),
+        is_in(&image, known),
         "{} is not a firmware file this app has been tested with",
         path.display()
     );
@@ -328,7 +340,7 @@ mod tests {
 
     #[test]
     fn finds_the_image_at_any_place_in_the_file() {
-        let image = synthetic_image(Firmware(0x0110), 37_904);
+        let image = synthetic_image(Firmware(0x0110), 37_888);
         let known = known_for(&image);
         // Around the edge of the first chunk, where the image is split over two reads.
         for at in [6000, CHUNK - 20_000, CHUNK - 1, CHUNK, CHUNK + 16, 2 * CHUNK - 30] {
@@ -343,6 +355,8 @@ mod tests {
         let known = known_for(&image);
         let mut changed = image.bytes().to_vec();
         changed[2000] ^= 1;
+        let crc = crc32fast::hash(&changed[..4092]);
+        changed[4092..].copy_from_slice(&crc.to_le_bytes());
         let exe = exe_with(&changed, 6000, b"");
         let error = find_image(&exe[..], &known).unwrap_err().to_string();
         assert!(error.contains("does not hold"), "{error}");

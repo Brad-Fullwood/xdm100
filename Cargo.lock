@@ -7348,6 +7348,7 @@ dependencies = [
  "anyhow",
  "cab",
  "cfb",
+ "crc32fast",
  "libc",
  "rustix",
  "serde",

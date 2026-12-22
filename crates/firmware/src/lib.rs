@@ -17,8 +17,8 @@ mod tests {
             APP_PID, BOOTLOADER_PID, CMD_ERASE, CMD_INFO, CMD_PROGRAM_ACK, CMD_REBOOT, REPORT_CMD,
             REPORT_DATA,
         },
-        simulator::{Fault, Mode, SimulatedXdm100, WireEvent, synthetic_image},
-        transport::output_report_len,
+        simulator::{APP_BYTES, Fault, Mode, SimulatedXdm100, WireEvent, synthetic_image},
+        transport::{Bus, DeviceInfo, HidrawBus, output_report_len},
     };
     use std::time::Duration;
     use xdm100_core::protocol::Firmware;
@@ -34,8 +34,8 @@ mod tests {
 
     #[test]
     fn exact_wire_bytes_match_rode_unify_and_flash_completes_cleanly() {
-        // Non-block-aligned size (37904 bytes = exact size of XDM-100 1.1.0!) with 512-byte blocks
-        let img = synthetic_image(Firmware(0x0110), 37_904);
+        // A size that ends 16 bytes into its last 512 byte block
+        let img = synthetic_image(Firmware(0x0110), 36_880);
         let mut sim = SimulatedXdm100::new("SIM-0001", Firmware(0x0100), 512, 128);
         let mut stages = vec![];
 
@@ -48,19 +48,19 @@ mod tests {
 
         assert_eq!(out.previous_version, Some(Firmware(0x0100)));
         assert_eq!(out.new_version, Firmware(0x0110));
-        assert_eq!(out.blocks_written, 75); // ceil(37904 / 512) = 75
+        assert_eq!(out.blocks_written, 73); // ceil(36880 / 512) = 73
         assert!(!out.recovered_from_bootloader);
         assert_eq!(sim.mode(), Mode::App);
 
-        // Verify exact flash bytes written (payload + 0xFF tail padding to 75 * 512 = 38400)
+        // Verify exact flash bytes written (payload + 0xFF tail padding to 73 * 512)
         let flash_mem = sim.flash_memory();
         assert_eq!(&flash_mem[..img.bytes().len()], img.bytes());
-        assert!(flash_mem[img.bytes().len()..75 * 512].iter().all(|&b| b == 0xff));
+        assert!(flash_mem[img.bytes().len()..73 * 512].iter().all(|&b| b == 0xff));
 
         // Verify exact HID wire sequence matches RodeUnify.exe disassembly:
         // 1) App PID: Report 2 'R' (10 bytes, zero-padded)
         // 2) Bootloader PID: Report 2 'I' (10 bytes)
-        // 3) For block 0..75: Report 2 'E' lo hi (10 bytes) + Report 3 <512 raw bytes> (513 bytes)
+        // 3) For block 0..73: Report 2 'E' lo hi (10 bytes) + Report 3 <512 raw bytes> (513 bytes)
         // 4) Bootloader PID: Report 2 'R' (10 bytes)
         let out_events: Vec<&WireEvent> = sim
             .transcript()
@@ -70,7 +70,7 @@ mod tests {
             .leak()
             .iter()
             .collect();
-        assert_eq!(out_events.len(), 1 + 1 + 75 * 2 + 1);
+        assert_eq!(out_events.len(), 1 + 1 + 73 * 2 + 1);
         assert_eq!(
             out_events[0],
             &WireEvent::Out {
@@ -100,16 +100,16 @@ mod tests {
         assert_eq!(report[0], REPORT_DATA);
         assert_eq!(&report[1..], &img.bytes()[..512]);
 
-        // Last block (74) must be 0xFF-padded after byte 16 (37904 - 74*512 = 16 bytes? 74*512=37888, 37904-37888=16!)
-        let WireEvent::Out { report: last_erase, .. } = out_events[2 + 74 * 2] else {
+        // The last block (72) holds 16 bytes and is padded with 0xFF
+        let WireEvent::Out { report: last_erase, .. } = out_events[2 + 72 * 2] else {
             panic!();
         };
-        assert_eq!(last_erase, &vec![REPORT_CMD, CMD_ERASE, 74, 0, 0, 0, 0, 0, 0, 0]);
-        let WireEvent::Out { report: last_prog, .. } = out_events[3 + 74 * 2] else {
+        assert_eq!(last_erase, &vec![REPORT_CMD, CMD_ERASE, 72, 0, 0, 0, 0, 0, 0, 0]);
+        let WireEvent::Out { report: last_prog, .. } = out_events[3 + 72 * 2] else {
             panic!();
         };
         assert_eq!(last_prog[0], REPORT_DATA);
-        assert_eq!(&last_prog[1..17], &img.bytes()[37_888..37_904]);
+        assert_eq!(&last_prog[1..17], &img.bytes()[36_864..36_880]);
         assert!(last_prog[17..].iter().all(|&b| b == 0xff));
 
         assert_eq!(
@@ -227,6 +227,123 @@ mod tests {
                 assert_eq!(sends(&sim), 4);
                 assert_eq!(sim.mode(), Mode::Bootloader);
             }
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_after_the_end_of_the_image() {
+        let sim = |blocks| SimulatedXdm100::new("SIM-END", Firmware(0x0100), 1024, blocks);
+        let img = synthetic_image(Firmware(0x0110), APP_BYTES);
+        let out = flash(&mut sim(46), &img, &fast_opts(), |_| {}).unwrap();
+        assert_eq!(out.blocks_written, 37);
+
+        let longer = synthetic_image(Firmware(0x0110), APP_BYTES + 16);
+        let error = flash(&mut sim(46), &longer, &fast_opts(), |_| {}).unwrap_err();
+        assert!(format!("{error:#}").contains("erase block 37"));
+
+        // Too large for the bootloader: refused before the first erase.
+        let mut small = sim(36);
+        let error = flash(&mut small, &img, &fast_opts(), |_| {}).unwrap_err();
+        assert!(error.to_string().contains("has 37 parts"), "{error}");
+        assert!(small.flash_memory().iter().all(|&b| b == 0xff));
+        let erases = |e: &WireEvent| matches!(e, WireEvent::Out { report, .. } if report[1] == CMD_ERASE);
+        assert!(!small.transcript().iter().any(erases));
+    }
+
+    #[test]
+    fn a_wrong_crc_or_length_is_refused_and_a_real_mic_takes_only_known_images() {
+        let img = synthetic_image(Firmware(0x0110), APP_BYTES);
+        let mut longer = img.bytes().to_vec();
+        longer.extend([0; 16]);
+        let error = FirmwareImage::parse(longer).unwrap_err().to_string();
+        assert!(error.contains("CRC-32"), "{error}");
+
+        // `check_ready` only looks at the image and the rule files. It opens no device.
+        let error = HidrawBus.check_ready(&img).unwrap_err().to_string();
+        assert!(error.contains("not a firmware file this app has been tested with"), "{error}");
+    }
+
+    /// The simulated mic, whose update mode node cannot be opened for the first 3.5 seconds.
+    struct LateAccess {
+        mic: SimulatedXdm100,
+        waited: Duration,
+        first_try: Option<Duration>,
+    }
+
+    impl Bus for LateAccess {
+        type Handle = <SimulatedXdm100 as Bus>::Handle;
+        fn enumerate(&mut self) -> anyhow::Result<Vec<DeviceInfo>> {
+            let found = self.mic.enumerate()?;
+            if found.iter().all(|d| d.pid != BOOTLOADER_PID) {
+                self.waited = Duration::ZERO;
+            }
+            Ok(found)
+        }
+        fn open(&mut self, info: &DeviceInfo) -> anyhow::Result<Self::Handle> {
+            if info.pid == BOOTLOADER_PID {
+                self.first_try.get_or_insert(self.waited);
+                anyhow::ensure!(self.waited >= Duration::from_millis(3500), "permission denied");
+            }
+            self.mic.open(info)
+        }
+        fn sleep(&mut self, duration: Duration) {
+            self.waited += duration;
+            self.mic.sleep(duration);
+        }
+    }
+
+    #[test]
+    fn waits_for_the_bootloader_and_for_access_to_it() {
+        let mut bus = LateAccess {
+            mic: SimulatedXdm100::new("SIM-LATE", Firmware(0x0100), 1024, 46),
+            waited: Duration::ZERO,
+            first_try: None,
+        };
+        let img = synthetic_image(Firmware(0x0110), 2048);
+        flash(&mut bus, &img, &fast_opts(), |_| {}).unwrap();
+        assert!(bus.first_try.unwrap() >= Duration::from_millis(2500));
+    }
+
+    /// Needs RØDE's image and a USB capture of UNIFY updating a fake mic, which are not in the repo.
+    #[test]
+    fn sends_the_same_reports_as_unify() {
+        let dir = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join(".cache/xdm100-fwcheck");
+        let image = dir.join("unify/xdm110-37888.bin");
+        let Ok(capture) = std::fs::read_to_string(dir.join("capture-unify-update.jsonl")) else {
+            eprintln!("skipped: no capture in {}", dir.display());
+            return;
+        };
+        if !image.exists() {
+            eprintln!("skipped: no {}", image.display());
+            return;
+        }
+        let unify: Vec<(String, String)> = capture
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["kind"] == "out")
+            .map(|e| (e["pid"].as_str().unwrap().into(), e["hex"].as_str().unwrap().into()))
+            .collect();
+
+        let img = crate::download::load(&image).unwrap();
+        let mut sim = SimulatedXdm100::new("SIM-CMP", Firmware(0x0100), 1024, 46);
+        flash(&mut sim, &img, &fast_opts(), |_| {}).unwrap();
+        let ours: Vec<(String, String)> = sim
+            .transcript()
+            .iter()
+            .filter_map(|event| match event {
+                WireEvent::Out { pid, report } => Some((
+                    format!("{pid:04x}"),
+                    report.iter().map(|b| format!("{b:02x}")).collect(),
+                )),
+                WireEvent::In { .. } => None,
+            })
+            .collect();
+        assert_eq!(ours.len(), 1 + 1 + 37 * 2 + 1);
+        // Reports after the mic is back in normal mode belong to UNIFY's own use of the mic.
+        assert!(unify.len() >= ours.len());
+        for (n, (a, b)) in unify.iter().zip(&ours).enumerate() {
+            assert!(a == b, "report {n} differs: UNIFY {:.24}, ours {:.24}", a.1, b.1);
         }
     }
 
