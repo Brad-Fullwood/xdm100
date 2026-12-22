@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
-    io::{ErrorKind, Read},
+    io::{ErrorKind, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
     sync::{
@@ -41,6 +41,8 @@ const SESSION_END: Duration = Duration::from_secs(4);
 struct Peer {
     stream: UnixStream,
     pending: Vec<u8>,
+    /// Written by us and not yet taken by the client.
+    unsent: Vec<u8>,
     meters: bool,
 }
 
@@ -91,9 +93,11 @@ pub fn run() -> Result<()> {
     let settings = settings::load()?;
     let mixer = settings::load_mixer()?;
     let pads = settings::load_pads()?;
+    let studio = settings::load_studio()?;
+    let (calls, words_settings) = (settings::load_calls()?, settings::load_words()?);
     let devices = list_audio_devices();
 
-    let (audio, audio_err) = match AudioHandle::start(mixer.clone(), pads.clone()) {
+    let (audio, audio_err) = match AudioHandle::start(mixer.clone(), pads.clone(), studio.clone()) {
         Ok(handle) => (Some(handle), None),
         Err(e) => (None, Some(format!("audio engine: {e:#}"))),
     };
@@ -124,6 +128,9 @@ pub fn run() -> Result<()> {
             mixer,
             pads,
             devices,
+            studio,
+            calls,
+            words_settings,
             error: audio_err.clone(),
             ..State::default()
         },
@@ -373,7 +380,7 @@ impl Service {
 
     fn broadcast(&mut self, event: &Event, to: impl Fn(&Peer) -> bool) {
         self.peers
-            .retain(|p| !to(p) || ipc::send(&p.stream, event).is_ok());
+            .retain_mut(|p| !to(p) || p.send(event));
     }
 
     fn read_meters(&mut self) {
@@ -426,7 +433,10 @@ impl Service {
         fds.extend(
             self.peers
                 .iter()
-                .map(|p| PollFd::new(&p.stream, PollFlags::IN)),
+                .map(|p| {
+                    let out = if p.unsent.is_empty() { PollFlags::empty() } else { PollFlags::OUT };
+                    PollFd::new(&p.stream, PollFlags::IN | out)
+                }),
         );
         match poll(&mut fds, Some(&timeout)) {
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
@@ -434,7 +444,7 @@ impl Service {
         }
         drop(fds);
         let mut requests = vec![];
-        self.peers.retain_mut(|peer| peer.read(&mut requests));
+        self.peers.retain_mut(|peer| peer.flush() && peer.read(&mut requests));
         for request in requests {
             self.handle(request);
         }
@@ -443,6 +453,7 @@ impl Service {
             self.peers.push(Peer {
                 stream,
                 pending: vec![],
+                unsent: vec![],
                 meters: false,
             });
         }
@@ -542,10 +553,11 @@ impl Service {
                 output,
                 preset,
                 format,
+                cuts,
             } => {
                 let tx = self.export_tx.clone();
                 thread::spawn(move || {
-                    let res = match export_recording(&source, &output, preset, format) {
+                    let res = match export_recording(&source, &output, preset, format, &cuts) {
                         Ok(path) => ExportDone {
                             output: Some(path),
                             error: None,
@@ -591,6 +603,27 @@ impl Service {
                     audio.mic_check_replay();
                 }
             }
+            Request::SetStudio(studio) => {
+                self.state.studio = studio.complete();
+                if let Some(audio) = &self.audio {
+                    audio.set_studio(self.state.studio.clone());
+                }
+                if let Err(e) = settings::save_studio(&self.state.studio) {
+                    self.request_error = Some(format!("{e:#}"));
+                }
+            }
+            Request::Tune(_) => {}
+            // Calls
+            Request::SetCalls(_) | Request::CallNotes(_) | Request::ListCalls | Request::ClearCalls => {}
+            // Speech to text
+            Request::SetWords(_)
+            | Request::DownloadModel
+            | Request::RemoveModel
+            | Request::Dictate(_)
+            | Request::Transcribe(_)
+            | Request::GetTranscript(_)
+            | Request::SetCuts { .. }
+            | Request::SaveTranscript { .. } => {}
             Request::Get | Request::Meters(_) => {}
         }
         self.sync_audio_state();
@@ -614,7 +647,27 @@ impl Service {
     }
 }
 
+/// A client that leaves this much unread has stopped reading.
+const UNSENT_MAX: usize = 64 << 20;
+
 impl Peer {
+    /// Send an event, now or when the client has room for it. False when the client has gone.
+    fn send(&mut self, event: &Event) -> bool {
+        ipc::send(&mut self.unsent, event).is_ok() && self.unsent.len() < UNSENT_MAX && self.flush()
+    }
+
+    fn flush(&mut self) -> bool {
+        while !self.unsent.is_empty() {
+            match self.stream.write(&self.unsent) {
+                Ok(0) => return false,
+                Ok(n) => drop(self.unsent.drain(..n)),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
     /// Collect complete requests. False when the client has gone or sent something unreadable.
     fn read(&mut self, requests: &mut Vec<Request>) -> bool {
         let mut buf = [0; 4096];

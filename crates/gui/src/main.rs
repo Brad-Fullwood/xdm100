@@ -1,7 +1,9 @@
 //! The XDM-100 window. `xdm100-gui pads` opens it on the Pads page.
 mod app;
 mod assets;
+mod calls_view;
 mod controls;
+mod dictation_view;
 mod firmware_view;
 mod header;
 mod mic_view;

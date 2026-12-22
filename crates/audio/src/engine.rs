@@ -12,6 +12,7 @@ use xdm100_core::{
     mixer::{ActiveActions, Mix, Mixer, PadStatus, Source},
     protocol::{Effect, Firmware},
     settings::Sound,
+    studio::Studio,
 };
 
 pub struct MixOutputs {
@@ -23,6 +24,7 @@ pub struct MixEngine {
     pub mixer: Mixer,
     pub xdm_sound: Sound,
     pub xdm_firmware: Option<Firmware>,
+    pub studio: Studio,
     pub pads: PadEngine,
     pub recorder: Recorder,
     /// Set while the mic check is on.
@@ -43,6 +45,7 @@ impl MixEngine {
             mixer,
             xdm_sound: Sound::default(),
             xdm_firmware: None,
+            studio: Studio::default(),
             pads: PadEngine::new(),
             recorder: Recorder::new(),
             check: None,

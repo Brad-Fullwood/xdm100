@@ -1,5 +1,6 @@
 //! Protocol, settings, mixer, recordings and service messages for the RØDE XDM-100.
 pub mod apps;
+pub mod calls;
 pub mod device;
 pub mod gain;
 pub mod ipc;
@@ -7,4 +8,6 @@ pub mod mixer;
 pub mod protocol;
 pub mod recording;
 pub mod settings;
+pub mod studio;
 pub mod values;
+pub mod words;

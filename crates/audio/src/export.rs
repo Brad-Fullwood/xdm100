@@ -211,14 +211,40 @@ pub fn write_wav_stereo(path: &Path, frames: &[[f32; 2]], sample_rate: u32, bits
     Ok(())
 }
 
+/// Take parts out, given in seconds, in order and not touching. The sound on both sides of a cut
+/// overlaps for a moment, so that it does not click.
+pub fn cut(frames: &[[f32; 2]], sample_rate: u32, cuts: &[[f64; 2]]) -> Vec<[f32; 2]> {
+    let fade = (sample_rate / 100) as usize;
+    let at = |secs: f64| ((secs.max(0.0) * f64::from(sample_rate)) as usize).min(frames.len());
+    let mut out: Vec<[f32; 2]> = Vec::with_capacity(frames.len());
+    let mut from = 0;
+    for part in cuts.iter().map(Some).chain([None]) {
+        let to = part.map_or(frames.len(), |p| at(p[0])).max(from);
+        let kept = &frames[from..to];
+        let over = fade.min(out.len()).min(kept.len());
+        let start = out.len() - over;
+        for (i, (old, new)) in out[start..].iter_mut().zip(kept).enumerate() {
+            let new_part = (i + 1) as f32 / (over + 1) as f32;
+            *old = std::array::from_fn(|c| old[c] * (1.0 - new_part) + new[c] * new_part);
+        }
+        out.extend(&kept[over..]);
+        from = part.map_or(frames.len(), |p| at(p[1])).max(to);
+    }
+    out
+}
+
 /// Export a recorded WAV file with UNIFY platform loudness normalization and target format.
 pub fn export_recording(
     source: &Path,
     output: &Path,
     preset: ExportPreset,
     format: ExportFormat,
+    cuts: &[[f64; 2]],
 ) -> Result<PathBuf> {
     let (mut frames, sample_rate) = read_wav_stereo(source)?;
+    if !cuts.is_empty() {
+        frames = cut(&frames, sample_rate, cuts);
+    }
     normalize_for_preset(&mut frames, sample_rate, preset);
 
     if let Some(parent) = output.parent() {
@@ -263,5 +289,22 @@ pub fn export_recording(
             ensure!(status.success(), "ffmpeg MP3 export failed");
             Ok(output.to_path_buf())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cut;
+
+    #[test]
+    fn cuts_leave_the_rest_without_a_jump() {
+        let frames: Vec<[f32; 2]> = (0..48_000).map(|i| [(i as f32 * 0.02).sin(); 2]).collect();
+        let out = cut(&frames, 48_000, &[[0.0, 0.1], [0.3, 0.5], [0.9, 2.0]]);
+        // 0.2 s and 0.4 s are left, with one overlap of 10 ms.
+        assert_eq!(out.len(), 48_000 * 6 / 10 - 480);
+        let jump = out.windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
+        assert!(jump < 0.03, "{jump}");
+        assert_eq!(cut(&frames, 48_000, &[]), frames);
+        assert!(cut(&frames, 48_000, &[[0.0, 9.0]]).is_empty());
     }
 }

@@ -1,9 +1,12 @@
 //! Messages between the service and its clients: one JSON object per line on a Unix socket.
 use crate::{
+    calls::{Call, CallSettings, PastCall},
     mixer::{ActiveActions, Mix, Mixer, PadStatus, Pads, Tracks, Virtual},
     protocol::Firmware,
     recording::{ExportFormat, ExportPreset, RecorderState, RecordingEntry},
     settings::Settings,
+    studio::{Studio, StudioMeters, Tune, TuneStep},
+    words::{TextFormat, Transcript, WordsSettings, WordsState},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -67,6 +70,9 @@ pub enum Request {
         output: PathBuf,
         preset: ExportPreset,
         format: ExportFormat,
+        /// Parts to leave out, in seconds.
+        #[serde(default)]
+        cuts: Vec<[f64; 2]>,
     },
     /// Refresh available PipeWire input/output hardware devices.
     ListDevices,
@@ -76,6 +82,30 @@ pub enum Request {
     /// Let a program record a mix, or the XDM-100 itself for `None`. Turns the mixer and the mix
     /// on when needed. The id is [`Listener::id`].
     RouteListener { id: u32, to: Option<Mix> },
+    SetStudio(Studio),
+    /// Set the mic up for the user's voice.
+    Tune(TuneStep),
+    SetCalls(CallSettings),
+    /// Keep the sound of this call and make notes of it when it ends, or stop and throw it away.
+    CallNotes(bool),
+    /// Answered with an [`Event::PastCalls`].
+    ListCalls,
+    /// Forget all past calls. Their recordings stay.
+    ClearCalls,
+    SetWords(WordsSettings),
+    DownloadModel,
+    /// Delete the speech model, or stop its download.
+    RemoveModel,
+    /// Start or stop dictation.
+    Dictate(bool),
+    /// Make a transcript of the recording in this folder.
+    Transcribe(PathBuf),
+    /// Answered with an [`Event::Transcript`].
+    GetTranscript(PathBuf),
+    /// Change which parts of a recording its copies leave out.
+    SetCuts { dir: PathBuf, cuts: Vec<[f64; 2]> },
+    /// Write a transcript to a file. Answered with an [`Event::ExportResult`].
+    SaveTranscript { dir: PathBuf, output: PathBuf, format: TextFormat },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -89,6 +119,12 @@ pub enum Event {
         output: Option<PathBuf>,
         error: Option<String>,
     },
+    /// The call going on now, once a second and when it starts and ends.
+    Call(Option<Call>),
+    /// Newest first.
+    PastCalls(Vec<PastCall>),
+    /// `None` when there is no transcript.
+    Transcript { dir: PathBuf, transcript: Option<Transcript> },
 }
 
 /// Peaks from 0.0 to 1.0. A stage that is off has no `[before, after]`.
@@ -100,6 +136,7 @@ pub struct Meters {
     pub compressor: Option<[f32; 2]>,
     pub channels: BTreeMap<String, [f32; 2]>,
     pub mixes: BTreeMap<Mix, [f32; 2]>,
+    pub studio: StudioMeters,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +221,12 @@ pub struct State {
     pub listeners: Vec<Listener>,
     /// `None` while the mic check is off.
     pub check: Option<CheckState>,
+    pub studio: Studio,
+    /// `None` while the mic is not being set up.
+    pub tune: Option<Tune>,
+    pub calls: CallSettings,
+    pub words_settings: WordsSettings,
+    pub words: WordsState,
     /// Why the last attempt to reach the mic or audio engine failed.
     pub error: Option<String>,
 }

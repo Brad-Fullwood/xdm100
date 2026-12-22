@@ -1,7 +1,10 @@
 //! What the user can set, with ranges and defaults, and where it is saved.
 use crate::{
+    calls::CallSettings,
     protocol::{Command, DeviceParam, ENABLED, Effect, Firmware},
+    studio::Studio,
     values,
+    words::WordsSettings,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -255,12 +258,22 @@ pub fn builtin_presets() -> [(&'static str, Sound); 2] {
     ]
 }
 
+/// A saved sound: the modules inside the mic, and the studio sound when it was saved with it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preset {
+    #[serde(flatten)]
+    pub sound: Sound,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub studio: Option<Studio>,
+}
+
 /// The user's presets by name.
-pub fn presets() -> Result<BTreeMap<String, Sound>> {
+pub fn presets() -> Result<BTreeMap<String, Preset>> {
     Ok(read(&folder()?.join("presets.json"))?.unwrap_or_default())
 }
 
-pub fn save_presets(presets: &BTreeMap<String, Sound>) -> Result<()> {
+pub fn save_presets(presets: &BTreeMap<String, Preset>) -> Result<()> {
     write(&folder()?.join("presets.json"), presets)
 }
 
@@ -280,6 +293,30 @@ pub fn load_pads() -> Result<crate::mixer::Pads> {
 
 pub fn save_pads(pads: &crate::mixer::Pads) -> Result<()> {
     write(&folder()?.join("pads.json"), pads)
+}
+
+pub fn load_studio() -> Result<Studio> {
+    Ok(read::<Studio>(&folder()?.join("studio.json"))?.unwrap_or_default().complete())
+}
+
+pub fn save_studio(studio: &Studio) -> Result<()> {
+    write(&folder()?.join("studio.json"), studio)
+}
+
+pub fn load_calls() -> Result<CallSettings> {
+    Ok(read(&folder()?.join("calls.json"))?.unwrap_or_default())
+}
+
+pub fn save_calls(calls: &CallSettings) -> Result<()> {
+    write(&folder()?.join("calls.json"), calls)
+}
+
+pub fn load_words() -> Result<WordsSettings> {
+    Ok(read(&folder()?.join("words.json"))?.unwrap_or_default())
+}
+
+pub fn save_words(words: &WordsSettings) -> Result<()> {
+    write(&folder()?.join("words.json"), words)
 }
 
 #[cfg(test)]
@@ -328,6 +365,17 @@ mod tests {
             serde_json::from_str::<Settings>("{}").unwrap().complete(),
             Settings::default().complete()
         );
+    }
+
+    #[test]
+    fn presets_from_before_the_studio_sound_still_load() {
+        let old = r#"{"Mine": {"high_pass": "low", "enabled": ["gate"], "values": {"gate_range": 8.0}}}"#;
+        let presets: BTreeMap<String, Preset> = serde_json::from_str(old).unwrap();
+        let mine = &presets["Mine"];
+        assert_eq!((mine.sound.high_pass, mine.sound.get(Param::GateRange)), (HighPass::Low, 8.0));
+        assert_eq!(mine.studio, None);
+        let text = serde_json::to_string(&presets).unwrap();
+        assert_eq!(serde_json::from_str::<BTreeMap<String, Preset>>(&text).unwrap(), presets);
     }
 
     #[test]

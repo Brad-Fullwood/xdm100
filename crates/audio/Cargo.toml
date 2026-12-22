@@ -9,7 +9,9 @@ publish.workspace = true
 anyhow.workspace = true
 hound = "3.5"
 midir = "0.10"
+nnnoiseless = { version = "0.5.2", default-features = false }
 pipewire = { version = "0.10", features = ["v0_3_49"] }
+realfft = "3.5"
 serde.workspace = true
 serde_json.workspace = true
 symphonia = { version = "0.5", features = ["wav", "mp3", "ogg", "vorbis", "flac", "pcm", "aac", "isomp4"] }

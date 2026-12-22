@@ -1,5 +1,7 @@
 //! `xdm100d`: the service that owns the XDM-100 + UNIFY audio engine, and its CLI client.
+mod calls;
 mod service;
+mod words;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -137,7 +139,7 @@ fn main() -> Result<()> {
                 Some("mp3") => ExportFormat::Mp3 { kbps: 320 },
                 Some(other) => bail!("unknown export format '{other}'"),
             };
-            let written = export_recording(&PathBuf::from(src), &PathBuf::from(out), preset, format)?;
+            let written = export_recording(&PathBuf::from(src), &PathBuf::from(out), preset, format, &[])?;
             println!("exported {}", written.display());
             Ok(())
         }

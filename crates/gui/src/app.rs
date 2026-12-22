@@ -1,7 +1,8 @@
 //! The window's state, and how it reacts to the service, the mouse and the keyboard.
 use crate::{
+    calls_view,
     controls::{Control, Grab},
-    firmware_view, header, mic_view, mixer_view, pads_view, recordings_view, theme,
+    dictation_view, firmware_view, header, mic_view, mixer_view, pads_view, recordings_view, theme,
     voice::Pedal,
     workers::{
         self, FirmwareCheck, FirmwareRequest, FirmwareTask, GainRequest, Progress, Update, Workers,
@@ -22,7 +23,7 @@ use xdm100_core::{
     mixer::{FADER, Mix, Mixer, MixerAction, Pad, PadAction, Pads, Sample, Send, Source, Tracks, Voice},
     protocol::Firmware,
     recording::{ExportFormat, ExportPreset, RecordingEntry},
-    settings::{self, Settings, Sound},
+    settings::{self, Preset, Settings, Sound},
 };
 
 actions!(xdm100, [Tab, TabBack]);
@@ -38,18 +39,22 @@ pub const SCOPE: usize = 72;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Mic,
+    Calls,
+    Recordings,
+    Dictation,
     Mixer,
     Pads,
-    Recordings,
     Firmware,
 }
 
 impl Page {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Mic,
+        Self::Calls,
+        Self::Recordings,
+        Self::Dictation,
         Self::Mixer,
         Self::Pads,
-        Self::Recordings,
         Self::Firmware,
     ];
 
@@ -57,6 +62,8 @@ impl Page {
     pub fn name(self) -> &'static str {
         match self {
             Self::Mic => "mic",
+            Self::Calls => "calls",
+            Self::Dictation => "dictation",
             Self::Mixer => "mixer",
             Self::Pads => "pads",
             Self::Recordings => "recordings",
@@ -135,7 +142,7 @@ pub struct MicApp {
     pub(crate) compressor: [Peak; 2],
     pub(crate) channel_meters: BTreeMap<String, [Peak; 2]>,
     pub(crate) mix_meters: BTreeMap<Mix, [Peak; 2]>,
-    pub(crate) presets: BTreeMap<String, Sound>,
+    pub(crate) presets: BTreeMap<String, Preset>,
     pub(crate) naming: Option<String>,
     active_input: Option<InputField>,
     input_focus: FocusHandle,
@@ -294,6 +301,7 @@ impl MicApp {
                     (_, error) => Err(error.unwrap_or_else(|| "no file was written".into())),
                 });
             }
+            Update::Service(Event::Call(_) | Event::PastCalls(_) | Event::Transcript { .. }) => {}
             Update::Gain(gain) => {
                 if !recent(self.gain_edited) {
                     self.gain = gain;
@@ -403,7 +411,8 @@ impl MicApp {
             Page::Firmware => {
                 let _ = self.workers.firmware.send(FirmwareRequest::Check);
             }
-            Page::Mic | Page::Pads => {}
+            Page::Calls => self.send(Request::ListCalls),
+            Page::Mic | Page::Pads | Page::Dictation => {}
         }
         cx.notify();
     }
@@ -509,6 +518,7 @@ impl MicApp {
                             output,
                             preset: app.export_preset,
                             format: app.export_format,
+                            cuts: vec![],
                         });
                     }
                     Ok(Err(e)) => {
@@ -705,7 +715,9 @@ impl MicApp {
                 self.naming = None;
                 self.active_input = None;
                 if !text.is_empty() {
-                    self.presets.insert(text, self.sound().clone());
+                    let studio = (self.sound_of == Source::Xdm100).then(|| self.state.studio.clone());
+                    let preset = Preset { sound: self.sound().clone(), studio };
+                    self.presets.insert(text, preset);
                     self.store_presets(cx);
                 }
             }
@@ -828,6 +840,8 @@ impl Render for MicApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match self.page {
             Page::Mic => mic_view::render(self, window, cx),
+            Page::Calls => calls_view::render(self, cx),
+            Page::Dictation => dictation_view::render(self, cx),
             Page::Mixer => mixer_view::render(self, cx),
             Page::Pads => pads_view::render(self, window, cx),
             Page::Recordings => recordings_view::render(self, window, cx),

@@ -1,4 +1,5 @@
 //! Native Rust PipeWire audio engine, DSP, Voice FX, SMART Pads, Recorder and Exporter.
+pub mod capture;
 pub mod check;
 pub mod dsp;
 pub mod engine;
@@ -328,7 +329,7 @@ mod tests {
         let lufs_before = integrated_lufs(&raw, 48_000);
         assert!(lufs_before < -22.0, "lufs_before={lufs_before}");
 
-        export_recording(&src, &out_wav, ExportPreset::Spotify, ExportFormat::Wav24).unwrap();
+        export_recording(&src, &out_wav, ExportPreset::Spotify, ExportFormat::Wav24, &[]).unwrap();
         let (exported, sr) = read_wav_stereo(&out_wav).unwrap();
         assert_eq!(sr, 48_000);
         let lufs_after = integrated_lufs(&exported, sr);

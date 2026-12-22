@@ -107,10 +107,12 @@ fn presets(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             })),
         );
     }
-    for (name, sound) in &app.presets {
-        let on = app.sound() == sound;
+    let xdm = app.sound_of == Source::Xdm100;
+    for (name, preset) in &app.presets {
+        let studio = preset.studio.clone().filter(|_| xdm);
+        let on = *app.sound() == preset.sound && studio.as_ref().is_none_or(|s| *s == app.state.studio);
         let look = if on { Look::Lit(theme::cream()) } else { Look::Quiet };
-        let (sound, delete) = (sound.clone(), name.clone());
+        let (sound, delete) = (preset.sound.clone(), name.clone());
         row = row.child(
             div()
                 .flex()
@@ -121,7 +123,12 @@ fn presets(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                     name.clone(),
                     look,
                     cx,
-                    move |app, _, cx| app.edit_sound(cx, |s| *s = sound.clone()),
+                    move |app, _, cx| {
+                        app.edit_sound(cx, |s| *s = sound.clone());
+                        if let Some(studio) = studio.clone() {
+                            app.send(Request::SetStudio(studio));
+                        }
+                    },
                 ))
                 .child(
                     button(format!("forget-{name}"), Some("x"), "", Look::Quiet, cx, move |app, _, cx| {

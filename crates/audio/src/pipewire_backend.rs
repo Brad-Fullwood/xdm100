@@ -32,6 +32,7 @@ use xdm100_core::{
     protocol::Firmware,
     recording::RecorderState,
     settings::Sound,
+    studio::Studio,
 };
 
 const BLOCK_FRAMES: usize = 256;
@@ -63,6 +64,7 @@ enum EngineCmd {
         sound: Sound,
     },
     SetPads(Pads),
+    SetStudio(Studio),
     PadPress(u8),
     PadRelease(u8),
     PadStopAll,
@@ -87,7 +89,7 @@ pub struct AudioHandle {
 }
 
 impl AudioHandle {
-    pub fn start(mixer: Mixer, pads: Pads) -> Result<Self> {
+    pub fn start(mixer: Mixer, pads: Pads, studio: Studio) -> Result<Self> {
         let (tx, rx) = channel::channel::<EngineCmd>();
         let snapshot = Arc::new(Mutex::new(AudioSnapshot::default()));
         let snap_bg = snapshot.clone();
@@ -97,7 +99,7 @@ impl AudioHandle {
         let thread = thread::Builder::new()
             .name("xdm100-pipewire".into())
             .spawn(move || {
-                if let Err(e) = run_pipewire_loop(rx, snap_bg.clone(), mixer, pads, for_engine) {
+                if let Err(e) = run_pipewire_loop(rx, snap_bg.clone(), mixer, pads, studio, for_engine) {
                     let mut s = snap_bg.lock().unwrap();
                     s.running = false;
                     s.failed = Some(format!("audio engine: {e:#}"));
@@ -143,6 +145,10 @@ impl AudioHandle {
     pub fn set_pads(&self, pads: Pads) {
         self.load_sounds(pads.clone());
         let _ = self.tx.send(EngineCmd::SetPads(pads));
+    }
+
+    pub fn set_studio(&self, studio: Studio) {
+        let _ = self.tx.send(EngineCmd::SetStudio(studio));
     }
 
     fn load_sounds(&self, pads: Pads) {
@@ -281,7 +287,7 @@ fn demand_stays_open(busy: bool, open: bool, idle_since: Option<Instant>, now: I
     (now.duration_since(since) < DEMAND_HOLD, Some(since))
 }
 
-fn audio_format_pod(channels: u32) -> Vec<u8> {
+pub(crate) fn audio_format_pod(channels: u32) -> Vec<u8> {
     let mut info = AudioInfoRaw::new();
     info.set_format(AudioFormat::F32LE);
     info.set_rate(SAMPLE_RATE as u32);
@@ -649,6 +655,7 @@ fn run_pipewire_loop(
     snapshot: Arc<Mutex<AudioSnapshot>>,
     mixer: Mixer,
     pads: Pads,
+    studio: Studio,
     sounds: Sounds,
 ) -> Result<()> {
     pw::init();
@@ -660,6 +667,7 @@ fn run_pipewire_loop(
     let mut engine = MixEngine::new(mixer.complete());
     engine.pads = PadEngine::with_sounds(sounds);
     engine.pads.set_pads(pads);
+    engine.studio = studio;
     let state = Rc::new(RefCell::new(GraphState {
         engine,
         inputs: HashMap::new(),
@@ -766,6 +774,7 @@ fn run_pipewire_loop(
                     st.engine.set_xdm_hardware(firmware, sound)
                 }
                 EngineCmd::SetPads(pads) => st.engine.pads.set_pads(pads),
+                EngineCmd::SetStudio(studio) => st.engine.studio = studio,
                 EngineCmd::PadPress(id) => st.engine.pads.press(id),
                 EngineCmd::PadRelease(id) => st.engine.pads.release(id),
                 EngineCmd::PadStopAll => st.engine.pads.stop_all(),
