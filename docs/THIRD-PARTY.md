@@ -75,3 +75,12 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Speech to text
+
+`xdm100-words` links these libraries. Their build script downloads them as one ready-made archive from the sherpa-onnx releases, unless `SHERPA_ONNX_LIB_DIR` points to a copy.
+
+- [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) and its `sherpa-onnx` crate, Copyright (c) 2022-2026 Xiaomi Corporation, under the Apache License 2.0
+- [ONNX Runtime](https://github.com/microsoft/onnxruntime), Copyright (c) Microsoft Corporation, under the MIT License
+
+The speech model is not part of this repository. The program downloads it from Hugging Face when you ask for it: [NVIDIA Parakeet TDT 0.6b v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), by NVIDIA, under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). It was changed to the ONNX format with 8-bit numbers by the sherpa-onnx project ([files](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8)).

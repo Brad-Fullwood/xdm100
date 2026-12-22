@@ -5,7 +5,7 @@ use crate::{
         Control, Look, blocked, button, choices, dial, duration, icon, led_row, note, on_rack,
         panel, tip, title,
     },
-    theme,
+    theme, transcript_view,
 };
 use gpui::{
     Bounds, Context, Div, FontWeight, Hsla, MouseButton, MouseDownEvent, Role, SharedString,
@@ -195,7 +195,7 @@ fn age(created: u64) -> String {
 }
 
 /// The shape of the sound. `played` is how far through it is, from 0 to 1.
-fn waveform(peaks: Vec<f32>, played: Option<f32>, colour: Hsla, markers: Vec<f32>) -> impl IntoElement {
+fn waveform(peaks: Vec<f32>, played: Option<f32>, colour: Hsla, markers: Vec<f32>, cuts: Vec<[f32; 2]>) -> impl IntoElement {
     // Drawn relative to its own loudest part, so a quiet recording is still visible.
     let top = peaks.iter().copied().fold(0.0f32, f32::max).max(0.02);
     canvas(|_, _, _| (), move |area, (), window, _| {
@@ -214,7 +214,9 @@ fn waveform(peaks: Vec<f32>, played: Option<f32>, colour: Hsla, markers: Vec<f32
                 point(area.left() + px(i as f32 * 4.0), middle - height / 2.),
                 size(px(2.6), height),
             );
-            let colour = if past || played.is_none() { colour } else { colour.opacity(0.42) };
+            let at = (i as f32 + 0.5) / count as f32;
+            let cut = cuts.iter().any(|[from, to]| (*from..*to).contains(&at));
+            let colour = if cut { colour.opacity(0.16) } else if past || played.is_none() { colour } else { colour.opacity(0.42) };
             window.paint_quad(fill(bar, colour).corner_radii(px(1.3)));
         }
         for marker in &markers {
@@ -250,6 +252,7 @@ fn player(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Contex
         .iter()
         .map(|m| (m.time_secs / length).clamp(0.0, 1.0) as f32)
         .collect();
+    let cuts = app.reading.cuts().iter().map(|cut| cut.map(|t| (t / length) as f32)).collect();
     let sound = entry.mix_file.clone();
     let folder = entry.dir.clone();
     let doomed = entry.dir.clone();
@@ -295,7 +298,7 @@ fn player(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Contex
                         .absolute()
                         .inset_0(),
                 )
-                .child(waveform(entry.peaks.clone(), played, theme::compressor(), markers))
+                .child(waveform(entry.peaks.clone(), played, theme::compressor(), markers, cuts))
                 .into_any_element()
         });
     let name = if app.renaming.is_some() {
@@ -412,6 +415,7 @@ fn player(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Contex
                 .child(div().text_color(theme::dim()).children(describe_loudness(entry))),
         )
         .when(!entry.markers.is_empty(), |s| s.child(flags))
+        .child(transcript_view::render(app, entry, window, cx))
         .child(share(app, cx))
 }
 
@@ -496,20 +500,10 @@ fn share(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                     })
                     .into_any_element()
                 })
-                .children(app.export_result.as_ref().map(|result| match result {
-                    Ok(path) => div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(icon("check", 18., theme::live()))
-                        .child(format!("Saved {}", path.display())),
-                    Err(why) => div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(icon("triangle-alert", 18., theme::amber()))
-                        .child(format!("Not saved: {why}")),
-                })),
+                .when(!app.reading.cuts().is_empty(), |s| {
+                    s.child(note("Without the parts you left out of the text above."))
+                })
+                .children(app.export_result.as_ref().map(transcript_view::result_line)),
         )
 }
 
@@ -550,6 +544,7 @@ fn library(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                     entry.peaks.clone(),
                     None,
                     if chosen { theme::compressor() } else { theme::dim() },
+                    Vec::new(),
                     Vec::new(),
                 ))),
         );

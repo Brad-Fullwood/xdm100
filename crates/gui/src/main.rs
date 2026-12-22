@@ -11,6 +11,7 @@ mod mixer_view;
 mod pads_view;
 mod recordings_view;
 mod theme;
+mod transcript_view;
 mod voice;
 mod workers;
 

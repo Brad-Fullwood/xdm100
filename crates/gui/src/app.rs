@@ -3,6 +3,7 @@ use crate::{
     calls_view,
     controls::{Control, Grab},
     dictation_view, firmware_view, header, mic_view, mixer_view, pads_view, recordings_view, theme,
+    transcript_view::Reading,
     voice::Pedal,
     workers::{
         self, FirmwareCheck, FirmwareRequest, FirmwareTask, GainRequest, Progress, Update, Workers,
@@ -24,6 +25,7 @@ use xdm100_core::{
     protocol::Firmware,
     recording::{ExportFormat, ExportPreset, RecordingEntry},
     settings::{self, Preset, Settings, Sound},
+    words::WordsSettings,
 };
 
 actions!(xdm100, [Tab, TabBack]);
@@ -78,12 +80,15 @@ pub enum InputField {
     PadName,
     MarkerLabel,
     RecordingName,
+    Search,
+    Term,
 }
 
 /// Something that needs a second click.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Confirm {
     DeleteRecording(PathBuf),
+    DeleteModel,
     ClearPad(u8),
     ResetMixer,
     Install,
@@ -129,6 +134,11 @@ pub struct MicApp {
     pub(crate) export_result: Option<Result<PathBuf, String>>,
     marker_label: String,
     pub(crate) renaming: Option<String>,
+    pub(crate) reading: Reading,
+    /// A name or term being typed for the vocabulary.
+    term: String,
+    /// The copy button that was just pressed.
+    pub(crate) copied: Option<&'static str>,
     pub(crate) firmware_check: Option<Result<FirmwareCheck, String>>,
     /// The firmware step running now, or the last one.
     pub(crate) firmware_task: Option<(FirmwareTask, Progress)>,
@@ -219,6 +229,9 @@ impl MicApp {
             export_result: None,
             marker_label: String::new(),
             renaming: None,
+            reading: Reading::new(),
+            term: String::new(),
+            copied: None,
             firmware_check: None,
             firmware_task: None,
             rehearsed: false,
@@ -267,6 +280,7 @@ impl MicApp {
                     self.pads = state.pads.clone();
                 }
                 self.state = state;
+                self.hear_position(cx);
             }
             Update::Service(Event::Meters(meters)) => {
                 self.output.update(meters.output);
@@ -295,13 +309,22 @@ impl MicApp {
                 self.recordings = list;
             }
             Update::Service(Event::ExportResult { output, error }) => {
-                self.exporting = false;
-                self.export_result = Some(match (output, error) {
+                let text = self.reading.saving.take_if(|path| !self.exporting || Some(&*path) == output.as_ref());
+                let result = match (output, error) {
                     (Some(path), None) => Ok(path),
                     (_, error) => Err(error.unwrap_or_else(|| "no file was written".into())),
-                });
+                };
+                if text.is_some() {
+                    self.reading.saved = Some(result);
+                } else {
+                    self.exporting = false;
+                    self.export_result = Some(result);
+                }
             }
-            Update::Service(Event::Call(_) | Event::PastCalls(_) | Event::Transcript { .. }) => {}
+            Update::Service(Event::Transcript { dir, transcript }) => {
+                self.receive_transcript(dir, transcript);
+            }
+            Update::Service(Event::Call(_) | Event::PastCalls(_)) => {}
             Update::Gain(gain) => {
                 if !recent(self.gain_edited) {
                     self.gain = gain;
@@ -357,6 +380,12 @@ impl MicApp {
         cx.notify();
     }
 
+    pub(crate) fn edit_words(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut WordsSettings)) {
+        change(&mut self.state.words_settings);
+        self.send(Request::SetWords(self.state.words_settings.clone()));
+        cx.notify();
+    }
+
     pub(crate) fn sound(&self) -> &Sound {
         if self.sound_of == Source::Xdm100 {
             &self.settings.sound
@@ -389,6 +418,7 @@ impl MicApp {
         self.export_result = None;
         self.renaming = None;
         self.confirm = None;
+        self.open_transcript();
         cx.notify();
     }
 
@@ -407,7 +437,10 @@ impl MicApp {
         self.confirm = None;
         match page {
             Page::Mixer => self.send(Request::ListDevices),
-            Page::Recordings => self.send(Request::ListRecordings),
+            Page::Recordings => {
+                self.send(Request::ListRecordings);
+                self.open_transcript();
+            }
             Page::Firmware => {
                 let _ = self.workers.firmware.send(FirmwareRequest::Check);
             }
@@ -495,14 +528,15 @@ impl MicApp {
         });
     }
 
-    pub(crate) fn export(&mut self, cx: &mut Context<Self>) {
+    /// Ask where to save something made from the open recording.
+    pub(crate) fn ask_where(
+        &mut self,
+        extension: &str,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Result<PathBuf, String>) + 'static,
+    ) {
         let Some(entry) = self.recording() else { return };
-        let suggested = format!(
-            "{}.{}",
-            entry.name.replace(['/', ':'], "-"),
-            self.export_format.extension()
-        );
-        let source = entry.mix_file.clone();
+        let suggested = format!("{}.{extension}", entry.name.replace(['/', ':'], "-"));
         let home = std::env::var_os("HOME").map_or_else(|| entry.dir.clone(), PathBuf::from);
         let folder = Some(home.join("Music")).filter(|m| m.is_dir()).unwrap_or(home);
         let answer = cx.prompt_for_new_path(&folder, Some(&suggested));
@@ -510,26 +544,33 @@ impl MicApp {
             let result = answer.await;
             let _ = this.update(cx, |app, cx| {
                 match result {
-                    Ok(Ok(Some(output))) => {
-                        app.exporting = true;
-                        app.export_result = None;
-                        app.send(Request::ExportRecording {
-                            source,
-                            output,
-                            preset: app.export_preset,
-                            format: app.export_format,
-                            cuts: vec![],
-                        });
-                    }
-                    Ok(Err(e)) => {
-                        app.export_result = Some(Err(format!("the file picker did not open: {e:#}")))
-                    }
+                    Ok(Ok(Some(output))) => then(app, Ok(output)),
+                    Ok(Err(e)) => then(app, Err(format!("the file picker did not open: {e:#}"))),
                     _ => {}
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(crate) fn export(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = self.recording().map(|r| r.mix_file.clone()) else { return };
+        let cuts = self.reading.cuts().to_vec();
+        self.ask_where(self.export_format.extension(), cx, move |app, answer| match answer {
+            Ok(output) => {
+                app.exporting = true;
+                app.export_result = None;
+                app.send(Request::ExportRecording {
+                    source,
+                    output,
+                    preset: app.export_preset,
+                    format: app.export_format,
+                    cuts,
+                });
+            }
+            Err(why) => app.export_result = Some(Err(why)),
+        });
     }
 
     fn edit_sample(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Sample)) {
@@ -689,6 +730,8 @@ impl MicApp {
                 .unwrap_or_default(),
             InputField::MarkerLabel => self.marker_label.clone(),
             InputField::RecordingName => self.renaming.clone().unwrap_or_default(),
+            InputField::Search => self.reading.search.clone(),
+            InputField::Term => self.term.clone(),
         }
     }
 
@@ -698,6 +741,11 @@ impl MicApp {
             InputField::PadName => self.edit_pad(cx, |pad| pad.name = value),
             InputField::MarkerLabel => self.marker_label = value,
             InputField::RecordingName => self.renaming = Some(value),
+            InputField::Search => {
+                self.reading.search = value;
+                self.reading.find();
+            }
+            InputField::Term => self.term = value,
         }
     }
 
@@ -735,18 +783,34 @@ impl MicApp {
                 }
             }
             InputField::PadName => self.active_input = None,
+            InputField::Search => self.reading.next_hit(false),
+            InputField::Term => {
+                self.term.clear();
+                self.edit_words(cx, |s| {
+                    for term in text.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                        s.vocabulary.retain(|old| !old.eq_ignore_ascii_case(term));
+                        s.vocabulary.push(term.to_owned());
+                    }
+                });
+            }
         }
         cx.notify();
     }
 
     fn handle_input_key(&mut self, field: InputField, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let max_len: usize = if field == InputField::RecordingName { 80 } else { 30 };
+        let max_len: usize = match field {
+            InputField::RecordingName | InputField::Search | InputField::Term => 80,
+            _ => 30,
+        };
         let mut val = self.field_value(field);
         match event.keystroke.key.as_str() {
             "escape" => {
                 self.naming = None;
                 self.renaming = None;
                 self.active_input = None;
+                if field == InputField::Search {
+                    self.set_field_value(field, String::new(), cx);
+                }
             }
             "backspace" => {
                 val.pop();
@@ -841,7 +905,7 @@ impl Render for MicApp {
         let page = match self.page {
             Page::Mic => mic_view::render(self, window, cx),
             Page::Calls => calls_view::render(self, cx),
-            Page::Dictation => dictation_view::render(self, cx),
+            Page::Dictation => dictation_view::render(self, window, cx),
             Page::Mixer => mixer_view::render(self, cx),
             Page::Pads => pads_view::render(self, window, cx),
             Page::Recordings => recordings_view::render(self, window, cx),
