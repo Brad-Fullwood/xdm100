@@ -92,19 +92,21 @@ pub fn integrated_lufs(frames: &[[f32; 2]], sample_rate: u32) -> f64 {
     -0.691 + 10.0 * (sum_rel / count_rel as f64).log10()
 }
 
-/// Apply loudness gain and smooth lookahead true-peak limiting to stay under `true_peak_db`.
-pub fn normalize_for_preset(frames: &mut [[f32; 2]], sample_rate: u32, preset: ExportPreset) -> f64 {
-    let (target_lufs, true_peak_db) = preset.loudness();
-    let current = integrated_lufs(frames, sample_rate);
-    let gain_db = if current <= -65.0 {
+/// Gain in dB that moves a mix measured at `current` LUFS to `target`, clamped to `range`.
+/// Mixes at or below -65 LUFS are near silence, so they get no gain.
+pub fn gain_towards(current: f64, target: f64, range: (f64, f64)) -> f64 {
+    if current <= -65.0 {
         0.0
     } else {
-        (target_lufs - current).clamp(-24.0, 24.0)
-    };
-    let gain = db_to_lin(gain_db as f32);
-    let ceiling = db_to_lin(true_peak_db as f32);
+        (target - current).clamp(range.0, range.1)
+    }
+}
 
-    // Apply gain then gentle true-peak limiter (fast attack, 60 ms release)
+/// Apply `gain_db` then a smooth lookahead true-peak limiter (fast attack, 60 ms release) that
+/// keeps peaks under `ceiling_db`.
+pub fn apply_gain_and_limit(frames: &mut [[f32; 2]], sample_rate: u32, gain_db: f64, ceiling_db: f64) {
+    let gain = db_to_lin(gain_db as f32);
+    let ceiling = db_to_lin(ceiling_db as f32);
     let release = (-1.0 / (0.060 * sample_rate as f32)).exp();
     let mut env = 1.0f32;
     for frame in frames.iter_mut() {
@@ -120,7 +122,28 @@ pub fn normalize_for_preset(frames: &mut [[f32; 2]], sample_rate: u32, preset: E
         frame[0] = (l * env).clamp(-ceiling, ceiling);
         frame[1] = (r * env).clamp(-ceiling, ceiling);
     }
+}
+
+/// Level frames measured at `current` LUFS towards `target_lufs` within `gain_range`, then limit
+/// them under `ceiling_db`. Returns the gain applied in dB.
+pub fn level_to_target(
+    frames: &mut [[f32; 2]],
+    sample_rate: u32,
+    current: f64,
+    target_lufs: f64,
+    ceiling_db: f64,
+    gain_range: (f64, f64),
+) -> f64 {
+    let gain_db = gain_towards(current, target_lufs, gain_range);
+    apply_gain_and_limit(frames, sample_rate, gain_db, ceiling_db);
     gain_db
+}
+
+/// Apply loudness gain and smooth lookahead true-peak limiting to stay under `true_peak_db`.
+pub fn normalize_for_preset(frames: &mut [[f32; 2]], sample_rate: u32, preset: ExportPreset) -> f64 {
+    let (target_lufs, true_peak_db) = preset.loudness();
+    let current = integrated_lufs(frames, sample_rate);
+    level_to_target(frames, sample_rate, current, target_lufs, true_peak_db, (-24.0, 24.0))
 }
 
 pub fn read_wav_stereo(path: &Path) -> Result<(Vec<[f32; 2]>, u32)> {

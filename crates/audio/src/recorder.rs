@@ -1,5 +1,8 @@
 //! Non-blocking stereo and multitrack WAV recorder + built-in audition player.
-use crate::{dsp::SAMPLE_RATE, export::read_wav_stereo};
+use crate::{
+    dsp::SAMPLE_RATE,
+    export::{integrated_lufs, level_to_target, read_wav_stereo, write_wav_stereo},
+};
 use anyhow::Result;
 use hound::{SampleFormat, WavSpec, WavWriter};
 use std::{
@@ -11,9 +14,10 @@ use std::{
     thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
 };
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use xdm100_core::{
     mixer::Tracks,
-    recording::{Marker, RecorderState, RecordingEntry, recordings_dir, save_recording_meta},
+    recording::{Marker, PEAKS, RecorderState, RecordingEntry, recordings_dir, save_recording_meta},
 };
 
 enum RecMsg {
@@ -52,6 +56,10 @@ impl Recorder {
         self.active.is_some()
     }
 
+    pub fn is_auditioning(&self) -> bool {
+        self.audition.is_some()
+    }
+
     pub fn start(
         &mut self,
         tracks: Tracks,
@@ -69,7 +77,7 @@ impl Recorder {
         let display_name = name
             .map(|n| n.trim().to_owned())
             .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| format!("Recording {now}"));
+            .unwrap_or_else(|| default_recording_name(now));
         let dir = recordings_dir()?.join(&id);
         std::fs::create_dir_all(&dir)?;
 
@@ -171,7 +179,10 @@ impl Recorder {
         }
     }
 
-    pub fn stop(&mut self) -> Result<Option<RecordingEntry>> {
+    /// Finalises the WAV files, then levels and analyses the mix on a background thread.
+    /// The entry returned here has no loudness or peaks yet. [`analysis_generation`] changes
+    /// once they are saved.
+    pub fn stop(&mut self, auto_level: bool) -> Result<Option<RecordingEntry>> {
         let Some(mut session) = self.active.take() else {
             return Ok(None);
         };
@@ -179,7 +190,13 @@ impl Recorder {
         let _ = session.worker.join();
         session.entry.duration_secs = session.frames_written as f64 / SAMPLE_RATE as f64;
         save_recording_meta(&session.entry)?;
-        Ok(Some(session.entry))
+        let entry = session.entry.clone();
+        thread::spawn(move || {
+            if analyse_recording(session.entry, auto_level).is_ok() {
+                ANALYSIS_GENERATION.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        Ok(Some(entry))
     }
 
     pub fn start_audition(&mut self, path: Option<&Path>) -> Result<()> {
@@ -217,6 +234,14 @@ impl Recorder {
         }
     }
 
+    /// Moves the audition position to `seconds`, kept within the file.
+    pub fn seek(&mut self, seconds: f64) {
+        if let Some(p) = &mut self.audition {
+            let frame = (seconds.max(0.0) * p.sample_rate.max(1) as f64) as usize;
+            p.pos = frame.min(p.frames.len());
+        }
+    }
+
     pub fn state(&self) -> RecorderState {
         let mut st = match &self.active {
             Some(s) => RecorderState {
@@ -243,4 +268,196 @@ pub struct AuditionPlayer {
     pub frames: Vec<[f32; 2]>,
     pub sample_rate: u32,
     pub pos: usize,
+}
+
+/// Bumped each time a recording's loudness and peaks are saved. The service compares it to
+/// decide when to send the recordings list again.
+static ANALYSIS_GENERATION: AtomicU64 = AtomicU64::new(0);
+static BACKFILL_RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub fn analysis_generation() -> u64 {
+    ANALYSIS_GENERATION.load(Ordering::SeqCst)
+}
+
+/// Names a new recording by its local start time, such as "22 Dec 19:05". Uses `date` because
+/// no date crate is a dependency. Falls back to the unix time when `date` fails.
+fn default_recording_name(unix_secs: u64) -> String {
+    std::process::Command::new("date")
+        .args(["-d", &format!("@{unix_secs}"), "+%-d %b %H:%M"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("Recording {unix_secs}"))
+}
+
+/// Loudness and peaks of a mix, plus the gain applied when it was levelled.
+pub struct Analysis {
+    /// Set only when the frames were levelled and must be written back.
+    pub levelled_db: Option<f64>,
+    pub loudness: f64,
+    pub peaks: Vec<f32>,
+}
+
+/// Levels `frames` to -16 LUFS with a -1 dBFS ceiling when `auto_level` is on and the mix is
+/// above -65 LUFS. Gain is limited to -12..=+40 dB. Peaks and loudness describe the frames
+/// as they are after this call.
+pub fn level_mix(frames: &mut [[f32; 2]], sample_rate: u32, auto_level: bool) -> Analysis {
+    let measured = integrated_lufs(frames, sample_rate);
+    let levelled_db = (auto_level && measured > -65.0).then(|| {
+        level_to_target(frames, sample_rate, measured, -16.0, -1.0, (-12.0, 40.0))
+    });
+    let loudness = if levelled_db.is_some() {
+        integrated_lufs(frames, sample_rate)
+    } else {
+        measured
+    };
+    Analysis {
+        levelled_db,
+        loudness,
+        peaks: peaks(frames),
+    }
+}
+
+/// Up to [`PEAKS`] maxima of |sample| over evenly sized spans of `frames`.
+pub fn peaks(frames: &[[f32; 2]]) -> Vec<f32> {
+    let bins = PEAKS.min(frames.len());
+    (0..bins)
+        .map(|i| {
+            let start = i * frames.len() / bins;
+            let end = (i + 1) * frames.len() / bins;
+            frames[start..end]
+                .iter()
+                .fold(0.0f32, |max, f| max.max(f[0].abs()).max(f[1].abs()))
+        })
+        .collect()
+}
+
+/// Levels the mix file of `entry` in place when asked, then saves loudness and peaks to the
+/// recording metadata. The levelled file replaces mix.wav by a rename, so readers see one
+/// complete file.
+fn analyse_recording(mut entry: RecordingEntry, auto_level: bool) -> Result<()> {
+    let (mut frames, sample_rate) = read_wav_stereo(&entry.mix_file)?;
+    let analysis = level_mix(&mut frames, sample_rate, auto_level);
+    if analysis.levelled_db.is_some() {
+        let tmp = entry.dir.join("mix.levelling.wav");
+        write_wav_stereo(&tmp, &frames, sample_rate, 24)?;
+        std::fs::rename(&tmp, &entry.mix_file)?;
+    }
+    entry.levelled_db = analysis.levelled_db;
+    entry.loudness = Some(analysis.loudness);
+    entry.peaks = analysis.peaks;
+    save_recording_meta(&entry)
+}
+
+/// Computes loudness and peaks for listed recordings that lack them, without changing audio.
+/// Runs on one background thread at a time. Recordings that fail are skipped, and the
+/// generation only moves when something was saved, so a broken file cannot cause a loop.
+pub fn backfill_analysis(entries: &[RecordingEntry]) {
+    let missing: Vec<RecordingEntry> = entries
+        .iter()
+        .filter(|e| e.loudness.is_none() && e.mix_file.exists())
+        .cloned()
+        .collect();
+    if missing.is_empty() || BACKFILL_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    thread::spawn(move || {
+        for entry in missing {
+            if analyse_recording(entry, false).is_ok() {
+                ANALYSIS_GENERATION.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        BACKFILL_RUNNING.store(false, Ordering::SeqCst);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(amplitude: f32, seconds: usize, sample_rate: u32) -> Vec<[f32; 2]> {
+        (0..seconds * sample_rate as usize)
+            .map(|n| {
+                let s = amplitude * (std::f32::consts::TAU * 1000.0 * n as f32 / sample_rate as f32).sin();
+                [s, s]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_minus_45_lufs_tone_levels_to_minus_16_under_the_ceiling() {
+        let sr = 48_000;
+        // A 1 kHz sine of amplitude A on both channels measures -0.691 + 20 log10(A) LUFS.
+        let mut frames = tone(0.0061, 4, sr);
+        let before = integrated_lufs(&frames, sr);
+        assert!((before + 45.0).abs() < 1.0, "before: {before}");
+        let analysis = level_mix(&mut frames, sr, true);
+        assert!(analysis.levelled_db.is_some());
+        assert!((analysis.loudness + 16.0).abs() <= 1.0, "after: {}", analysis.loudness);
+        let peak_db = 20.0 * analysis.peaks.iter().fold(0.0f32, |m, &p| m.max(p)).log10();
+        assert!(peak_db <= -1.0 + 0.1, "peak: {peak_db}");
+    }
+
+    #[test]
+    fn auto_level_off_keeps_the_audio_and_still_measures() {
+        let sr = 48_000;
+        let mut frames = tone(0.0061, 2, sr);
+        let original = frames.clone();
+        let analysis = level_mix(&mut frames, sr, false);
+        assert!(analysis.levelled_db.is_none());
+        assert_eq!(frames, original);
+        assert!((analysis.loudness + 45.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn near_silence_is_not_levelled() {
+        let sr = 48_000;
+        let mut frames = vec![[0.0f32; 2]; sr as usize];
+        let analysis = level_mix(&mut frames, sr, true);
+        assert!(analysis.levelled_db.is_none());
+        assert!(analysis.peaks.iter().all(|&p| p == 0.0));
+    }
+
+    #[test]
+    fn peaks_take_the_max_of_each_span() {
+        // Four frames are fewer than PEAKS, so each frame is its own span.
+        let frames = [[0.1, -0.4], [0.2, 0.0], [-0.9, 0.3], [0.0, 0.0]];
+        assert_eq!(peaks(&frames), vec![0.4, 0.2, 0.9, 0.0]);
+    }
+
+    #[test]
+    fn peak_count_is_capped_and_short_files_get_one_per_frame() {
+        let long = vec![[0.5f32, 0.5]; PEAKS * 3];
+        assert_eq!(peaks(&long).len(), PEAKS);
+        let short = vec![[0.5f32, 0.5]; 7];
+        assert_eq!(peaks(&short).len(), 7);
+        assert!(peaks(&[]).is_empty());
+    }
+
+    #[test]
+    fn seek_clamps_to_the_file() {
+        let mut rec = Recorder::new();
+        rec.audition = Some(AuditionPlayer {
+            path: PathBuf::from("mix.wav"),
+            frames: vec![[0.0; 2]; 100],
+            sample_rate: 10,
+            pos: 0,
+        });
+        rec.seek(3.0);
+        assert_eq!(rec.audition.as_ref().unwrap().pos, 30);
+        rec.seek(-1.0);
+        assert_eq!(rec.audition.as_ref().unwrap().pos, 0);
+        rec.seek(1000.0);
+        assert_eq!(rec.audition.as_ref().unwrap().pos, 100);
+    }
+
+    #[test]
+    fn default_name_is_a_local_day_and_time() {
+        let name = default_recording_name(1_766_430_300);
+        let parts: Vec<&str> = name.split(' ').collect();
+        assert_eq!(parts.len(), 3, "{name}");
+        assert!(parts[2].contains(':'), "{name}");
+    }
 }
