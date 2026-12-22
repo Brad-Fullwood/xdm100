@@ -1,9 +1,10 @@
-//! Background threads for IPC, WirePlumber gain, and offline firmware simulation.
+//! Background threads: the service's socket, the mic's gain, and the firmware command.
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use std::{
-    os::unix::net::UnixStream,
-    path::{Path, PathBuf},
-    process::Command,
+    io::{BufRead, BufReader},
+    os::unix::{net::UnixStream, process::CommandExt},
+    path::PathBuf,
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
@@ -11,25 +12,64 @@ use std::{
     thread,
     time::Duration,
 };
+use serde::Deserialize;
 use xdm100_core::{
     gain,
     ipc::{self, Client, Event, Request},
-    protocol::Firmware,
-};
-use xdm100_firmware::{
-    flasher::{FlashOptions, flash},
-    image::{FirmwareImage, ImageSummary},
-    simulator::{Fault, SimulatedXdm100},
 };
 
 pub const LISTEN: Duration = Duration::from_secs(8);
 
-#[derive(Clone, Debug)]
-pub struct FirmwareReport {
-    pub path: PathBuf,
-    pub summary: ImageSummary,
-    pub simulation_lines: Vec<String>,
-    pub simulated_ok: bool,
+/// What `xdm100d firmware check --json` prints.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct FirmwareCheck {
+    pub connected: Option<String>,
+    /// The mic was left part way through an update.
+    pub update_mode: bool,
+    pub latest: String,
+    /// The new version is already downloaded.
+    pub cached: bool,
+    pub checks: Vec<Check>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Check {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// One line of progress from the firmware command.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Progress {
+    pub percent: f32,
+    pub message: String,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareTask {
+    Fetch,
+    /// The whole update against a simulated mic.
+    Rehearse,
+    /// Writes to the real mic.
+    Install,
+    /// Let this user write to a mic in update mode.
+    AllowAccess,
+}
+
+impl FirmwareTask {
+    fn arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::Fetch => &["fetch"],
+            Self::Rehearse => &["update", "--simulate"],
+            Self::Install => &["update", "--yes"],
+            Self::AllowAccess => &["install-rules"],
+        }
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -40,7 +80,8 @@ pub enum Update {
     /// `None` when PipeWire has no XDM-100.
     Gain(Option<f32>),
     Assist(Result<f32, String>),
-    Firmware(Result<FirmwareReport, String>),
+    FirmwareCheck(Result<FirmwareCheck, String>),
+    FirmwareProgress(FirmwareTask, Progress),
 }
 
 pub enum GainRequest {
@@ -49,8 +90,8 @@ pub enum GainRequest {
 }
 
 pub enum FirmwareRequest {
-    Inspect(PathBuf),
-    Simulate(PathBuf),
+    Check,
+    Run(FirmwareTask),
 }
 
 pub struct Workers {
@@ -183,81 +224,77 @@ fn control_gain(requests: &Receiver<GainRequest>, updates: &UnboundedSender<Upda
     }
 }
 
+/// The service program next to this one, or the one on the path.
+fn firmware_command(arguments: &[&str]) -> Command {
+    let beside = std::env::current_exe()
+        .map(|exe| exe.with_file_name("xdm100d"))
+        .ok()
+        .filter(|path| path.is_file());
+    let mut command = Command::new(beside.unwrap_or_else(|| PathBuf::from("xdm100d")));
+    command
+        .arg("firmware")
+        .args(arguments)
+        .arg("--json")
+        .stdin(Stdio::null())
+        // Its own group, so closing the window does not stop an update.
+        .process_group(0);
+    command
+}
+
 fn run_firmware_tasks(requests: &Receiver<FirmwareRequest>, updates: &UnboundedSender<Update>) {
-    while let Ok(req) = requests.recv() {
-        let result = match req {
-            FirmwareRequest::Inspect(path) => inspect_only(&path),
-            FirmwareRequest::Simulate(path) => simulate_suite(&path),
+    while let Ok(request) = requests.recv() {
+        let alive = match request {
+            FirmwareRequest::Check => updates.unbounded_send(Update::FirmwareCheck(check())),
+            FirmwareRequest::Run(task) => {
+                let end = run(task, |line| {
+                    let _ = updates.unbounded_send(Update::FirmwareProgress(task, line));
+                });
+                if let Err(error) = end {
+                    let _ = updates.unbounded_send(Update::FirmwareProgress(
+                        task,
+                        Progress {
+                            done: true,
+                            error: Some(error),
+                            ..Progress::default()
+                        },
+                    ));
+                }
+                updates.unbounded_send(Update::FirmwareCheck(check()))
+            }
         };
-        if updates.unbounded_send(Update::Firmware(result)).is_err() {
+        if alive.is_err() {
             return;
         }
     }
 }
 
-fn inspect_only(path: &Path) -> Result<FirmwareReport, String> {
-    let img = FirmwareImage::from_file(path).map_err(|e| format!("{e:#}"))?;
-    Ok(FirmwareReport {
-        path: path.to_path_buf(),
-        summary: img.summary,
-        simulation_lines: Vec::new(),
-        simulated_ok: false,
-    })
+fn check() -> Result<FirmwareCheck, String> {
+    let output = firmware_command(&["check"])
+        .output()
+        .map_err(|e| format!("could not start xdm100d: {e}"))?;
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| String::from_utf8_lossy(&output.stderr).trim().to_owned())
 }
 
-/// Runs the full offline bootloader simulation suite against `SimulatedXdm100`.
-/// Never opens `/dev/hidraw*` or sends packets to real hardware.
-fn simulate_suite(path: &Path) -> Result<FirmwareReport, String> {
-    let img = FirmwareImage::from_file(path).map_err(|e| format!("{e:#}"))?;
-    let opts = FlashOptions {
-        allow_downgrade: true,
-        allow_reinstall: true,
-        reenum_timeout: Duration::from_secs(2),
-        poll_interval: Duration::from_millis(5),
-    };
-    let mut lines = Vec::new();
-
-    for bs in [512u16, 1024u16] {
-        let mut sim = SimulatedXdm100::new("SIM-XDM100", Firmware(0x0100), bs, 256);
-        let outcome = flash(&mut sim, &img, &opts, |_| {}).map_err(|e| format!("{e:#}"))?;
-        if &sim.flash_memory()[..img.bytes().len()] != img.bytes() {
-            return Err(format!("flash memory mismatch at block size {bs}"));
+/// Passes on each line of progress. An error means the command ended without a last line.
+fn run(task: FirmwareTask, mut progress: impl FnMut(Progress)) -> Result<(), String> {
+    let mut child = firmware_command(task.arguments())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not start xdm100d: {e}"))?;
+    let output = child.stdout.take().expect("piped above");
+    let mut finished = false;
+    for line in BufReader::new(output).lines().map_while(Result::ok) {
+        if let Ok(line) = serde_json::from_str::<Progress>(&line) {
+            finished |= line.done;
+            progress(line);
         }
-        lines.push(format!(
-            "PASS clean upgrade (block_size={bs}): {} -> {} ({} blocks, verified byte-for-byte)",
-            outcome.previous_version.unwrap_or(Firmware(0x0100)),
-            outcome.new_version,
-            outcome.blocks_written
-        ));
     }
-
-    let mut sim = SimulatedXdm100::new("SIM-RECOVER", Firmware(0x0100), 512, 256)
-        .with_fault(Fault::DisconnectOnProgram(7));
-    if flash(&mut sim, &img, &opts, |_| {}).is_ok() {
-        return Err("mid-flash disconnect did not trigger an error".into());
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if finished {
+        Ok(())
+    } else {
+        Err(format!("the firmware command stopped early ({status})"))
     }
-    sim.clear_faults();
-    sim.reconnect_bootloader();
-    let rec = flash(&mut sim, &img, &opts, |_| {}).map_err(|e| format!("{e:#}"))?;
-    if !rec.recovered_from_bootloader || &sim.flash_memory()[..img.bytes().len()] != img.bytes() {
-        return Err("bootloader recovery verification failed".into());
-    }
-    lines.push(format!(
-        "PASS mid-flash USB disconnect + bootloader recovery -> {}",
-        rec.new_version
-    ));
-
-    let mut wrong = SimulatedXdm100::new("SIM-A", Firmware(0x0100), 512, 256)
-        .with_fault(Fault::WrongSerialInBootloader("SIM-B".into()));
-    if flash(&mut wrong, &img, &opts, |_| {}).is_ok() {
-        return Err("serial mismatch was not rejected".into());
-    }
-    lines.push("PASS serial-number mismatch rejection (zero hardware touched)".into());
-
-    Ok(FirmwareReport {
-        path: path.to_path_buf(),
-        summary: img.summary,
-        simulation_lines: lines,
-        simulated_ok: true,
-    })
 }

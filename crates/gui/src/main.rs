@@ -1,26 +1,38 @@
-//! Native Linux desktop interface for the RØDE XDM-100 and UNIFY virtual mixer.
+//! The XDM-100 window. `xdm100-gui pads` opens it on the Pads page.
 mod app;
+mod assets;
 mod controls;
 mod firmware_view;
+mod header;
+mod mic_view;
 mod mixer_view;
 mod pads_view;
-mod processing_view;
 mod recordings_view;
-mod routing_view;
 mod theme;
+mod voice;
 mod workers;
 
+use app::{MicApp, Page};
 use gpui::{
     App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 
 fn main() {
-    gpui_platform::application().run(|cx: &mut App| {
+    let asked = std::env::args().nth(1);
+    let page = Page::ALL
+        .into_iter()
+        .find(|page| asked.as_deref() == Some(page.name()))
+        .unwrap_or(Page::Mic);
+    let application = gpui_platform::application().with_assets(assets::Assets);
+    application.run(move |cx: &mut App| {
+        if let Err(e) = assets::load_fonts(cx) {
+            eprintln!("built-in fonts did not load, using the system's: {e:#}");
+        }
         cx.bind_keys([
             KeyBinding::new("tab", app::Tab, None),
             KeyBinding::new("shift-tab", app::TabBack, None),
         ]);
-        let bounds = Bounds::centered(None, size(px(1160.), px(860.)), cx);
+        let bounds = Bounds::centered(None, size(px(1240.), px(900.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(760.), px(540.))),
@@ -31,8 +43,17 @@ fn main() {
             app_id: Some("xdm100".into()),
             ..Default::default()
         };
-        cx.open_window(options, |_, cx| cx.new(app::MicApp::new))
-            .detach_and_log_err(cx);
+        let open = move |_: &mut gpui::Window, cx: &mut App| {
+            cx.new(|cx| {
+                let mut app = MicApp::new(cx);
+                app.open_page(page, cx);
+                app
+            })
+        };
+        cx.open_window(options, open).detach_and_log_err(cx);
         cx.activate(true);
     });
 }
+
+#[cfg(test)]
+mod tests;

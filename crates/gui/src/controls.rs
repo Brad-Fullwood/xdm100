@@ -1,544 +1,1063 @@
-//! Reusable GPUI controls: sliders, switches, buttons, meters, panels, and inline text inputs.
-use crate::{app::MicApp, theme};
-use gpui::{
-    AnyElement, Bounds, Context, Div, DragMoveEvent, Empty, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, Pixels, Role, SharedString, Stateful, Toggled, canvas, div, fill, point,
-    prelude::*, px, size,
+//! The parts every page is built from: dials, faders, lamps, LED meters, switches, buttons and
+//! menus.
+use crate::{
+    app::MicApp,
+    theme,
+    voice::VoiceParam,
 };
+use gpui::{
+    Anchor, AnyElement, AnyView, App, BorderStyle, Bounds, BoxShadow, ClickEvent, Context, Corners,
+    CursorStyle, Div, DragMoveEvent, Empty, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
+    PathBuilder, Pixels, Point, Render, Role, ScrollEvent, SharedString, Stateful, Svg, Toggled,
+    Window, anchored, canvas, deferred, div, fill, linear_color_stop, linear_gradient, point,
+    prelude::*, px, quad, size, svg,
+};
+use std::f32::consts::PI;
 use xdm100_core::{
     gain,
     mixer::{FADER, Mix},
     settings::{MONITOR_LEVEL, Param, Spec},
 };
 
+/// Everything with a dial or a fader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Slider {
+pub enum Control {
     Gain,
     MonitorLevel,
     Param(Param),
-    ChannelLevel(usize),
-    ChannelGain(usize),
-    ChannelSendOffset(usize),
-    ChannelSendLevel(usize),
-    MixOutputLevel(Mix),
-    VoiceReverbMix,
-    VoiceReverbLowCut,
-    VoiceReverbHighCut,
-    VoiceEchoMix,
-    VoiceEchoDelay,
-    VoiceEchoDecay,
-    VoiceEchoLowCut,
-    VoiceEchoHighCut,
-    VoiceRobotMix,
-    VoiceMegaphoneMix,
-    VoiceMegaphoneDrive,
-    VoicePitch,
-    PadSampleGain,
+    /// The mixer's voice effects.
+    Voice(VoiceParam),
+    /// The selected pad's voice effects.
+    PadVoice(VoiceParam),
+    Trim(usize),
+    /// A channel's fader in the mix on screen.
+    Fader(usize),
+    MixLevel(Mix),
+    PadGain,
+    PadStart,
     PadFadeIn,
     PadFadeOut,
-    PadMixerFadeIn,
-    PadMixerFadeOut,
+    PadMixFadeIn,
+    PadMixFadeOut,
     PadDuckDepth,
+    ExportLoudness,
+    ExportPeak,
 }
 
-impl Slider {
+impl Control {
     pub fn spec(self) -> Spec {
+        let linear = |label, unit, min, max, default| Spec {
+            label,
+            unit,
+            min,
+            max,
+            default,
+            log: false,
+        };
         match self {
-            Self::Gain => Spec {
-                label: "Input gain",
-                unit: "dB",
-                min: 0.0,
-                max: gain::MAX_DB as f64,
-                default: gain::MAX_DB as f64,
-                log: false,
-            },
+            Self::Gain => linear(
+                "Gain",
+                "dB",
+                0.0,
+                gain::MAX_DB as f64,
+                gain::MAX_DB as f64,
+            ),
             Self::MonitorLevel => MONITOR_LEVEL,
             Self::Param(param) => param.spec(),
-            Self::ChannelLevel(_) => FADER,
-            Self::ChannelGain(_) => Spec {
-                label: "Trim",
-                unit: "dB",
-                min: -24.0,
-                max: 60.0,
-                default: 0.0,
-                log: false,
+            Self::Voice(param) | Self::PadVoice(param) => param.spec(),
+            Self::Trim(_) => linear("Gain", "dB", -24.0, 60.0, 0.0),
+            Self::Fader(_) => FADER,
+            Self::MixLevel(_) => Spec {
+                label: "Overall level",
+                ..FADER
             },
-            Self::ChannelSendOffset(_) => Spec {
-                label: "Offset",
-                unit: "dB",
-                min: -72.0,
-                max: 72.0,
-                default: 0.0,
-                log: false,
-            },
-            Self::ChannelSendLevel(_) => Spec {
-                label: "Send",
-                unit: "dB",
-                min: FADER.min,
-                max: FADER.max,
-                default: 0.0,
-                log: false,
-            },
-            Self::MixOutputLevel(_) => Spec {
-                label: "Master",
-                unit: "dB",
-                min: FADER.min,
-                max: FADER.max,
-                default: 0.0,
-                log: false,
-            },
-            Self::VoiceReverbMix | Self::VoiceEchoMix => Spec {
-                label: "Mix",
-                unit: "%",
-                min: 0.0,
-                max: 100.0,
-                default: 35.0,
-                log: false,
-            },
-            Self::VoiceReverbLowCut | Self::VoiceEchoLowCut => Spec {
-                label: "Low cut",
-                unit: "Hz",
-                min: 20.0,
-                max: 2000.0,
-                default: 120.0,
-                log: true,
-            },
-            Self::VoiceReverbHighCut | Self::VoiceEchoHighCut => Spec {
-                label: "High cut",
-                unit: "Hz",
-                min: 1000.0,
-                max: 20000.0,
-                default: 8000.0,
-                log: true,
-            },
-            Self::VoiceEchoDelay => Spec {
-                label: "Delay",
-                unit: "ms",
-                min: 20.0,
-                max: 1000.0,
-                default: 300.0,
-                log: false,
-            },
-            Self::VoiceEchoDecay => Spec {
-                label: "Decay",
-                unit: "%",
-                min: 0.0,
-                max: 95.0,
-                default: 40.0,
-                log: false,
-            },
-            Self::VoiceRobotMix | Self::VoiceMegaphoneMix => Spec {
-                label: "Mix",
-                unit: "%",
-                min: 0.0,
-                max: 100.0,
-                default: 100.0,
-                log: false,
-            },
-            Self::VoiceMegaphoneDrive => Spec {
-                label: "Drive",
-                unit: "%",
-                min: 0.0,
-                max: 100.0,
-                default: 60.0,
-                log: false,
-            },
-            Self::VoicePitch => Spec {
-                label: "Pitch",
-                unit: "st",
-                min: -12.0,
-                max: 12.0,
-                default: 0.0,
-                log: false,
-            },
-            Self::PadSampleGain => Spec {
-                label: "Gain",
-                unit: "dB",
-                min: -36.0,
-                max: 12.0,
-                default: 0.0,
-                log: false,
-            },
-            Self::PadFadeIn | Self::PadMixerFadeIn => Spec {
-                label: "Fade in",
-                unit: "s",
-                min: 0.0,
-                max: 10.0,
-                default: 0.0,
-                log: false,
-            },
-            Self::PadFadeOut | Self::PadMixerFadeOut => Spec {
-                label: "Fade out",
-                unit: "s",
-                min: 0.0,
-                max: 10.0,
-                default: 0.0,
-                log: false,
-            },
-            Self::PadDuckDepth => Spec {
-                label: "Duck depth",
-                unit: "dB",
-                min: -40.0,
-                max: -3.0,
-                default: -18.0,
-                log: false,
-            },
+            Self::PadGain => linear("Volume", "dB", -36.0, 12.0, 0.0),
+            Self::PadStart => linear("Start at", "s", 0.0, 60.0, 0.0),
+            Self::PadFadeIn | Self::PadMixFadeIn => linear("Fade in", "s", 0.0, 10.0, 0.0),
+            Self::PadFadeOut | Self::PadMixFadeOut => linear("Fade out", "s", 0.0, 10.0, 0.0),
+            Self::PadDuckDepth => linear("Lower by", "dB", -40.0, -3.0, -18.0),
+            Self::ExportLoudness => linear("Loudness", "LUFS", -36.0, -6.0, -14.0),
+            Self::ExportPeak => linear("Peak limit", "dB", -6.0, -0.1, -1.0),
         }
     }
 
-    pub fn key(self) -> usize {
+    /// What it does, for someone who has not used audio gear.
+    pub fn about(self) -> &'static str {
+        use Param::*;
         match self {
-            Self::Gain => 0,
-            Self::MonitorLevel => 1,
-            Self::Param(param) => 10 + param as usize,
-            Self::ChannelLevel(i) => 100 + i,
-            Self::ChannelGain(i) => 200 + i,
-            Self::ChannelSendOffset(i) => 300 + i,
-            Self::ChannelSendLevel(i) => 400 + i,
-            Self::MixOutputLevel(m) => 500 + m as usize,
-            Self::VoiceReverbMix => 600,
-            Self::VoiceReverbLowCut => 601,
-            Self::VoiceReverbHighCut => 602,
-            Self::VoiceEchoMix => 603,
-            Self::VoiceEchoDelay => 604,
-            Self::VoiceEchoDecay => 605,
-            Self::VoiceEchoLowCut => 606,
-            Self::VoiceEchoHighCut => 607,
-            Self::VoiceRobotMix => 608,
-            Self::VoiceMegaphoneMix => 609,
-            Self::VoiceMegaphoneDrive => 610,
-            Self::VoicePitch => 611,
-            Self::PadSampleGain => 700,
-            Self::PadFadeIn => 701,
-            Self::PadFadeOut => 702,
-            Self::PadMixerFadeIn => 703,
-            Self::PadMixerFadeOut => 704,
-            Self::PadDuckDepth => 705,
+            Self::Gain => {
+                "How sensitive the mic is. Too low and you are quiet, too high and loud speech \
+                 distorts. Gain assist sets it for you."
+            }
+            Self::MonitorLevel => "How loud you hear yourself in headphones plugged into the mic.",
+            Self::Param(param) => match param {
+                GateThreshold => "Anything quieter than this counts as background noise.",
+                GateRange => "How much the background noise is turned down.",
+                GateAttack => "How quickly the gate opens when you start talking.",
+                GateHold => "How long it stays open after you stop, so word endings are kept.",
+                GateRelease => "How gradually it closes again.",
+                GateHysteresis => {
+                    "Stops the gate flickering when your voice is close to the threshold."
+                }
+                CompressorThreshold => "Speech louder than this gets turned down.",
+                CompressorRatio => "How firmly loud speech is turned down. 2:1 is gentle.",
+                CompressorAttack => "How quickly it reacts to a loud word.",
+                CompressorRelease => "How quickly it lets go again.",
+                CompressorGain => "Raises everything afterwards to make up the lost loudness.",
+                ExciterMix => "How much sparkle is added.",
+                ExciterTune => "The pitch the sparkle starts from. Higher is airier.",
+                BigBottomDrive => "How much warmth is added.",
+                BigBottomTune => "The pitch of the warmth. Lower is deeper.",
+            },
+            Self::Voice(param) | Self::PadVoice(param) => param.about(),
+            Self::Trim(_) => "Makes this mic louder or quieter before its fader.",
+            Self::Fader(_) => "How loud this is in the mix shown above. 0 dB leaves it as it is.",
+            Self::MixLevel(_) => "Turns this whole mix up or down.",
+            Self::PadGain => "How loud the sound plays.",
+            Self::PadStart => "Skips this much of the start of the file.",
+            Self::PadFadeIn => "Brings the sound in gradually.",
+            Self::PadFadeOut => "Fades the sound away when it stops.",
+            Self::PadMixFadeIn => "How long the mix takes to come back.",
+            Self::PadMixFadeOut => "How long the mix takes to fade away.",
+            Self::PadDuckDepth => "How far everything else drops while you talk.",
+            Self::ExportLoudness => "Average loudness of the exported file. Closer to 0 is louder.",
+            Self::ExportPeak => "The highest peak allowed, so players do not distort.",
         }
     }
 }
 
-struct Dragged(Slider);
+/// The control being dragged, and where it has got to.
+pub struct Grab {
+    control: Control,
+    y: Pixels,
+    position: f32,
+}
+
+struct Dragged(Control);
 
 pub fn format(spec: &Spec, value: f64) -> String {
-    let digits = if value.abs() < 10.0 && spec.max - spec.min < 100.0 {
-        1
-    } else {
-        0
-    };
     match spec.unit {
-        "Hz" if value >= 1000.0 => format!("{:.2} kHz", value / 1000.0),
+        "Hz" if value >= 1000.0 => format!("{:.1} kHz", value / 1000.0),
+        "Hz" => format!("{value:.0} Hz"),
         ":1" => format!("{value:.1}:1"),
         "%" => format!("{value:.0}%"),
         "s" => format!("{value:.1} s"),
-        "st" => format!("{value:+.1} st"),
-        "dB" if spec.min == FADER.min && value <= FADER.min + 0.05 => "-inf".into(),
-        unit => format!("{value:.digits$} {unit}"),
+        "st" => format!("{value:+.1}"),
+        "ms" if value < 10.0 => format!("{value:.1} ms"),
+        "ms" => format!("{value:.0} ms"),
+        "dB" if spec.min == FADER.min && spec.max == FADER.max && value <= FADER.min + 0.05 => {
+            "Silent".into()
+        }
+        // Rounding must not print "-0.0".
+        unit => format!("{:.1} {unit}", (value * 10.0).round() / 10.0 + 0.0),
     }
 }
 
-fn slider_track(
-    app: &MicApp,
-    which: Slider,
+/// Colours for a control: on paint, or on the dark rack.
+#[derive(Clone, Copy)]
+pub struct Skin {
+    pub text: Hsla,
+    pub soft: Hsla,
+    pub accent: Hsla,
+}
+
+pub fn on_plate() -> Skin {
+    Skin {
+        text: theme::ink(),
+        soft: theme::ink().opacity(0.28),
+        accent: theme::ink(),
+    }
+}
+
+pub fn on_rack(accent: Hsla) -> Skin {
+    Skin {
+        text: theme::text(),
+        soft: theme::line(),
+        accent,
+    }
+}
+
+/// Dragging up and down, the wheel, arrow keys and a double click to reset. `travel` is how many
+/// pixels cover the whole range.
+fn adjustable(
+    control: Control,
     value: Option<f64>,
-    colour: Hsla,
+    travel: f32,
     cx: &mut Context<MicApp>,
 ) -> Stateful<Div> {
-    let spec = which.spec();
-    let position = value.map_or(0.0, |v| spec.position(v)) as f32;
-    let bounds = app.tracks.clone();
-    let from_x = move |bounds: Bounds<Pixels>, x: Pixels| {
-        (x - bounds.left() - RADIUS) / (bounds.size.width - RADIUS * 2.0)
-    };
-    let shown = value.map_or("".into(), |v| format(&spec, v));
-    div()
-        .id(("slider", which.key()))
+    let spec = control.spec();
+    let base = div()
+        .id(("control", hash(control)))
+        .debug_selector(move || format!("{control:?}"))
         .role(Role::Slider)
         .aria_label(spec.label)
-        .aria_value(shown)
-        .tab_index(0)
-        .flex_1()
-        .h(px(22.))
-        .rounded_sm()
-        .cursor_pointer()
-        .focus_visible(|s| s.bg(theme::track()))
-        .on_mouse_down(MouseButton::Left, {
-            let bounds = bounds.clone();
+        .aria_value(value.map_or(String::new(), |v| format(&spec, v)))
+        .tooltip(tip_with(
+            control.about(),
+            "Drag up or down, Shift for fine steps, double-click to reset",
+        ));
+    let Some(value) = value else { return base };
+    let position = spec.position(value) as f32;
+    base.tab_index(0)
+        .cursor(CursorStyle::ResizeUpDown)
+        .rounded_md()
+        .focus_visible(|s| s.bg(theme::text().opacity(0.16)))
+        .on_mouse_down(
+            MouseButton::Left,
             cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                app.wheel = Some(control);
+                app.grab = (event.click_count < 2).then_some(Grab {
+                    control,
+                    y: event.position.y,
+                    position,
+                });
                 if event.click_count == 2 {
-                    app.slide_to(which, spec.position(spec.default) as f32, cx);
-                } else if let Some(&bounds) = bounds.borrow().get(&which) {
-                    app.slide_to(which, from_x(bounds, event.position.x), cx);
-                }
-            })
-        })
-        .on_drag(Dragged(which), |_, _, _, cx| cx.new(|_| Empty))
-        .on_drag_move(
-            cx.listener(move |app, event: &DragMoveEvent<Dragged>, _, cx| {
-                if event.drag(cx).0 == which {
-                    app.slide_to(which, from_x(event.bounds, event.event.position.x), cx);
+                    app.turn_to(control, spec.position(spec.default) as f32, cx);
                 }
             }),
         )
+        .on_drag(Dragged(control), |_, _, _, cx| cx.new(|_| Empty))
+        .on_drag_move(
+            cx.listener(move |app, event: &DragMoveEvent<Dragged>, _, cx| {
+                if event.drag(cx).0 != control {
+                    return;
+                }
+                let Some(grab) = app.grab.as_mut().filter(|g| g.control == control) else {
+                    return;
+                };
+                let fine = if event.event.modifiers.shift { 8.0 } else { 1.0 };
+                let moved = f32::from(grab.y - event.event.position.y) / travel / fine;
+                grab.y = event.event.position.y;
+                grab.position = (grab.position + moved).clamp(0.0, 1.0);
+                let to = grab.position;
+                app.turn_to(control, to, cx);
+            }),
+        )
+        // The wheel scrolls the page unless this control was the last one touched.
+        .on_hover(cx.listener(move |app, inside: &bool, _, _| {
+            if !inside && app.wheel == Some(control) {
+                app.wheel = None;
+            }
+        }))
+        .on_scroll(cx.listener(move |app, event: &ScrollEvent, _, cx| {
+            if app.wheel == Some(control) {
+                let up = f32::from(event.delta.pixel_delta(px(20.)).y);
+                app.turn_to(control, position + up / 1500.0, cx);
+                cx.stop_propagation();
+            }
+        }))
         .on_key_down(cx.listener(move |app, event: &KeyDownEvent, _, cx| {
+            let step = if event.keystroke.modifiers.shift { 0.002 } else { 0.02 };
             let to = match event.keystroke.key.as_str() {
-                "left" | "down" => position - 0.01,
-                "right" | "up" => position + 0.01,
+                "left" | "down" => position - step,
+                "right" | "up" => position + step,
                 "home" => 0.0,
                 "end" => 1.0,
                 _ => return,
             };
             cx.stop_propagation();
-            app.slide_to(which, to, cx);
+            app.turn_to(control, to, cx);
         }))
-        .child(
-            canvas(
-                move |area, _, _| {
-                    bounds.borrow_mut().insert(which, area);
-                },
-                move |area, (), window, _| {
-                    paint_track(area, position, value.is_some(), colour, window)
-                },
-            )
-            .size_full(),
-        )
 }
 
-/// Label, track and value on one line. `value` is `None` when there is nothing to show yet.
-pub fn slider(
-    app: &MicApp,
-    which: Slider,
-    value: Option<f64>,
-    active: bool,
-    cx: &mut Context<MicApp>,
-) -> AnyElement {
-    let spec = which.spec();
-    let colour = if active { theme::live() } else { theme::dim() };
-    let shown = value.map_or("".into(), |v| format(&spec, v));
-    div()
-        .flex()
-        .items_center()
-        .gap_3()
-        .child(div().w(px(84.)).text_color(theme::dim()).child(spec.label))
-        .child(slider_track(app, which, value, colour, cx))
-        .child(div().w(px(66.)).text_right().child(shown))
-        .into_any_element()
+fn hash(control: Control) -> usize {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    control.hash(&mut hasher);
+    hasher.finish() as usize
 }
 
-/// Compact slider with custom accent colour, short label, and readout for mixer strips.
-pub fn compact_slider(
-    app: &MicApp,
-    which: Slider,
-    label: &'static str,
-    value: f64,
-    colour: Hsla,
-    cx: &mut Context<MicApp>,
-) -> AnyElement {
-    let spec = which.spec();
-    let shown = format(&spec, value);
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(div().w(px(48.)).text_xs().text_color(theme::dim()).child(label))
-        .child(slider_track(app, which, Some(value), colour, cx))
-        .child(div().w(px(52.)).text_xs().text_right().child(shown))
-        .into_any_element()
+/// The angle of a dial position, clockwise from 3 o'clock.
+fn angle(position: f32) -> f32 {
+    (135.0 + 270.0 * position) * PI / 180.0
 }
 
-const RADIUS: Pixels = px(7.);
+fn around(centre: Point<Pixels>, radius: f32, angle: f32) -> Point<Pixels> {
+    point(
+        centre.x + px(radius * angle.cos()),
+        centre.y + px(radius * angle.sin()),
+    )
+}
 
-fn paint_track(
-    area: Bounds<Pixels>,
-    position: f32,
-    handle: bool,
-    colour: Hsla,
-    window: &mut gpui::Window,
-) {
-    let middle = area.center().y;
-    let line = |from: Pixels, to: Pixels| {
-        Bounds::new(point(from, middle - px(2.)), size(to - from, px(4.)))
-    };
-    let x = area.left() + RADIUS + (area.size.width - RADIUS * 2.0) * position.clamp(0.0, 1.0);
-    window.paint_quad(fill(line(area.left(), area.right()), theme::track()).corner_radii(px(2.)));
-    if handle {
-        window.paint_quad(fill(line(area.left(), x), colour).corner_radii(px(2.)));
-        let knob = Bounds::centered_at(point(x, middle), size(RADIUS * 2.0, RADIUS * 2.0));
-        window.paint_quad(fill(knob, theme::text()).corner_radii(RADIUS));
+fn arc(centre: Point<Pixels>, radius: f32, from: f32, to: f32, width: f32, colour: Hsla, window: &mut Window) {
+    if (to - from).abs() < 0.003 {
+        return;
+    }
+    let (from, to) = (from.min(to), from.max(to));
+    let mut path = PathBuilder::stroke(px(width));
+    path.move_to(around(centre, radius, angle(from)));
+    path.arc_to(
+        point(px(radius), px(radius)),
+        px(0.),
+        (to - from) * 270.0 > 180.0,
+        true,
+        around(centre, radius, angle(to)),
+    );
+    if let Ok(path) = path.build() {
+        window.paint_path(path, colour);
     }
 }
 
-pub fn switch(
-    id: impl Into<SharedString>,
-    label: &'static str,
-    on: bool,
-    cx: &mut Context<MicApp>,
-    toggle: impl Fn(&mut MicApp, &mut Context<MicApp>) + 'static,
-) -> Stateful<Div> {
-    let id = id.into();
-    div()
-        .id(id.clone())
-        .debug_selector(|| id.into())
-        .role(Role::Switch)
-        .aria_label(label)
-        .aria_toggled(if on { Toggled::True } else { Toggled::False })
-        .tab_index(0)
-        .w(px(38.))
-        .h(px(22.))
-        .p(px(3.))
-        .rounded_full()
-        .flex()
-        .cursor_pointer()
-        .bg(if on { theme::live() } else { theme::track() })
-        .when(on, |s| s.justify_end())
-        .focus_visible(|s| s.border_1().border_color(theme::text()))
-        .child(div().size(px(16.)).rounded_full().bg(theme::text()))
-        .on_click(cx.listener(move |app, _, _, cx| toggle(app, cx)))
+fn line(from: Point<Pixels>, to: Point<Pixels>, width: f32, colour: Hsla, window: &mut Window) {
+    let mut path = PathBuilder::stroke(px(width));
+    path.move_to(from);
+    path.line_to(to);
+    if let Ok(path) = path.build() {
+        window.paint_path(path, colour);
+    }
 }
 
+fn disc(centre: Point<Pixels>, radius: f32) -> Bounds<Pixels> {
+    Bounds::new(
+        point(centre.x - px(radius), centre.y - px(radius)),
+        size(px(radius * 2.0), px(radius * 2.0)),
+    )
+}
+
+/// `from` is where the lit arc starts: the left end, or the middle for a dial that goes both ways.
+fn paint_dial(area: Bounds<Pixels>, position: Option<f32>, from: f32, skin: Skin, window: &mut Window) {
+    let centre = area.center();
+    let outer = f32::from(area.size.width) / 2.0;
+    let ring = outer - 3.0;
+    let body = outer - 9.0;
+    for tick in 0..=10 {
+        let at = angle(tick as f32 / 10.0);
+        let long = if tick % 5 == 0 { 0.0 } else { 1.5 };
+        line(
+            around(centre, outer - 5.5 + long, at),
+            around(centre, outer - 0.5, at),
+            1.2,
+            skin.soft,
+            window,
+        );
+    }
+    if let Some(position) = position {
+        arc(centre, ring, from, position, 3.5, skin.accent, window);
+    }
+    let bounds = disc(centre, body);
+    window.paint_drop_shadows(
+        bounds,
+        Corners::all(px(body)),
+        &[BoxShadow::new(px(0.), px(body * 0.16), gpui::black().opacity(0.45)).blur_radius(px(body * 0.3))],
+    );
+    let top = theme::mix(theme::knob(), theme::text(), 0.24);
+    window.paint_quad(quad(
+        bounds,
+        px(body),
+        linear_gradient(180., linear_color_stop(top, 0.), linear_color_stop(theme::knob(), 0.8)),
+        px(1.),
+        gpui::black(),
+        BorderStyle::Solid,
+    ));
+    let cap = body * 0.72;
+    window.paint_quad(quad(
+        disc(centre, cap),
+        px(cap),
+        linear_gradient(
+            180.,
+            linear_color_stop(theme::knob(), 0.),
+            linear_color_stop(theme::mix(theme::knob(), theme::text(), 0.12), 1.),
+        ),
+        px(0.),
+        gpui::transparent_black(),
+        BorderStyle::Solid,
+    ));
+    if let Some(position) = position {
+        let at = angle(position);
+        line(
+            around(centre, body * 0.38, at),
+            around(centre, body * 0.92, at),
+            (body * 0.13).max(2.2),
+            theme::text(),
+            window,
+        );
+    }
+}
+
+/// A knob with its name and value under it. `value` is `None` when it has nothing to control.
+pub fn dial(
+    control: Control,
+    value: Option<f64>,
+    diameter: f32,
+    skin: Skin,
+    cx: &mut Context<MicApp>,
+) -> AnyElement {
+    let spec = control.spec();
+    let position = value.map(|v| spec.position(v) as f32);
+    let from = if spec.unit == "st" { 0.5 } else { 0.0 };
+    adjustable(control, value, 200.0, cx)
+        .flex()
+        .flex_col()
+        .items_center()
+        .w(px((diameter + 20.0).max(72.0)))
+        .py_1()
+        .when(value.is_none(), |s| s.opacity(0.45))
+        .child(
+            canvas(|_, _, _| (), move |area, (), window, _| {
+                paint_dial(area, position, from, skin, window)
+            })
+            .size(px(diameter)),
+        )
+        .child(
+            div()
+                .font_family(theme::LABEL)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(px(15.))
+                .line_height(px(17.))
+                .whitespace_nowrap()
+                .text_color(skin.text)
+                .child(spec.label),
+        )
+        .child(
+            div()
+                .text_size(px(13.))
+                .line_height(px(16.))
+                .whitespace_nowrap()
+                .text_color(skin.text)
+                .child(value.map_or("not set".into(), |v| format(&spec, v))),
+        )
+        .into_any_element()
+}
+
+pub const FADER_HEIGHT: f32 = 190.0;
+const CAP: f32 = 26.0;
+
+/// A vertical fader with a scale mark at 0 dB.
+pub fn fader(
+    control: Control,
+    value: Option<f64>,
+    colour: Hsla,
+    cx: &mut Context<MicApp>,
+) -> Stateful<Div> {
+    let spec = control.spec();
+    let position = value.map(|v| spec.position(v) as f32);
+    adjustable(control, value, FADER_HEIGHT - CAP, cx).child(
+        canvas(|_, _, _| (), move |area, (), window, _| {
+            let travel = area.size.height - px(CAP);
+            let y = |p: f32| area.top() + px(CAP / 2.) + travel * (1.0 - p);
+            let x = area.center().x;
+            for db in [12.0, 6.0, 0.0, -6.0, -12.0, -24.0, -36.0, -48.0, -60.0] {
+                let at = y(spec.position(db) as f32);
+                let zero = db == 0.0;
+                let half = if zero { 17.0 } else { 11.0 };
+                let mark = Bounds::new(point(x - px(half), at), size(px(half * 2.), px(if zero { 2. } else { 1. })));
+                window.paint_quad(fill(mark, if zero { theme::dim() } else { theme::line() }));
+            }
+            let slot = Bounds::new(
+                point(x - px(3.), area.top() + px(4.)),
+                size(px(6.), area.size.height - px(8.)),
+            );
+            window.paint_quad(fill(slot, theme::well()).corner_radii(px(3.)));
+            let Some(position) = position else { return };
+            let at = y(position);
+            let lit = Bounds::from_corners(point(x - px(1.5), at), point(x + px(1.5), slot.bottom()));
+            window.paint_quad(fill(lit, colour).corner_radii(px(1.5)));
+            let cap = Bounds::new(point(x - px(17.), at - px(CAP / 2.)), size(px(34.), px(CAP)));
+            window.paint_drop_shadows(
+                cap,
+                Corners::all(px(5.)),
+                &[BoxShadow::new(px(0.), px(4.), gpui::black().opacity(0.55)).blur_radius(px(7.))],
+            );
+            window.paint_quad(quad(
+                cap,
+                px(5.),
+                linear_gradient(
+                    180.,
+                    linear_color_stop(theme::mix(theme::raised(), theme::text(), 0.3), 0.),
+                    linear_color_stop(theme::raised(), 1.),
+                ),
+                px(1.),
+                theme::well(),
+                BorderStyle::Solid,
+            ));
+            let stripe = Bounds::new(point(cap.left() + px(5.), at - px(1.5)), size(px(24.), px(3.)));
+            window.paint_quad(fill(stripe, colour).corner_radii(px(1.5)));
+        })
+        .w(px(44.))
+        .h(px(FADER_HEIGHT)),
+    )
+}
+
+pub fn decibels(peak: f32) -> f32 {
+    20.0 * peak.max(1e-6).log10()
+}
+
+/// Segment `i` of `count` on a meter from -60 to 0 dB.
+fn led(i: usize, count: usize, level: f32, held: f32) -> Hsla {
+    let db = |i: usize| -60.0 + 60.0 * i as f32 / count as f32;
+    let colour = match db(i + 1) {
+        d if d > -4.0 => theme::red(),
+        d if d > -16.0 => theme::amber(),
+        _ => theme::live(),
+    };
+    let peak = held > db(i) && held <= db(i + 1);
+    if level > db(i) || peak {
+        colour
+    } else {
+        colour.opacity(0.14)
+    }
+}
+
+/// LED meters side by side, one for each `[level, held]` in dB.
+pub fn led_column<const N: usize>(peaks: [[f32; 2]; N], height: f32) -> Div {
+    div().p(px(3.)).rounded_sm().bg(theme::well()).child(
+        canvas(|_, _, _| (), move |area, (), window, _| {
+            const PITCH: f32 = 7.0;
+            let count = (f32::from(area.size.height) / PITCH) as usize;
+            for (column, [level, held]) in peaks.into_iter().enumerate() {
+                for i in 0..count {
+                    let segment = Bounds::new(
+                        point(
+                            area.left() + px(column as f32 * 9.0),
+                            area.bottom() - px((i + 1) as f32 * PITCH),
+                        ),
+                        size(px(7.), px(PITCH - 2.)),
+                    );
+                    window.paint_quad(fill(segment, led(i, count, level, held)).corner_radii(px(1.)));
+                }
+            }
+        })
+        .w(px(N as f32 * 9.0 - 2.0))
+        .h(px(height - 6.0)),
+    )
+}
+
+pub fn led_row(level: f32, held: f32) -> Div {
+    div().w_full().p(px(3.)).rounded_sm().bg(theme::well()).child(
+        canvas(|_, _, _| (), move |area, (), window, _| {
+            const PITCH: f32 = 8.0;
+            let count = (f32::from(area.size.width) / PITCH) as usize;
+            for i in 0..count {
+                let segment = Bounds::new(
+                    point(area.left() + px(i as f32 * PITCH), area.top()),
+                    size(px(PITCH - 2.), area.size.height),
+                );
+                window.paint_quad(fill(segment, led(i, count, level, held)).corner_radii(px(1.)));
+            }
+        })
+        .w_full()
+        .h(px(9.)),
+    )
+}
+
+/// How far a stage turns the sound down, in dB, on a needle meter.
+pub fn needle(reduction: f32) -> Div {
+    div().rounded_md().overflow_hidden().child(
+        canvas(|_, _, _| (), move |area, (), window, _| {
+            window.paint_quad(quad(
+                area,
+                px(6.),
+                linear_gradient(
+                    180.,
+                    linear_color_stop(gpui::rgb(0xfff3cf), 0.),
+                    linear_color_stop(gpui::rgb(0xf0cf86), 1.),
+                ),
+                px(2.),
+                theme::ink(),
+                BorderStyle::Solid,
+            ));
+            let pivot = point(area.center().x, area.bottom() + px(14.));
+            let reach = f32::from(area.size.height);
+            let at = |db: f32| (-50.0 - 80.0 * (db / 20.0).clamp(0.0, 1.0)) * PI / 180.0;
+            for db in [0.0f32, 3.0, 6.0, 10.0, 15.0, 20.0] {
+                let colour = if db >= 10.0 { theme::red() } else { theme::ink() };
+                line(
+                    around(pivot, reach - 6.0, at(db)),
+                    around(pivot, reach + 1.0, at(db)),
+                    1.6,
+                    colour,
+                    window,
+                );
+            }
+            line(
+                around(pivot, 17.0, at(reduction)),
+                around(pivot, reach - 2.0, at(reduction)),
+                1.8,
+                theme::ink(),
+                window,
+            );
+        })
+        .w(px(92.))
+        .h(px(46.)),
+    )
+}
+
+/// A small lamp, glowing when lit.
+pub fn lamp(on: bool, colour: Hsla, diameter: f32) -> Div {
+    div()
+        .flex_none()
+        .size(px(diameter))
+        .rounded_full()
+        .border_1()
+        .border_color(theme::ink())
+        .bg(if on { colour } else { theme::mix(colour, theme::ink(), 0.75) })
+        .when(on, |s| {
+            s.shadow(vec![
+                BoxShadow::new(px(0.), px(0.), colour.opacity(0.75)).blur_radius(px(diameter)),
+            ])
+        })
+}
+
+pub fn icon(name: &str, side: f32, colour: Hsla) -> Svg {
+    svg()
+        .path(format!("icons/{name}.svg"))
+        .flex_none()
+        .size(px(side))
+        .text_color(colour)
+}
+
+struct Tip {
+    text: SharedString,
+    hint: Option<SharedString>,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(300.))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(theme::cream())
+            .text_color(theme::ink())
+            .font_family(theme::BODY)
+            .text_size(px(14.))
+            .line_height(px(19.))
+            .shadow_lg()
+            .child(self.text.clone())
+            .children(self.hint.clone().map(|hint| {
+                div()
+                    .mt_1()
+                    .text_size(px(12.5))
+                    .text_color(theme::ink().opacity(0.75))
+                    .child(hint)
+            }))
+    }
+}
+
+pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| {
+        let text = text.clone();
+        cx.new(|_| Tip { text, hint: None }).into()
+    }
+}
+
+fn tip_with(
+    text: &'static str,
+    hint: &'static str,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| {
+        cx.new(|_| Tip {
+            text: text.into(),
+            hint: Some(hint.into()),
+        })
+        .into()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Look {
+    /// One of several, or a secondary action.
+    Quiet,
+    /// Chosen or switched on, in a colour.
+    Lit(Hsla),
+    /// Sits on a painted plate.
+    Ink,
+    InkChosen,
+}
+
+/// A button with an optional icon.
 pub fn button(
     id: impl Into<SharedString>,
+    glyph: Option<&'static str>,
     label: impl Into<SharedString>,
-    chosen: bool,
+    look: Look,
     cx: &mut Context<MicApp>,
-    click: impl Fn(&mut MicApp, &mut gpui::Window, &mut Context<MicApp>) + 'static,
-) -> Stateful<Div> {
-    accent_button(id, label, chosen, theme::live(), cx, click)
-}
-
-pub fn accent_button(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    chosen: bool,
-    accent: Hsla,
-    cx: &mut Context<MicApp>,
-    click: impl Fn(&mut MicApp, &mut gpui::Window, &mut Context<MicApp>) + 'static,
+    on_click: impl Fn(&mut MicApp, &mut Window, &mut Context<MicApp>) + 'static,
 ) -> Stateful<Div> {
     let (id, label) = (id.into(), label.into());
+    let selector = id.to_string();
+    let (back, over, text, edge) = match look {
+        Look::Quiet => (theme::raised(), theme::mix(theme::raised(), theme::text(), 0.12), theme::text(), theme::line()),
+        Look::Lit(c) => (c, theme::mix(c, gpui::white(), 0.18), theme::ink(), c),
+        Look::Ink => (
+            gpui::transparent_black(),
+            theme::ink().opacity(0.12),
+            theme::ink(),
+            theme::ink().opacity(0.55),
+        ),
+        Look::InkChosen => (theme::ink(), theme::mix(theme::ink(), theme::text(), 0.15), theme::cream(), theme::ink()),
+    };
     div()
-        .id(id.clone())
-        .debug_selector(|| id.into())
+        .id(id)
+        .debug_selector(move || selector)
         .role(Role::Button)
         .aria_label(label.clone())
         .tab_index(0)
-        .px_3()
-        .py_1()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .px(px(if label.is_empty() { 7. } else { 11. }))
+        .min_h(px(30.))
         .rounded_md()
+        .border_1()
+        .border_color(edge)
+        .bg(back)
+        .text_color(text)
+        .text_size(px(14.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .whitespace_nowrap()
         .cursor_pointer()
-        .bg(if chosen { accent } else { theme::track() })
-        .text_color(if chosen {
-            theme::background()
-        } else {
-            theme::text()
-        })
-        .hover(|s| s.opacity(0.85))
-        .focus_visible(|s| s.border_1().border_color(theme::text()))
-        .child(label)
-        .on_click(cx.listener(move |app, _, window, cx| click(app, window, cx)))
+        .hover(move |s| s.bg(over))
+        .active(|s| s.opacity(0.8))
+        .focus_visible(|s| s.border_2().border_color(theme::text()))
+        .on_click(cx.listener(move |app, _: &ClickEvent, window, cx| on_click(app, window, cx)))
+        .children(glyph.map(|name| icon(name, 16., text)))
+        .when(!label.is_empty(), |s| s.child(label))
 }
 
-/// Peak from -60 to 0 dBFS, with a mark at the recent maximum.
-pub fn meter(label: &'static str, level_db: f32, held_db: f32) -> Div {
-    let at = |db: f32| ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-    let colour = if held_db > -3.0 {
-        theme::muted()
-    } else if held_db > -9.0 {
-        theme::hot()
-    } else {
-        theme::live()
-    };
-    let bar = canvas(
-        |_, _, _| (),
-        move |area, (), window, _| {
-            window.paint_quad(fill(area, theme::track()).corner_radii(px(3.)));
-            let filled = Bounds::new(
-                area.origin,
-                size(area.size.width * at(level_db), area.size.height),
-            );
-            window.paint_quad(fill(filled, colour).corner_radii(px(3.)));
-            if held_db > -60.0 {
-                let x = area.left() + (area.size.width - px(2.)) * at(held_db);
-                window.paint_quad(fill(
-                    Bounds::new(point(x, area.top()), size(px(2.), area.size.height)),
-                    theme::text(),
-                ));
-            }
-        },
-    )
-    .h(px(8.))
-    .flex_1();
-    let shown = if held_db > -60.0 {
-        format!("{held_db:.0} dB")
-    } else {
-        "".into()
-    };
+/// A button that cannot be used now, with the reason in its tooltip.
+pub fn blocked(id: &'static str, label: &'static str, why: impl Into<SharedString>) -> Stateful<Div> {
     div()
+        .id(id)
+        .debug_selector(move || id.into())
         .flex()
         .items_center()
-        .gap_3()
-        .child(div().w(px(84.)).text_color(theme::dim()).child(label))
-        .child(bar)
-        .child(div().w(px(66.)).text_right().child(shown))
+        .px(px(11.))
+        .min_h(px(30.))
+        .rounded_md()
+        .border_1()
+        .border_color(theme::line())
+        .text_color(theme::dim())
+        .text_size(px(14.))
+        .cursor(CursorStyle::OperationNotAllowed)
+        .tooltip(tip(why))
+        .child(label)
 }
 
-/// Compact dual L/R horizontal level bar for mixer channels and submix masters.
-pub fn stereo_meter(peaks: [f32; 2], accent: Hsla) -> Div {
-    let bar = |peak: f32| {
-        let db = 20.0 * peak.max(1e-6).log10();
-        let pct = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-        let colour = if db > -3.0 {
-            theme::muted()
-        } else if db > -9.0 {
-            theme::hot()
-        } else {
-            accent
-        };
-        canvas(
-            |_, _, _| (),
-            move |area, (), window, _| {
-                window.paint_quad(fill(area, theme::track()).corner_radii(px(2.)));
-                let filled = Bounds::new(area.origin, size(area.size.width * pct, area.size.height));
-                window.paint_quad(fill(filled, colour).corner_radii(px(2.)));
-            },
-        )
-        .h(px(5.))
-        .flex_1()
-    };
+/// A rocker switch with its name beside it.
+pub fn toggle(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    on: bool,
+    skin: Skin,
+    cx: &mut Context<MicApp>,
+    flip: impl Fn(&mut MicApp, &mut Context<MicApp>) + 'static,
+) -> Stateful<Div> {
+    let label = label.into();
+    let lit = if skin.accent == theme::ink() { theme::red() } else { skin.accent };
     div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Switch)
+        .aria_label(label.clone())
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .tab_index(0)
         .flex()
-        .flex_col()
-        .gap_1()
-        .child(bar(peaks[0]))
-        .child(bar(peaks[1]))
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .py_1()
+        .cursor_pointer()
+        .rounded_md()
+        .focus_visible(|s| s.bg(theme::text().opacity(0.16)))
+        .on_click(cx.listener(move |app, _, _, cx| flip(app, cx)))
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .w(px(42.))
+                .h(px(22.))
+                .p(px(2.))
+                .rounded_md()
+                .bg(theme::well())
+                .when(on, |s| s.justify_end())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(22.))
+                        .h(px(18.))
+                        .rounded_sm()
+                        .bg(if on { lit } else { theme::raised() })
+                        .child(div().w(px(2.)).h(px(9.)).rounded_full().bg(if on {
+                            theme::ink()
+                        } else {
+                            theme::dim()
+                        })),
+                ),
+        )
+        .when(!label.is_empty(), |s| {
+            s.child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(skin.text)
+                    .child(label),
+            )
+        })
+}
+
+/// A sunken row of choices, one chosen.
+pub fn choices<T: PartialEq + Clone + 'static>(
+    id: impl Into<SharedString>,
+    options: impl IntoIterator<Item = (T, SharedString)>,
+    chosen: &T,
+    colour: Hsla,
+    cx: &mut Context<MicApp>,
+    choose: impl Fn(&mut MicApp, T, &mut Context<MicApp>) + Clone + 'static,
+) -> Div {
+    let id = id.into();
+    let mut row = div()
+        .flex()
+        .flex_wrap()
+        .gap(px(2.))
+        .p(px(3.))
+        .rounded_lg()
+        .bg(theme::well());
+    for (i, (value, label)) in options.into_iter().enumerate() {
+        let on = value == *chosen;
+        let choose = choose.clone();
+        let selector = format!("{id}-{i}");
+        row = row.child(
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .role(Role::RadioButton)
+                .aria_label(label.clone())
+                .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                .tab_index(0)
+                .px(px(10.))
+                .py(px(4.))
+                .rounded_md()
+                .text_size(px(14.))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .font_weight(if on { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL })
+                .text_color(if on { theme::ink() } else { theme::text() })
+                .bg(if on { colour } else { gpui::transparent_black() })
+                .when(!on, |s| s.hover(|s| s.bg(theme::raised())))
+                .focus_visible(|s| s.bg(theme::raised()).text_color(theme::text()))
+                .on_click(cx.listener(move |app, _, _, cx| choose(app, value.clone(), cx)))
+                .child(label),
+        );
+    }
+    row
+}
+
+/// A button that opens a list to pick from.
+pub fn menu(
+    app: &MicApp,
+    id: &'static str,
+    shown: impl Into<SharedString>,
+    items: Vec<(SharedString, bool)>,
+    cx: &mut Context<MicApp>,
+    pick: impl Fn(&mut MicApp, usize, &mut Context<MicApp>) + Clone + 'static,
+) -> Div {
+    let open = app.menu == Some(id);
+    let shown = shown.into();
+    div()
+        .relative()
+        .flex_none()
+        .child(
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .role(Role::ComboBox)
+                .aria_label(shown.clone())
+                .tab_index(0)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .max_w(px(320.))
+                .px(px(11.))
+                .min_h(px(30.))
+                .rounded_md()
+                .border_1()
+                .border_color(if open { theme::text() } else { theme::line() })
+                .bg(theme::well())
+                .text_size(px(14.))
+                .cursor_pointer()
+                .hover(|s| s.border_color(theme::dim()))
+                .focus_visible(|s| s.border_color(theme::text()))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.menu = (app.menu != Some(id)).then_some(id);
+                    cx.notify();
+                }))
+                .child(div().min_w_0().truncate().child(shown))
+                .child(icon("sliders-vertical", 14., theme::dim())),
+        )
+        .when(open, |s| {
+            let mut list = div()
+                .id("menu-list")
+                .occlude()
+                .flex()
+                .flex_col()
+                .max_h(px(320.))
+                .overflow_y_scroll()
+                .min_w(px(220.))
+                .max_w(px(420.))
+                .p_1()
+                .rounded_md()
+                .bg(theme::raised())
+                .border_1()
+                .border_color(theme::line())
+                .shadow_lg()
+                .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                    app.menu = None;
+                    cx.notify();
+                }));
+            for (i, (label, on)) in items.into_iter().enumerate() {
+                let pick = pick.clone();
+                let selector = format!("{id}-{i}");
+                list = list.child(
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector)
+                        .tab_index(0)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py(px(5.))
+                        .rounded_sm()
+                        .text_size(px(14.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::line()))
+                        .focus_visible(|s| s.bg(theme::line()))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.menu = None;
+                            pick(app, i, cx);
+                            cx.notify();
+                        }))
+                        .child(div().w(px(16.)).when(on, |s| s.child(icon("check", 15., theme::live()))))
+                        .child(div().min_w_0().truncate().child(label)),
+                );
+            }
+            s.child(
+                deferred(
+                    anchored()
+                        .anchor(Anchor::TopLeft)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(div().pt_1().child(list)),
+                )
+                .with_priority(1),
+            )
+        })
+}
+
+/// The name of a module or a section.
+pub fn title(text: impl Into<SharedString>, points: f32) -> Div {
+    div()
+        .font_family(theme::LABEL)
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_size(px(points))
+        .line_height(px(points * 1.1))
+        .child(text.into())
+}
+
+/// A sentence that explains something.
+pub fn note(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(14.5))
+        .line_height(px(20.))
+        .text_color(theme::dim())
+        .max_w(px(720.))
+        .child(text.into())
 }
 
 pub fn panel() -> Div {
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_3()
         .p_4()
         .rounded_lg()
         .bg(theme::panel())
-        .border_1()
-        .border_color(theme::border())
 }
 
-pub fn heading(title: impl Into<SharedString>, purpose: impl Into<SharedString>) -> Div {
+/// A painted steel plate held on by four screws.
+pub fn plate(colour: Hsla) -> Div {
     div()
-        .pb_1()
-        .child(div().text_base().child(title.into()))
-        .child(div().text_xs().text_color(theme::dim()).child(purpose.into()))
+        .relative()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(theme::mix(colour, gpui::white(), 0.1), 0.),
+            linear_color_stop(theme::mix(colour, gpui::black(), 0.05), 1.),
+        ))
+        .text_color(theme::ink())
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(5.), gpui::black().opacity(0.35)).blur_radius(px(10.)),
+            BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.4)).inset(),
+        ])
+        .child(
+            canvas(|_, _, _| (), |area, (), window, _| {
+                let inset = px(11.);
+                for (i, centre) in [
+                    point(area.left() + inset, area.top() + inset),
+                    point(area.right() - inset, area.top() + inset),
+                    point(area.left() + inset, area.bottom() - inset),
+                    point(area.right() - inset, area.bottom() - inset),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    window.paint_quad(quad(
+                        disc(centre, 4.5),
+                        px(4.5),
+                        gpui::rgb(0x8d877e),
+                        px(1.),
+                        theme::ink().opacity(0.55),
+                        BorderStyle::Solid,
+                    ));
+                    // Screws are never all turned the same way.
+                    let at = 0.5 + i as f32 * 0.9;
+                    line(around(centre, 3., at), around(centre, 3., at + PI), 1.3, theme::ink(), window);
+                }
+            })
+            .absolute()
+            .inset_0(),
+        )
 }
 
-pub fn format_duration(secs: f64) -> String {
-    let total = secs.max(0.0).round() as u64;
-    let h = total / 3600;
-    let m = (total % 3600) / 60;
-    let s = total % 60;
-    if h > 0 {
-        format!("{h:02}:{m:02}:{s:02}")
+pub fn duration(secs: f64) -> String {
+    let total = secs.max(0.0) as u64;
+    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
     } else {
-        format!("{m:02}:{s:02}")
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_read_naturally() {
+        let fader = Control::Fader(0).spec();
+        assert_eq!(format(&fader, FADER.min), "Silent");
+        assert_eq!(format(&fader, -0.01), "0.0 dB");
+        assert_eq!(format(&Control::Param(Param::ExciterTune).spec(), 3500.0), "3.5 kHz");
+        assert_eq!(format(&Control::Param(Param::CompressorAttack).spec(), 0.7), "0.7 ms");
+        assert_eq!(duration(3725.9), "1:02:05");
+    }
+
+    #[test]
+    fn a_dial_turns_from_seven_to_five_o_clock() {
+        let centre = point(px(0.), px(0.));
+        let (low, high) = (around(centre, 1., angle(0.)), around(centre, 1., angle(1.)));
+        assert!(low.x < px(0.) && low.y > px(0.));
+        assert!(high.x > px(0.) && high.y > px(0.));
+        assert!(around(centre, 1., angle(0.5)).y < px(-0.99));
     }
 }

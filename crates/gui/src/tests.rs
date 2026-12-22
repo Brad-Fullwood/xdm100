@@ -1,0 +1,520 @@
+//! Drives the window with a pretend mouse and keyboard, and checks what it asks the service for.
+use crate::{
+    app::{Confirm, MicApp, Page},
+    controls::Control,
+    voice::VoiceParam,
+    workers::{
+        Check, FirmwareCheck, FirmwareRequest, FirmwareTask, GainRequest, Progress, Update, Workers,
+    },
+};
+use gpui::{
+    Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px,
+    size,
+};
+use std::sync::mpsc::{Receiver, channel};
+use xdm100_core::{
+    ipc::{AppStream, Event, MicState, Request, State},
+    mixer::{Mix, Mixer, MixerAction, PadAction, Send, Source, Virtual},
+    protocol::{Effect, Firmware},
+    recording::RecordingEntry,
+    settings::{Param, Settings},
+};
+
+struct Sent {
+    service: Receiver<Request>,
+    gain: Receiver<GainRequest>,
+    firmware: Receiver<FirmwareRequest>,
+}
+
+const OLD: Firmware = Firmware(0x0100);
+
+fn open(
+    cx: &mut TestAppContext,
+    firmware: Firmware,
+    page: Page,
+) -> (Entity<MicApp>, Sent, &mut VisualTestContext) {
+    let (service, service_rx) = channel();
+    let (gain, gain_rx) = channel();
+    let (firmware_tx, firmware_rx) = channel();
+    let (app, cx) = cx.add_window_view(|_, cx| {
+        let workers = Workers {
+            service,
+            gain,
+            firmware: firmware_tx,
+        };
+        let mut app = MicApp::with(workers, cx);
+        app.presets.clear();
+        app
+    });
+    cx.simulate_resize(size(px(1280.), px(2400.)));
+    app.update(cx, |app, cx| {
+        app.receive(Update::Connected(true), cx);
+        let state = State {
+            mic: Some(MicState {
+                firmware,
+                muted: false,
+            }),
+            ..State::default()
+        };
+        app.receive(Update::Service(Event::State(state)), cx);
+        app.receive(Update::Gain(Some(30.0)), cx);
+        app.open_page(page, cx);
+    });
+    cx.run_until_parked();
+    let sent = Sent {
+        service: service_rx,
+        gain: gain_rx,
+        firmware: firmware_rx,
+    };
+    sent.service.try_iter().for_each(drop);
+    sent.firmware.try_iter().for_each(drop);
+    (app, sent, cx)
+}
+
+fn centre(cx: &mut VisualTestContext, id: &str) -> Point<Pixels> {
+    let id: &'static str = Box::leak(id.to_owned().into_boxed_str());
+    cx.debug_bounds(id)
+        .unwrap_or_else(|| panic!("{id} is not on screen"))
+        .center()
+}
+
+fn click(cx: &mut VisualTestContext, id: &str) {
+    let at = centre(cx, id);
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn on_screen(cx: &mut VisualTestContext, id: &'static str) -> bool {
+    cx.debug_bounds(id).is_some()
+}
+
+/// Press on a control, move the mouse `up` pixels in steps, and let go.
+fn drag(cx: &mut VisualTestContext, control: Control, up: f32, modifiers: Modifiers) {
+    let start = centre(cx, &format!("{control:?}"));
+    cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+    for step in 1..=10 {
+        let to = point(start.x, start.y - px(up * step as f32 / 10.0));
+        cx.simulate_mouse_move(to, MouseButton::Left, modifiers);
+    }
+    cx.simulate_mouse_up(point(start.x, start.y - px(up)), MouseButton::Left, modifiers);
+    cx.run_until_parked();
+}
+
+fn last_settings(sent: &Sent) -> Settings {
+    let sets = sent.service.try_iter().filter_map(|r| match r {
+        Request::Set(settings) => Some(settings),
+        _ => None,
+    });
+    sets.last().expect("a Set request")
+}
+
+fn last_mixer(sent: &Sent) -> Mixer {
+    let sets = sent.service.try_iter().filter_map(|r| match r {
+        Request::SetMixer(mixer) => Some(mixer),
+        _ => None,
+    });
+    sets.last().expect("a SetMixer request")
+}
+
+fn requests(sent: &Sent) -> Vec<Request> {
+    sent.service.try_iter().collect()
+}
+
+#[gpui::test]
+fn every_page_draws_at_every_size(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Mic);
+    for (width, height) in [(1280., 1648.), (1160., 860.), (760., 540.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        for page in Page::ALL {
+            app.update(cx, |app, cx| app.open_page(page, cx));
+            cx.run_until_parked();
+            let mute = centre(cx, "mute");
+            assert!(mute.x < px(width), "mute is off the edge on {page:?} at {width}");
+        }
+    }
+}
+
+#[gpui::test]
+fn a_module_switch_turns_the_effect_on_and_off(cx: &mut TestAppContext) {
+    let (_, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
+    click(cx, "compressor");
+    assert!(last_settings(&sent).sound.enabled.contains(&Effect::Compressor));
+    click(cx, "compressor");
+    assert!(last_settings(&sent).sound.enabled.is_empty());
+}
+
+#[gpui::test]
+fn dragging_a_dial_turns_it_from_where_it_was(cx: &mut TestAppContext) {
+    let (_, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
+    let param = Param::CompressorGain;
+    // From 3 dB on a dial that runs from 0 to 9 dB over 200 pixels.
+    drag(cx, Control::Param(param), 60.0, Modifiers::default());
+    let value = last_settings(&sent).sound.get(param);
+    assert!((value - 5.7).abs() < 0.3, "{value}");
+    drag(cx, Control::Param(param), 1000.0, Modifiers::default());
+    assert_eq!(last_settings(&sent).sound.get(param), 9.0);
+}
+
+#[gpui::test]
+fn shift_makes_a_drag_fine(cx: &mut TestAppContext) {
+    let (_, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
+    let param = Param::CompressorGain;
+    drag(cx, Control::Param(param), 100.0, Modifiers::shift());
+    let value = last_settings(&sent).sound.get(param);
+    assert!(value > 3.3 && value < 3.8, "{value}");
+}
+
+#[gpui::test]
+fn a_double_click_resets_a_dial(cx: &mut TestAppContext) {
+    let (_, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
+    let control = Control::Param(Param::CompressorRatio);
+    drag(cx, control, 80.0, Modifiers::default());
+    assert!(last_settings(&sent).sound.get(Param::CompressorRatio) > 2.5);
+    let at = centre(cx, &format!("{control:?}"));
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.run_until_parked();
+    let value = last_settings(&sent).sound.get(Param::CompressorRatio);
+    assert!((value - 2.0).abs() < 1e-6, "{value}");
+}
+
+#[gpui::test]
+fn the_gain_dial_sets_the_mics_gain(cx: &mut TestAppContext) {
+    let (_, sent, cx) = open(cx, OLD, Page::Mic);
+    drag(cx, Control::Gain, -100.0, Modifiers::default());
+    match sent.gain.try_iter().last() {
+        Some(GainRequest::Set(db)) => assert!((db - 12.0).abs() < 1.0, "{db}"),
+        _ => panic!("expected a gain"),
+    }
+    click(cx, "assist");
+    assert!(matches!(sent.gain.try_iter().last(), Some(GainRequest::Assist)));
+}
+
+#[gpui::test]
+fn hearing_yourself_needs_the_new_firmware(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    assert!(!on_screen(cx, "monitoring"));
+    app.update(cx, |app, cx| {
+        let mut state = app.state.clone();
+        state.mic = Some(MicState {
+            firmware: Firmware::CURRENT,
+            muted: false,
+        });
+        app.receive(Update::Service(Event::State(state)), cx);
+    });
+    cx.run_until_parked();
+    click(cx, "monitoring");
+    assert!(last_settings(&sent).monitoring);
+}
+
+#[gpui::test]
+fn a_sound_can_be_saved_and_used_again(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, Firmware::CURRENT, Page::Mic);
+    click(cx, "save-preset");
+    cx.simulate_input("Calls");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert_eq!(app.naming.as_deref(), Some("Calls")));
+    // Escape leaves the user's own preset file alone.
+    cx.simulate_keystrokes("escape");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.naming, None);
+        assert!(app.presets.is_empty());
+    });
+}
+
+#[gpui::test]
+fn pedals_change_the_mixers_voice(cx: &mut TestAppContext) {
+    let (_, sent, cx) = open(cx, OLD, Page::Mic);
+    click(cx, "pedal-reverb");
+    let before = last_mixer(&sent).voice.reverb.expect("reverb on").mix;
+    drag(cx, Control::Voice(VoiceParam::ReverbMix), 60.0, Modifiers::default());
+    assert!(last_mixer(&sent).voice.reverb.unwrap().mix > before + 0.2);
+    click(cx, "pedal-reverb");
+    assert_eq!(last_mixer(&sent).voice.reverb, None);
+}
+
+#[gpui::test]
+fn only_one_headphone_mix_shows_until_another_is_added(cx: &mut TestAppContext) {
+    let (_, sent, cx) = open(cx, OLD, Page::Mixer);
+    assert!(on_screen(cx, "mix-headphones"));
+    assert!(!on_screen(cx, "mix-headphones-2"));
+    click(cx, "mix-headphones");
+    click(cx, "mix-enabled");
+    assert!(last_mixer(&sent).output(Mix::Headphones1).enabled);
+    click(cx, "add-headphones");
+    assert!(last_mixer(&sent).output(Mix::Headphones2).enabled);
+    assert!(on_screen(cx, "mix-headphones-2"));
+    assert!(!on_screen(cx, "mix-headphones-3"));
+    click(cx, "mix-enabled");
+    assert!(!on_screen(cx, "mix-headphones-2"));
+}
+
+#[gpui::test]
+fn a_linked_fader_keeps_its_distance_and_an_unlinked_one_its_level(cx: &mut TestAppContext) {
+    let (_, sent, cx) = open(cx, OLD, Page::Mixer);
+    let music = Source::Virtual(Virtual::Music);
+    let index = Mixer::default().channels.iter().position(|c| c.source == music).unwrap();
+    click(cx, "mix-recording");
+    drag(cx, Control::Fader(index), -40.0, Modifiers::default());
+    let mixer = last_mixer(&sent);
+    let Send::Linked(offset) = mixer.channels[index].send(Mix::Recording) else {
+        panic!("it should stay linked");
+    };
+    assert!(offset < -10.0, "{offset}");
+    assert_eq!(mixer.channels[index].level, 0.0, "the Stream fader stays put");
+    click(cx, &format!("link-{index}"));
+    let sends = last_mixer(&sent).channels[index].send(Mix::Recording);
+    assert_eq!(sends, Send::Unlinked(offset));
+    click(cx, &format!("send-{index}"));
+    assert_eq!(last_mixer(&sent).channels[index].send(Mix::Recording), Send::Off);
+}
+
+#[gpui::test]
+fn a_program_can_be_put_on_a_channel(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mixer);
+    app.update(cx, |app, cx| {
+        let mut state = app.state.clone();
+        state.apps = vec![AppStream {
+            id: 70,
+            name: "Spotify".into(),
+            media: "A song".into(),
+            to: None,
+        }];
+        app.receive(Update::Service(Event::State(state)), cx);
+    });
+    cx.run_until_parked();
+    // The first choice is "Not in the mixer", the second is the first virtual channel.
+    click(cx, "program-70-1");
+    let to = Some(Virtual::System);
+    assert_eq!(requests(&sent), vec![Request::RouteApp { id: 70, to }]);
+    click(cx, "program-70-0");
+    assert_eq!(requests(&sent), vec![Request::RouteApp { id: 70, to: None }]);
+}
+
+#[gpui::test]
+fn channels_can_be_removed_and_added_back(cx: &mut TestAppContext) {
+    let (_, sent, cx) = open(cx, OLD, Page::Mixer);
+    let count = Mixer::default().channels.len();
+    click(cx, "remove-1");
+    assert_eq!(last_mixer(&sent).channels.len(), count - 1);
+    click(cx, "add-channel");
+    click(cx, "add-channel-0");
+    let mixer = last_mixer(&sent);
+    assert_eq!(mixer.channels.len(), count);
+    assert_eq!(mixer.channels.last().unwrap().source, Source::Virtual(Virtual::System));
+}
+
+#[gpui::test]
+fn resetting_the_mixer_asks_first(cx: &mut TestAppContext) {
+    let (_, sent, cx) = open(cx, OLD, Page::Mixer);
+    click(cx, "remove-1");
+    sent.service.try_iter().for_each(drop);
+    click(cx, "reset-mixer");
+    assert!(requests(&sent).is_empty());
+    click(cx, "reset-yes");
+    assert_eq!(last_mixer(&sent), Mixer::default());
+}
+
+#[gpui::test]
+fn a_pad_is_made_pressed_and_emptied(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Pads);
+    click(cx, "make-sliders-vertical");
+    let pads = requests(&sent);
+    let Some(Request::SetPads(pads)) = pads.last() else {
+        panic!("expected SetPads");
+    };
+    assert!(matches!(
+        pads[&0].action,
+        PadAction::Mixer {
+            action: MixerAction::Censor { .. },
+            ..
+        }
+    ));
+    click(cx, "pad-0");
+    assert_eq!(requests(&sent), vec![Request::PadPress(0), Request::PadRelease(0)]);
+    click(cx, "clear-pad");
+    app.read_with(cx, |app, _| assert_eq!(app.confirm, Some(Confirm::ClearPad(0))));
+    click(cx, "clear-yes");
+    assert_eq!(requests(&sent), vec![Request::SetPads(Default::default())]);
+}
+
+#[gpui::test]
+fn a_file_dropped_on_a_pad_becomes_its_sound(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Pads);
+    app.update(cx, |app, cx| app.load_pad(3, "/music/Intro jingle.wav".into(), cx));
+    let Some(Request::SetPads(pads)) = requests(&sent).pop() else {
+        panic!("expected SetPads");
+    };
+    assert_eq!(pads[&3].name, "Intro jingle");
+    let PadAction::Sound(sample) = &pads[&3].action else {
+        panic!("expected a sound");
+    };
+    assert_eq!(sample.file.to_str(), Some("/music/Intro jingle.wav"));
+}
+
+fn recording(name: &str, created_unix: u64) -> RecordingEntry {
+    RecordingEntry {
+        id: name.into(),
+        name: name.into(),
+        dir: format!("/recordings/{name}").into(),
+        mix_file: format!("/recordings/{name}/mix.wav").into(),
+        track_files: Vec::new(),
+        created_unix,
+        duration_secs: 60.0,
+        tracks: Default::default(),
+        sample_rate: 48000,
+        markers: Vec::new(),
+        loudness: Some(-16.0),
+        levelled_db: Some(30.0),
+        peaks: vec![0.5; 100],
+    }
+}
+
+#[gpui::test]
+fn recordings_play_seek_rename_and_delete(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Recordings);
+    app.update(cx, |app, cx| {
+        app.receive(Update::Service(Event::Recordings(vec![recording("one", 1)])), cx)
+    });
+    cx.run_until_parked();
+    click(cx, "play");
+    let dir = std::path::PathBuf::from("/recordings/one");
+    assert_eq!(requests(&sent), vec![Request::PlayRecording(Some(dir.clone()))]);
+    app.update(cx, |app, cx| {
+        let mut state = app.state.clone();
+        state.recorder.playing = Some("one".into());
+        state.recorder.play_duration_secs = 60.0;
+        app.receive(Update::Service(Event::State(state)), cx);
+    });
+    cx.run_until_parked();
+    click(cx, "wave");
+    let sought = requests(&sent);
+    let [Request::SeekRecording(at)] = sought.as_slice() else {
+        panic!("expected a seek, got {sought:?}");
+    };
+    assert!((at - 30.0).abs() < 1.0, "{at}");
+    click(cx, "rename");
+    cx.simulate_input("!");
+    cx.simulate_keystrokes("enter");
+    let name = "one!".to_owned();
+    assert_eq!(
+        requests(&sent),
+        vec![Request::RenameRecording {
+            dir: dir.clone(),
+            name
+        }]
+    );
+    click(cx, "delete");
+    assert!(requests(&sent).is_empty());
+    click(cx, "delete-yes");
+    assert_eq!(requests(&sent), vec![Request::DeleteRecording(dir)]);
+}
+
+#[gpui::test]
+fn a_finished_recording_is_opened(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Recordings);
+    for list in [
+        vec![recording("one", 1)],
+        vec![recording("two", 2), recording("one", 1)],
+    ] {
+        app.update(cx, |app, cx| {
+            app.receive(Update::Service(Event::Recordings(list)), cx)
+        });
+    }
+    app.read_with(cx, |app, _| assert_eq!(app.recording().unwrap().name, "two"));
+}
+
+fn checked(cached: bool, ok: bool) -> Update {
+    Update::FirmwareCheck(Ok(FirmwareCheck {
+        connected: Some("1.0.0".into()),
+        latest: "1.1.0".into(),
+        cached,
+        checks: vec![Check {
+            name: "access".into(),
+            ok,
+            detail: "Detail".into(),
+        }],
+        ..FirmwareCheck::default()
+    }))
+}
+
+fn ran(sent: &Sent) -> Vec<FirmwareTask> {
+    sent.firmware
+        .try_iter()
+        .filter_map(|r| match r {
+            FirmwareRequest::Run(task) => Some(task),
+            FirmwareRequest::Check => None,
+        })
+        .collect()
+}
+
+fn finish(app: &Entity<MicApp>, cx: &mut VisualTestContext, task: FirmwareTask) {
+    app.update(cx, |app, cx| {
+        let end = Progress {
+            percent: 100.0,
+            done: true,
+            ..Progress::default()
+        };
+        app.receive(Update::FirmwareProgress(task, end), cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn firmware_is_downloaded_tested_and_installed_only_after_a_yes(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Firmware);
+    app.update(cx, |app, cx| app.receive(checked(false, true), cx));
+    cx.run_until_parked();
+    click(cx, "fw-install");
+    assert!(ran(&sent).is_empty(), "nothing to install yet");
+    click(cx, "fw-download");
+    assert_eq!(ran(&sent), vec![FirmwareTask::Fetch]);
+    click(cx, "fw-download");
+    assert!(ran(&sent).is_empty(), "one step at a time");
+    finish(&app, cx, FirmwareTask::Fetch);
+    app.update(cx, |app, cx| app.receive(checked(true, true), cx));
+    cx.run_until_parked();
+    click(cx, "fw-rehearse");
+    assert_eq!(ran(&sent), vec![FirmwareTask::Rehearse]);
+    finish(&app, cx, FirmwareTask::Rehearse);
+    click(cx, "fw-install");
+    assert!(ran(&sent).is_empty(), "it asks first");
+    click(cx, "fw-install-no");
+    assert!(ran(&sent).is_empty());
+    click(cx, "fw-install");
+    click(cx, "fw-install-yes");
+    assert_eq!(ran(&sent), vec![FirmwareTask::Install]);
+}
+
+#[gpui::test]
+fn firmware_does_not_install_while_a_check_fails(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Firmware);
+    app.update(cx, |app, cx| app.receive(checked(true, false), cx));
+    cx.run_until_parked();
+    click(cx, "fw-install");
+    assert!(!on_screen(cx, "fw-install-yes"));
+    click(cx, "fw-allow");
+    assert_eq!(ran(&sent), vec![FirmwareTask::AllowAccess]);
+}
+
+#[gpui::test]
+fn mute_and_record_are_on_every_page(cx: &mut TestAppContext) {
+    let (_, sent, cx) = open(cx, OLD, Page::Pads);
+    click(cx, "mute");
+    click(cx, "record");
+    assert_eq!(
+        requests(&sent),
+        vec![
+            Request::Mute(true),
+            Request::RecordStart {
+                tracks: Default::default(),
+                name: None
+            }
+        ]
+    );
+}
