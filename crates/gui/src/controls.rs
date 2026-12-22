@@ -383,7 +383,8 @@ pub fn dial(
     cx: &mut Context<MicApp>,
 ) -> AnyElement {
     let spec = control.spec();
-    let position = value.map(|v| spec.position(v) as f32);
+    // With nothing to control it rests at its default, dimmed.
+    let position = Some(spec.position(value.unwrap_or(spec.default)) as f32);
     let from = if spec.unit == "st" { 0.5 } else { 0.0 };
     adjustable(control, value, 200.0, cx)
         .flex()
@@ -391,7 +392,7 @@ pub fn dial(
         .items_center()
         .w(px((diameter + 20.0).max(72.0)))
         .py_1()
-        .when(value.is_none(), |s| s.opacity(0.45))
+        .when(value.is_none(), |s| s.opacity(0.6))
         .child(
             canvas(|_, _, _| (), move |area, (), window, _| {
                 paint_dial(area, position, from, skin, window)
@@ -414,7 +415,7 @@ pub fn dial(
                 .line_height(px(16.))
                 .whitespace_nowrap()
                 .text_color(skin.text)
-                .child(value.map_or("not set".into(), |v| format(&spec, v))),
+                .child(value.map_or("off".into(), |v| format(&spec, v))),
         )
         .into_any_element()
 }
@@ -815,6 +816,7 @@ pub fn choices<T: PartialEq + Clone + 'static>(
     let mut row = div()
         .flex()
         .flex_wrap()
+        .min_w_0()
         .gap(px(2.))
         .p(px(3.))
         .rounded_lg()
@@ -846,7 +848,8 @@ pub fn choices<T: PartialEq + Clone + 'static>(
                 .child(label),
         );
     }
-    row
+    // The outer box keeps the row from stretching across a column.
+    div().flex().min_w_0().child(row)
 }
 
 /// A button that opens a list to pick from.

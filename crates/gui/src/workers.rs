@@ -272,8 +272,11 @@ fn check() -> Result<FirmwareCheck, String> {
     let output = firmware_command(&["check"])
         .output()
         .map_err(|e| format!("could not start xdm100d: {e}"))?;
-    serde_json::from_slice(&output.stdout)
-        .map_err(|_| String::from_utf8_lossy(&output.stderr).trim().to_owned())
+    serde_json::from_slice(&output.stdout).map_err(|_| {
+        "The background program xdm100d is from another version than this window. Install both \
+         again with install.sh."
+            .into()
+    })
 }
 
 /// Passes on each line of progress. An error means the command ended without a last line.

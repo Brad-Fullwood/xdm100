@@ -474,7 +474,8 @@ fn firmware_is_downloaded_tested_and_installed_only_after_a_yes(cx: &mut TestApp
     assert!(ran(&sent).is_empty(), "nothing to install yet");
     click(cx, "fw-download");
     assert_eq!(ran(&sent), vec![FirmwareTask::Fetch]);
-    click(cx, "fw-download");
+    assert!(!on_screen(cx, "fw-download"), "its progress takes the button's place");
+    click(cx, "fw-install");
     assert!(ran(&sent).is_empty(), "one step at a time");
     finish(&app, cx, FirmwareTask::Fetch);
     app.update(cx, |app, cx| app.receive(checked(true, true), cx));

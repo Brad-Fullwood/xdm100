@@ -111,6 +111,8 @@ pub struct MicApp {
     pub(crate) sound_of: Source,
     pub(crate) bank: u8,
     pub(crate) selected_pad: u8,
+    /// The pad under a pressed mouse button.
+    pub(crate) held_pad: Option<u8>,
     pub(crate) recordings: Vec<RecordingEntry>,
     pub(crate) selected_recording: Option<PathBuf>,
     pub(crate) tracks: Tracks,
@@ -200,6 +202,7 @@ impl MicApp {
             sound_of: Source::Xdm100,
             bank: 0,
             selected_pad: 0,
+            held_pad: None,
             recordings: Vec::new(),
             selected_recording: None,
             tracks: Tracks::Stereo,

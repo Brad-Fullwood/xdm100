@@ -452,11 +452,11 @@ fn strip(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
             )
         });
 
-    let mut keys = div().flex().gap_1().child(
+    let mut keys = div().flex().flex_wrap().gap_1().child(
         button(
             format!("mute-{index}"),
-            Some(if muted { "volume-x" } else { "volume-2" }),
-            "",
+            None,
+            if muted { "Muted" } else { "Mute" },
             if muted { Look::Lit(theme::red()) } else { Look::Quiet },
             cx,
             move |app, _, cx| {
@@ -468,13 +468,14 @@ fn strip(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
             },
         )
         .flex_1()
+        .px(px(4.))
         .tooltip(tip("Mute this channel in every mix")),
     );
     keys = keys.child(
         button(
             format!("listen-{index}"),
-            Some("headphones"),
-            "",
+            None,
+            "Listen",
             if listen { Look::Lit(theme::amber()) } else { Look::Quiet },
             cx,
             move |app, _, cx| {
@@ -486,6 +487,7 @@ fn strip(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
             },
         )
         .flex_1()
+        .px(px(4.))
         .tooltip(tip("Listen to only this channel in your own speakers and headphones")),
     );
     if mix != Mix::Stream && included {
@@ -494,7 +496,7 @@ fn strip(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
             button(
                 format!("link-{index}"),
                 Some(if linked { "link" } else { "unlink" }),
-                "",
+                if linked { "Follows Stream" } else { "Own level" },
                 if linked { Look::Lit(colour) } else { Look::Quiet },
                 cx,
                 move |app, _, cx| {
@@ -507,7 +509,8 @@ fn strip(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
                     })
                 },
             )
-            .flex_1()
+            .w_full()
+            .px(px(4.))
             .tooltip(tip(if linked {
                 "Linked to the Stream fader. Click to give it its own level here."
             } else {
@@ -586,7 +589,7 @@ fn strip(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
         .flex_1()
         .flex()
         .flex_col()
-        .min_w(px(150.))
+        .min_w(px(138.))
         .max_w(px(210.))
         .rounded_lg()
         .bg(theme::panel())
@@ -619,7 +622,7 @@ fn add_channel(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
     Some(
         div()
             .flex_1()
-            .min_w(px(150.))
+            .min_w(px(138.))
             .max_w(px(210.))
             .flex()
             .flex_col()

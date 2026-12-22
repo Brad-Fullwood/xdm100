@@ -68,7 +68,7 @@ pub fn mix(a: Hsla, b: Hsla, amount: f32) -> Hsla {
 
 /// A plate whose module is switched off: the same paint, faded.
 pub fn faded(plate: Hsla) -> Hsla {
-    mix(plate, rgb(0x8f877c).into(), 0.72)
+    mix(plate, rgb(0x8f877c).into(), 0.42)
 }
 
 #[cfg(test)]

@@ -86,9 +86,9 @@ impl Kind {
 
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let banks = (0..BANKS).map(|bank| {
-        let used = (0..PADS_PER_BANK).any(|i| app.pads.contains_key(&(bank * PADS_PER_BANK + i)));
+        let used = (0..PADS_PER_BANK).filter(|i| app.pads.contains_key(&(bank * PADS_PER_BANK + i))).count();
         let letter = (b'A' + bank) as char;
-        let label = if used { format!("{letter} •") } else { letter.to_string() };
+        let label = if used > 0 { format!("{letter} ({used})") } else { letter.to_string() };
         (bank, SharedString::from(label))
     });
     div()
@@ -209,6 +209,7 @@ fn pad(app: &MicApp, id: u8, cx: &mut Context<MicApp>) -> impl IntoElement {
                 app.selected_pad = id;
                 app.confirm = None;
                 if app.pads.contains_key(&id) {
+                    app.held_pad = Some(id);
                     app.send(Request::PadPress(id));
                 }
                 cx.notify();
@@ -276,8 +277,9 @@ fn pad(app: &MicApp, id: u8, cx: &mut Context<MicApp>) -> impl IntoElement {
         })
 }
 
-fn release(app: &MicApp, id: u8) {
-    if app.selected_pad == id && app.pads.contains_key(&id) {
+fn release(app: &mut MicApp, id: u8) {
+    if app.held_pad == Some(id) {
+        app.held_pad = None;
         app.send(Request::PadRelease(id));
     }
 }

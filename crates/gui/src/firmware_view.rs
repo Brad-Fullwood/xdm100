@@ -102,7 +102,7 @@ fn summary(current: Option<String>, latest: &str, up_to_date: bool, update_mode:
                         .gap_6()
                         .child(version("On the mic", current.unwrap_or_else(|| "none".into())))
                         .when(!up_to_date, |s| {
-                            s.child(div().pb_2().child(icon("play", 24., theme::ink())))
+                            s.child(div().pb_2().child(title("→", 40.)))
                                 .child(version("New", latest.to_owned()))
                         }),
                 ),

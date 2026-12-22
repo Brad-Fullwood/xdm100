@@ -73,9 +73,9 @@ impl Virtual {
             Self::Game => "Mixer: Game",
             Self::Music => "Mixer: Music",
             Self::Browser => "Mixer: Browser",
-            Self::Chat => "Mixer: Chat",
-            Self::Virtual1 => "Mixer: Virtual 1",
-            Self::Virtual2 => "Mixer: Virtual 2",
+            Self::Chat => "Mixer: Call",
+            Self::Virtual1 => "Mixer: Spare 1",
+            Self::Virtual2 => "Mixer: Spare 2",
         }
     }
 }

@@ -3,7 +3,7 @@ use crate::{
     dsp::SAMPLE_RATE,
     export::{integrated_lufs, level_to_target, read_wav_stereo, write_wav_stereo},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use std::{
     collections::BTreeMap,
@@ -345,6 +345,10 @@ fn analyse_recording(mut entry: RecordingEntry, auto_level: bool) -> Result<()> 
         write_wav_stereo(&tmp, &frames, sample_rate, 24)?;
         std::fs::rename(&tmp, &entry.mix_file)?;
     }
+    // The recording may have been renamed or deleted while this ran.
+    let saved = std::fs::read_to_string(entry.dir.join("recording.json"))
+        .context("the recording was deleted")?;
+    entry = serde_json::from_str(&saved)?;
     entry.levelled_db = analysis.levelled_db;
     entry.loudness = Some(analysis.loudness);
     entry.peaks = analysis.peaks;

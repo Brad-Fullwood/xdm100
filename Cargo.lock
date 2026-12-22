@@ -7161,7 +7161,6 @@ dependencies = [
  "serde",
  "serde_json",
  "xdm100-core",
- "xdm100-firmware",
 ]
 
 [[package]]

@@ -66,7 +66,7 @@ impl Pedal {
             Self::Pitch => "Makes your voice deeper or higher.",
             Self::Robot => "A flat, metallic robot voice.",
             Self::Megaphone => "Thin and distorted, like a loudhailer.",
-            Self::Disguise => "Hides who is talking. No settings.",
+            Self::Disguise => "Hides who is talking.",
         }
     }
 

@@ -256,7 +256,7 @@ struct Face {
     name: &'static str,
     colour: Hsla,
     about: &'static str,
-    dials: &'static [(Param, f32)],
+    dials: &'static [Param],
 }
 
 fn describe(effect: Effect) -> Face {
@@ -268,12 +268,12 @@ fn describe(effect: Effect) -> Face {
             colour: theme::gate(),
             about: "Turns the mic down while you are not talking, so keyboards and fans stay out.",
             dials: &[
-                (GateThreshold, 62.),
-                (GateRange, 62.),
-                (GateAttack, 48.),
-                (GateHold, 48.),
-                (GateRelease, 48.),
-                (GateHysteresis, 48.),
+                GateThreshold,
+                GateRange,
+                GateAttack,
+                GateHold,
+                GateRelease,
+                GateHysteresis,
             ],
         },
         Effect::Compressor => Face {
@@ -282,11 +282,11 @@ fn describe(effect: Effect) -> Face {
             colour: theme::compressor(),
             about: "Evens out your voice: quiet words come up, loud ones come down.",
             dials: &[
-                (CompressorThreshold, 62.),
-                (CompressorRatio, 62.),
-                (CompressorAttack, 48.),
-                (CompressorRelease, 48.),
-                (CompressorGain, 48.),
+                CompressorThreshold,
+                CompressorRatio,
+                CompressorAttack,
+                CompressorRelease,
+                CompressorGain,
             ],
         },
         Effect::Exciter => Face {
@@ -294,14 +294,14 @@ fn describe(effect: Effect) -> Face {
             name: "Aural Exciter",
             colour: theme::exciter(),
             about: "Adds sparkle, so your voice is crisp and easy to follow.",
-            dials: &[(ExciterMix, 84.), (ExciterTune, 84.)],
+            dials: &[ExciterMix, ExciterTune],
         },
         Effect::BigBottom => Face {
             id: "big-bottom",
             name: "Big Bottom",
             colour: theme::big_bottom(),
             about: "Adds warmth and depth, like a radio presenter.",
-            dials: &[(BigBottomDrive, 84.), (BigBottomTune, 84.)],
+            dials: &[BigBottomDrive, BigBottomTune],
         },
     }
 }
@@ -322,15 +322,16 @@ fn module(app: &MicApp, effect: Effect, cx: &mut Context<MicApp>) -> Div {
     let reduction = peaks.map_or(0.0, |[before, after]| {
         if before.level < -60.0 { 0.0 } else { (before.level - after.level).max(0.0) }
     });
-    let mut dials = div().flex().flex_wrap().gap_x_2().gap_y_1();
-    for &(param, diameter) in spec.dials {
-        dials = dials.child(dial(
+    let mut dials = div().grid().grid_cols(spec.dials.len().min(3) as u16).gap_y_2();
+    let diameter = if spec.dials.len() > 2 { 66. } else { 100. };
+    for &param in spec.dials {
+        dials = dials.child(div().flex().justify_center().child(dial(
             Control::Param(param),
             Some(sound.get(param)),
             diameter,
             on_plate(),
             cx,
-        ));
+        )));
     }
     let colour = if on { spec.colour } else { theme::faded(spec.colour) };
     let mut switch_skin = on_plate();
@@ -365,7 +366,7 @@ fn module(app: &MicApp, effect: Effect, cx: &mut Context<MicApp>) -> Div {
                 .items_start()
                 .justify_between()
                 .gap_3()
-                .child(about(spec.about).flex_1())
+                .child(about(spec.about).flex_1().min_w_0())
                 .when(matches!(effect, Effect::Gate | Effect::Compressor) && in_mic, |s| {
                     s.child(
                         div()
@@ -429,7 +430,7 @@ fn headphones(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                 .flex()
                 .items_center()
                 .gap_4()
-                .child(dial(Control::MonitorLevel, level, 84., on_plate(), cx))
+                .child(dial(Control::MonitorLevel, level, 100., on_plate(), cx))
                 .child(
                     div()
                         .flex()
@@ -506,14 +507,17 @@ fn pedal_box(voice: &Voice, of_pad: bool, pedal: Pedal, cx: &mut Context<MicApp>
     let mut dials = div().flex().flex_wrap().justify_center().gap_1();
     for &param in pedal.params() {
         let control = if of_pad { Control::PadVoice(param) } else { Control::Voice(param) };
-        let diameter = if pedal.params().len() > 2 { 44. } else { 60. };
+        let diameter = match pedal.params().len() {
+            1 => 96.,
+            2 => 60.,
+            _ => 44.,
+        };
         dials = dials.child(dial(control, param.get(voice), diameter, on_plate(), cx));
     }
     plate(if on { colour } else { theme::faded(colour) })
         .flex_1()
         .min_w(px(if of_pad { 180. } else { 186. }))
         .items_center()
-        .justify_between()
         .gap_2()
         .px(px(12.))
         .pt(px(14.))
@@ -526,7 +530,7 @@ fn pedal_box(voice: &Voice, of_pad: bool, pedal: Pedal, cx: &mut Context<MicApp>
                 .gap_2()
                 .child(lamp(on, theme::red(), 12.))
                 .child(title(pedal.label(), 24.))
-                .child(about(pedal.about()).text_center().px_2()),
+                .child(about(pedal.about()).text_center().px_2().min_h(px(38.))),
         )
         .child(dials)
         .when(on && pedal == Pedal::Reverb, |s| {
@@ -558,6 +562,7 @@ fn pedal_box(voice: &Voice, of_pad: bool, pedal: Pedal, cx: &mut Context<MicApp>
                 .tooltip(tip("There are three robots. Click for the next one.")),
             )
         })
+        .child(div().flex_1())
         .child(foot_switch(id, pedal, of_pad, on, cx))
 }
 
