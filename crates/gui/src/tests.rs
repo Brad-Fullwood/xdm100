@@ -435,7 +435,7 @@ fn checked(cached: bool, ok: bool) -> Update {
         latest: "1.1.0".into(),
         cached,
         checks: vec![Check {
-            name: "access".into(),
+            name: "permission".into(),
             ok,
             detail: "Detail".into(),
         }],

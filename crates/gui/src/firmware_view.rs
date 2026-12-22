@@ -286,7 +286,7 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
     };
 
     let failing: Vec<_> = check.checks.iter().filter(|c| !c.ok).collect();
-    let access = failing.iter().any(|c| c.name.to_lowercase().contains("access"));
+    let access = failing.iter().any(|c| c.name == "permission");
     let sure = app.confirm == Some(Confirm::Install);
     let mut checks = div().flex().flex_col().gap_1();
     for item in &check.checks {
