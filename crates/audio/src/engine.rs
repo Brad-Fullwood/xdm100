@@ -1,0 +1,263 @@
+//! Deterministic, pure-Rust multi-bus UNIFY mixing engine.
+use crate::{
+    dsp::{ChannelDsp, SAMPLE_RATE, db_to_lin},
+    pads::PadEngine,
+    recorder::Recorder,
+    voice_fx::VoiceFxProcessor,
+};
+use std::collections::{BTreeMap, HashMap};
+use xdm100_core::{
+    ipc::Meters,
+    mixer::{ActiveActions, Mix, Mixer, PadStatus, Source},
+    protocol::{Effect, Firmware},
+    settings::Sound,
+};
+
+pub struct MixOutputs {
+    pub mixes: BTreeMap<Mix, Vec<[f32; 2]>>,
+    pub meters: Meters,
+}
+
+pub struct MixEngine {
+    pub mixer: Mixer,
+    pub xdm_sound: Sound,
+    pub xdm_firmware: Option<Firmware>,
+    pub pads: PadEngine,
+    pub recorder: Recorder,
+    dsp: HashMap<Source, ChannelDsp>,
+    voice_fx: HashMap<Source, VoiceFxProcessor>,
+}
+
+impl Default for MixEngine {
+    fn default() -> Self {
+        Self::new(Mixer::default())
+    }
+}
+
+impl MixEngine {
+    pub fn new(mixer: Mixer) -> Self {
+        Self {
+            mixer,
+            xdm_sound: Sound::default(),
+            xdm_firmware: None,
+            pads: PadEngine::new(),
+            recorder: Recorder::new(),
+            dsp: HashMap::new(),
+            voice_fx: HashMap::new(),
+        }
+    }
+
+    pub fn set_mixer(&mut self, mixer: Mixer) {
+        self.mixer = mixer.complete();
+    }
+
+    pub fn set_xdm_hardware(&mut self, firmware: Option<Firmware>, sound: Sound) {
+        self.xdm_firmware = firmware;
+        self.xdm_sound = sound;
+    }
+
+    pub fn pad_status(&self) -> BTreeMap<u8, PadStatus> {
+        self.pads.statuses()
+    }
+
+    pub fn active_actions(&self) -> ActiveActions {
+        self.pads.active_actions()
+    }
+
+    /// Process one block of `n_frames` across all configured channels and submixes.
+    pub fn process(&mut self, n_frames: usize, inputs: &HashMap<Source, Vec<[f32; 2]>>) -> MixOutputs {
+        let mut meters = Meters::default();
+        let any_listen = self.mixer.channels.iter().any(|c| c.listen);
+
+        // 1. Measure raw host mic peak for auto-ducking.
+        let host_peak = inputs
+            .get(&Source::Xdm100)
+            .map(|buf| {
+                buf.iter()
+                    .take(n_frames)
+                    .fold(0.0f32, |acc, f| acc.max(f[0].abs()).max(f[1].abs()))
+            })
+            .unwrap_or(0.0);
+
+        // 2. Render SMART pads audio + global fade / ducking envelopes.
+        let mut pad_buf = vec![[0.0f32; 2]; n_frames];
+        let (fade_gain, duck_gain, exclude_host_fade) = self.pads.render(&mut pad_buf, host_peak);
+        let actions = self.pads.active_actions();
+        let backchannel = self.pads.backchannel_sources();
+        let effective_voice = self
+            .pads
+            .active_voice()
+            .unwrap_or_else(|| self.mixer.voice.clone());
+
+        // 3. Process each channel buffer: gain, software DSP, Voice FX, track recording, channel meter.
+        let mut processed: Vec<(usize, Vec<[f32; 2]>)> =
+            Vec::with_capacity(self.mixer.channels.len());
+        let xdm_needs_sw_gate = self
+            .xdm_firmware
+            .is_some_and(|fw| !fw.can_set(Effect::Gate))
+            && self.xdm_sound.enabled.contains(&Effect::Gate);
+
+        for (idx, ch) in self.mixer.channels.iter().enumerate() {
+            let mut buf = vec![[0.0f32; 2]; n_frames];
+            if ch.source == Source::Pads {
+                buf.copy_from_slice(&pad_buf);
+            } else if let Some(src) = inputs.get(&ch.source) {
+                let copy_len = src.len().min(n_frames);
+                buf[..copy_len].copy_from_slice(&src[..copy_len]);
+            }
+
+            // Software input gain for non-XDM sources
+            if ch.source != Source::Xdm100 && ch.gain.abs() > 0.01 {
+                let g = db_to_lin(ch.gain as f32);
+                for f in &mut buf {
+                    f[0] *= g;
+                    f[1] *= g;
+                }
+            }
+
+            // Channel DSP: extra mics run full software APHEX strip; XDM-100 on fw 1.0.0 runs
+            // optional software gate fallback if gate is switched on.
+            match &ch.source {
+                Source::Mic(_) => {
+                    let dsp = self
+                        .dsp
+                        .entry(ch.source.clone())
+                        .or_insert_with(|| ChannelDsp::new(SAMPLE_RATE));
+                    dsp.process(&mut buf, &ch.sound, false);
+                }
+                Source::Xdm100 if xdm_needs_sw_gate => {
+                    let dsp = self
+                        .dsp
+                        .entry(Source::Xdm100)
+                        .or_insert_with(|| ChannelDsp::new(SAMPLE_RATE));
+                    dsp.process(&mut buf, &self.xdm_sound, true);
+                }
+                _ => {}
+            }
+
+            // Voice FX on microphone channels
+            if ch.source.is_mic() && effective_voice.is_active() {
+                let vfx = self
+                    .voice_fx
+                    .entry(ch.source.clone())
+                    .or_insert_with(|| VoiceFxProcessor::new(SAMPLE_RATE));
+                vfx.process(&mut buf, &effective_voice);
+            }
+
+            // Channel peak meter (post-processing, pre-fader)
+            let peak = buf.iter().fold([0.0f32; 2], |acc, f| {
+                [acc[0].max(f[0].abs()), acc[1].max(f[1].abs())]
+            });
+            meters.channels.insert(ch.source.key(), peak);
+
+            // Push multitrack channel audio to recorder
+            if self.recorder.is_recording() {
+                self.recorder.push_track(&ch.source.key(), &buf);
+            }
+
+            processed.push((idx, buf));
+        }
+
+        // 4. Mix into every submix bus.
+        let mut raw_mixes: BTreeMap<Mix, Vec<[f32; 2]>> = BTreeMap::new();
+        for mix in Mix::ALL {
+            raw_mixes.insert(mix, vec![[0.0f32; 2]; n_frames]);
+        }
+
+        if actions.censor {
+            let mut bleep = vec![[0.0f32; 2]; n_frames];
+            self.pads.render_censor(&mut bleep);
+            for mix in Mix::ALL {
+                if let Some(bus) = raw_mixes.get_mut(&mix) {
+                    bus.copy_from_slice(&bleep);
+                }
+            }
+        } else {
+            for &(idx, ref buf) in &processed {
+                let ch = &self.mixer.channels[idx];
+                if ch.muted {
+                    continue;
+                }
+                let is_host = ch.source == Source::Xdm100;
+                let ch_duck = if is_host { 1.0 } else { duck_gain };
+                let ch_fade = if is_host && exclude_host_fade {
+                    1.0
+                } else {
+                    fade_gain
+                };
+
+                for mix in Mix::ALL {
+                    // Solo / Listen applies to human output mixes (Monitor & Headphones).
+                    if mix.is_output() && any_listen && !ch.listen {
+                        continue;
+                    }
+                    // Trash-Talk mutes mics & pads into Chat mix while keeping Stream/Recording live.
+                    if actions.trash_talk
+                        && mix == Mix::Chat
+                        && (ch.source.is_mic() || ch.source == Source::Pads)
+                    {
+                        continue;
+                    }
+                    // Backchannel mutes chosen sources from Stream & Recording so you can talk privately.
+                    if let Some(ref bc) = backchannel
+                        && bc.contains(&ch.source)
+                        && matches!(mix, Mix::Stream | Mix::Recording)
+                    {
+                        continue;
+                    }
+
+                    let Some(level_db) = ch.level_in(mix) else {
+                        continue;
+                    };
+                    let gain = db_to_lin(level_db as f32) * ch_duck * ch_fade;
+                    if let Some(bus) = raw_mixes.get_mut(&mix) {
+                        for (dst, src) in bus.iter_mut().zip(buf.iter()) {
+                            dst[0] += src[0] * gain;
+                            dst[1] += src[1] * gain;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Apply `hears` routing (e.g. Monitor listening to Stream mix), output gain, mute,
+        // soft-clipping protection, audition mix, recorder mix push, and output meters.
+        let mut final_mixes: BTreeMap<Mix, Vec<[f32; 2]>> = BTreeMap::new();
+        for mix in Mix::ALL {
+            let out_cfg = self.mixer.output(mix);
+            let source_mix = self.mixer.hears.get(&mix).copied().unwrap_or(mix);
+            let mut bus = raw_mixes
+                .get(&source_mix)
+                .cloned()
+                .unwrap_or_else(|| vec![[0.0; 2]; n_frames]);
+
+            if out_cfg.muted || out_cfg.level <= xdm100_core::mixer::FADER.min {
+                bus.fill([0.0, 0.0]);
+            } else {
+                let g = db_to_lin(out_cfg.level as f32);
+                for f in &mut bus {
+                    f[0] = (f[0] * g).clamp(-1.0, 1.0);
+                    f[1] = (f[1] * g).clamp(-1.0, 1.0);
+                }
+            }
+
+            if mix == Mix::Monitor {
+                self.recorder.mix_audition(&mut bus);
+            }
+            if mix == Mix::Recording && self.recorder.is_recording() {
+                self.recorder.push_mix(&bus);
+            }
+
+            let peak = bus.iter().fold([0.0f32; 2], |acc, f| {
+                [acc[0].max(f[0].abs()), acc[1].max(f[1].abs())]
+            });
+            meters.mixes.insert(mix, peak);
+            final_mixes.insert(mix, bus);
+        }
+
+        MixOutputs {
+            mixes: final_mixes,
+            meters,
+        }
+    }
+}

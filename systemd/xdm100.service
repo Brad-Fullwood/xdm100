@@ -1,5 +1,6 @@
 [Unit]
-Description=RØDE XDM-100 onboard effects and mute button
+Description=RØDE XDM-100 hardware DSP, virtual mixer, SMART Pads and recorder
+After=pipewire.service wireplumber.service
 
 [Service]
 ExecStart=%h/.local/bin/xdm100d service

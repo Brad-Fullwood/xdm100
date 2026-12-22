@@ -1,7 +1,6 @@
 import sys,subprocess as sp,threading,time,wave; S=sys.argv[1]; sys.path.insert(0,S)
 import numpy as np; from hid import Mic
-import sys
-RAW=sys.argv[1]; R=48000  # the mic's PipeWire node name
+RAW=sys.argv[2]; R=48000  # the mic's PipeWire node name
 rng=np.random.default_rng(1); n=int(R*2.2); f=np.fft.rfftfreq(n,1/R); X=np.fft.rfft(rng.normal(size=n)); X*=np.where((f>30)&(f<16000),1/np.sqrt(np.maximum(f,30)),0); x=np.fft.irfft(X,n); x*=10**(-14/20)/np.sqrt(np.mean(x*x)); x=np.clip(x,-1,1)
 w=wave.open(S+'/pink.wav','wb'); w.setparams((1,2,R,0,'NONE','')); w.writeframes((x*32767).astype('<i2').tobytes()); w.close()
 m=Mic(); h=lambda r:r.hex(' ') if r else None

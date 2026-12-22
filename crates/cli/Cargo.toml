@@ -7,7 +7,9 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rustix.workspace = true
+xdm100-audio.workspace = true
 xdm100-core.workspace = true
+xdm100-firmware.workspace = true

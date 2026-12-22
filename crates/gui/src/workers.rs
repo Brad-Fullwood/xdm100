@@ -1,7 +1,8 @@
-//! Threads for everything that can block, so the window does not wait on the mic or PipeWire.
+//! Background threads for IPC, WirePlumber gain, and offline firmware simulation.
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use std::{
     os::unix::net::UnixStream,
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         Arc, Mutex,
@@ -13,10 +14,25 @@ use std::{
 use xdm100_core::{
     gain,
     ipc::{self, Client, Event, Request},
+    protocol::Firmware,
+};
+use xdm100_firmware::{
+    flasher::{FlashOptions, flash},
+    image::{FirmwareImage, ImageSummary},
+    simulator::{Fault, SimulatedXdm100},
 };
 
 pub const LISTEN: Duration = Duration::from_secs(8);
 
+#[derive(Clone, Debug)]
+pub struct FirmwareReport {
+    pub path: PathBuf,
+    pub summary: ImageSummary,
+    pub simulation_lines: Vec<String>,
+    pub simulated_ok: bool,
+}
+
+#[allow(clippy::large_enum_variant)]
 pub enum Update {
     /// The service connection opened or closed.
     Connected(bool),
@@ -24,6 +40,7 @@ pub enum Update {
     /// `None` when PipeWire has no XDM-100.
     Gain(Option<f32>),
     Assist(Result<f32, String>),
+    Firmware(Result<FirmwareReport, String>),
 }
 
 pub enum GainRequest {
@@ -31,23 +48,41 @@ pub enum GainRequest {
     Assist,
 }
 
+pub enum FirmwareRequest {
+    Inspect(PathBuf),
+    Simulate(PathBuf),
+}
+
 pub struct Workers {
     pub service: Sender<Request>,
     pub gain: Sender<GainRequest>,
+    pub firmware: Sender<FirmwareRequest>,
 }
 
 pub fn start() -> (Workers, UnboundedReceiver<Update>) {
     let (updates, received) = unbounded();
     let (service, service_rx) = channel();
     let (gain, gain_rx) = channel();
+    let (firmware, firmware_rx) = channel();
     let socket = Arc::new(Mutex::new(None));
     thread::spawn({
         let (updates, socket) = (updates.clone(), socket.clone());
         move || read_service(&updates, &socket)
     });
     thread::spawn(move || write_requests(&service_rx, &socket));
-    thread::spawn(move || control_gain(&gain_rx, &updates));
-    (Workers { service, gain }, received)
+    thread::spawn({
+        let updates = updates.clone();
+        move || control_gain(&gain_rx, &updates)
+    });
+    thread::spawn(move || run_firmware_tasks(&firmware_rx, &updates));
+    (
+        Workers {
+            service,
+            gain,
+            firmware,
+        },
+        received,
+    )
 }
 
 fn read_service(updates: &UnboundedSender<Update>, socket: &Mutex<Option<UnixStream>>) {
@@ -56,7 +91,9 @@ fn read_service(updates: &UnboundedSender<Update>, socket: &Mutex<Option<UnixStr
         if let Ok(client) = Client::connect() {
             let ready = client
                 .send(&Request::Meters(true))
-                .and_then(|()| client.send(&Request::Get));
+                .and_then(|()| client.send(&Request::Get))
+                .and_then(|()| client.send(&Request::ListRecordings))
+                .and_then(|()| client.send(&Request::ListDevices));
             let (writer, mut next) = client.split();
             *socket.lock().unwrap() = Some(writer);
             let _ = updates.unbounded_send(Update::Connected(ready.is_ok()));
@@ -76,23 +113,35 @@ fn read_service(updates: &UnboundedSender<Update>, socket: &Mutex<Option<UnixStr
     }
 }
 
-/// A slider sends a value for every pixel it moves. The mic gets the newest one 25 times a second.
+/// Coalesce rapid slider/fader updates (`Set`, `SetMixer`) to at most 25 Hz while sending discrete
+/// actions immediately.
 fn write_requests(requests: &Receiver<Request>, socket: &Mutex<Option<UnixStream>>) {
     let mut held = None;
     while let Some(mut request) = held.take().or_else(|| requests.recv().ok()) {
-        while matches!(request, Request::Set(_))
-            && let Ok(next) = requests.try_recv()
-        {
-            if !matches!(next, Request::Set(_)) {
-                held = Some(next);
-                break;
+        if matches!(request, Request::Set(_)) {
+            while let Ok(next) = requests.try_recv() {
+                if !matches!(next, Request::Set(_)) {
+                    held = Some(next);
+                    break;
+                }
+                request = next;
             }
-            request = next;
+        } else if matches!(request, Request::SetMixer(_)) {
+            while let Ok(next) = requests.try_recv() {
+                if !matches!(next, Request::SetMixer(_)) {
+                    held = Some(next);
+                    break;
+                }
+                request = next;
+            }
         }
+        let throttle = matches!(request, Request::Set(_) | Request::SetMixer(_));
         if let Some(socket) = &*socket.lock().unwrap() {
             let _ = ipc::send(socket, &request);
         }
-        thread::sleep(Duration::from_millis(40));
+        if throttle {
+            thread::sleep(Duration::from_millis(40));
+        }
     }
 }
 
@@ -132,4 +181,83 @@ fn control_gain(requests: &Receiver<GainRequest>, updates: &UnboundedSender<Upda
             return;
         }
     }
+}
+
+fn run_firmware_tasks(requests: &Receiver<FirmwareRequest>, updates: &UnboundedSender<Update>) {
+    while let Ok(req) = requests.recv() {
+        let result = match req {
+            FirmwareRequest::Inspect(path) => inspect_only(&path),
+            FirmwareRequest::Simulate(path) => simulate_suite(&path),
+        };
+        if updates.unbounded_send(Update::Firmware(result)).is_err() {
+            return;
+        }
+    }
+}
+
+fn inspect_only(path: &Path) -> Result<FirmwareReport, String> {
+    let img = FirmwareImage::from_file(path).map_err(|e| format!("{e:#}"))?;
+    Ok(FirmwareReport {
+        path: path.to_path_buf(),
+        summary: img.summary,
+        simulation_lines: Vec::new(),
+        simulated_ok: false,
+    })
+}
+
+/// Runs the full offline bootloader simulation suite against `SimulatedXdm100`.
+/// Never opens `/dev/hidraw*` or sends packets to real hardware.
+fn simulate_suite(path: &Path) -> Result<FirmwareReport, String> {
+    let img = FirmwareImage::from_file(path).map_err(|e| format!("{e:#}"))?;
+    let opts = FlashOptions {
+        allow_downgrade: true,
+        allow_reinstall: true,
+        reenum_timeout: Duration::from_secs(2),
+        poll_interval: Duration::from_millis(5),
+    };
+    let mut lines = Vec::new();
+
+    for bs in [512u16, 1024u16] {
+        let mut sim = SimulatedXdm100::new("SIM-XDM100", Firmware(0x0100), bs, 256);
+        let outcome = flash(&mut sim, &img, &opts, |_| {}).map_err(|e| format!("{e:#}"))?;
+        if &sim.flash_memory()[..img.bytes().len()] != img.bytes() {
+            return Err(format!("flash memory mismatch at block size {bs}"));
+        }
+        lines.push(format!(
+            "PASS clean upgrade (block_size={bs}): {} -> {} ({} blocks, verified byte-for-byte)",
+            outcome.previous_version.unwrap_or(Firmware(0x0100)),
+            outcome.new_version,
+            outcome.blocks_written
+        ));
+    }
+
+    let mut sim = SimulatedXdm100::new("SIM-RECOVER", Firmware(0x0100), 512, 256)
+        .with_fault(Fault::DisconnectOnProgram(7));
+    if flash(&mut sim, &img, &opts, |_| {}).is_ok() {
+        return Err("mid-flash disconnect did not trigger an error".into());
+    }
+    sim.clear_faults();
+    sim.reconnect_bootloader();
+    let rec = flash(&mut sim, &img, &opts, |_| {}).map_err(|e| format!("{e:#}"))?;
+    if !rec.recovered_from_bootloader || &sim.flash_memory()[..img.bytes().len()] != img.bytes() {
+        return Err("bootloader recovery verification failed".into());
+    }
+    lines.push(format!(
+        "PASS mid-flash USB disconnect + bootloader recovery -> {}",
+        rec.new_version
+    ));
+
+    let mut wrong = SimulatedXdm100::new("SIM-A", Firmware(0x0100), 512, 256)
+        .with_fault(Fault::WrongSerialInBootloader("SIM-B".into()));
+    if flash(&mut wrong, &img, &opts, |_| {}).is_ok() {
+        return Err("serial mismatch was not rejected".into());
+    }
+    lines.push("PASS serial-number mismatch rejection (zero hardware touched)".into());
+
+    Ok(FirmwareReport {
+        path: path.to_path_buf(),
+        summary: img.summary,
+        simulation_lines: lines,
+        simulated_ok: true,
+    })
 }

@@ -1,6 +1,12 @@
-//! Window for the RØDE XDM-100's onboard settings.
+//! Native Linux desktop interface for the RØDE XDM-100 and UNIFY virtual mixer.
 mod app;
 mod controls;
+mod firmware_view;
+mod mixer_view;
+mod pads_view;
+mod processing_view;
+mod recordings_view;
+mod routing_view;
 mod theme;
 mod workers;
 
@@ -14,10 +20,10 @@ fn main() {
             KeyBinding::new("tab", app::Tab, None),
             KeyBinding::new("shift-tab", app::TabBack, None),
         ]);
-        let bounds = Bounds::centered(None, size(px(940.), px(860.)), cx);
+        let bounds = Bounds::centered(None, size(px(1160.), px(860.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(440.), px(480.))),
+            window_min_size: Some(size(px(760.), px(540.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("XDM-100".into()),
                 ..Default::default()

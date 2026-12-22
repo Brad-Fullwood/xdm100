@@ -1,65 +1,118 @@
+//! Root GPUI application state, header bar, tab navigation, input handling, and tests.
 use crate::{
-    controls::{Slider, button, meter, slider, switch},
-    theme,
-    workers::{self, GainRequest, Update, Workers},
+    controls::{Slider, accent_button, button, format_duration},
+    firmware_view, mixer_view, pads_view, processing_view, recordings_view, routing_view, theme,
+    workers::{self, FirmwareReport, GainRequest, Update, Workers},
 };
 use futures::StreamExt;
 use gpui::{
-    Bounds, Context, Div, FocusHandle, KeyDownEvent, Pixels, Window, actions, div, prelude::*, px,
+    Bounds, Context, Div, FocusHandle, KeyDownEvent, Pixels, Stateful, Window, actions, div,
+    prelude::*, px,
 };
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
-    path::Path,
+    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
 use xdm100_core::{
     ipc::{Event, Request, State},
-    protocol::{Effect, Firmware},
-    settings::{self, ButtonMode, HighPass, Param, Settings, Sound},
+    mixer::{Mix, Mixer, MixerAction, Pad, PadAction, Pads, Send, Source, Tracks},
+    protocol::Firmware,
+    recording::{ExportFormat, ExportPreset, RecordingEntry},
+    settings::{self, Settings, Sound},
 };
 
 actions!(xdm100, [Tab, TabBack]);
 
-/// The service repeats settings back. Its copy is older than ours while a slider moves.
 const LOCAL_EDIT: Duration = Duration::from_millis(500);
 const PEAK_HOLD: Duration = Duration::from_millis(1500);
 const SILENT: f32 = -90.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewTab {
+    Mixer,
+    Processing,
+    Pads,
+    Recordings,
+    Routing,
+    Firmware,
+}
+
+impl ViewTab {
+    const ALL: [(Self, &'static str, &'static str); 6] = [
+        (Self::Mixer, "tab-mixer", "Mixer"),
+        (Self::Processing, "tab-processing", "Processing"),
+        (Self::Pads, "tab-pads", "SMART Pads"),
+        (Self::Recordings, "tab-recordings", "Recordings"),
+        (Self::Routing, "tab-routing", "Routing"),
+        (Self::Firmware, "tab-firmware", "Firmware"),
+    ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputField {
+    PresetName,
+    PadName,
+    PadFile,
+    PadCensorFile,
+    MarkerLabel,
+    ExportOutput,
+    FirmwarePath,
+}
+
 #[derive(Clone, Copy)]
-struct Peak {
-    level: f32,
-    held: f32,
+pub struct Peak {
+    pub level: f32,
+    pub held: f32,
     since: Instant,
 }
 
-enum Assist {
+pub enum Assist {
     Idle,
     Listening,
     Done(String),
 }
 
 pub struct MicApp {
-    workers: Workers,
-    connected: bool,
-    state: State,
-    settings: Settings,
+    pub(crate) workers: Workers,
+    pub(crate) connected: bool,
+    pub(crate) state: State,
+    pub(crate) settings: Settings,
     edited: Option<Instant>,
-    gain: Option<f32>,
+    pub(crate) mixer: Mixer,
+    mixer_edited: Option<Instant>,
+    pub(crate) pads: Pads,
+    pads_edited: Option<Instant>,
+    pub(crate) active_tab: ViewTab,
+    pub(crate) active_mix: Mix,
+    pub(crate) processing_source: Source,
+    pub(crate) active_bank: u8,
+    pub(crate) selected_pad: u8,
+    pub(crate) recordings: Vec<RecordingEntry>,
+    pub(crate) selected_recording: Option<usize>,
+    pub(crate) export_preset: ExportPreset,
+    pub(crate) export_format: ExportFormat,
+    pub(crate) export_output: String,
+    pub(crate) export_status: Option<Result<String, String>>,
+    pub(crate) marker_input: String,
+    pub(crate) firmware_path: String,
+    pub(crate) firmware_busy: bool,
+    pub(crate) firmware_report: Option<Result<FirmwareReport, String>>,
+    pub(crate) gain: Option<f32>,
     gain_edited: Option<Instant>,
-    assist: Assist,
-    output: Peak,
-    /// Before and after each stage that has meters.
-    gate: [Peak; 2],
-    compressor: [Peak; 2],
-    presets: BTreeMap<String, Sound>,
-    /// The name being typed for a new preset.
-    naming: Option<String>,
-    name_focus: FocusHandle,
-    problem: Option<String>,
-    call_chain: bool,
-    /// Where each slider was last drawn.
+    pub(crate) assist: Assist,
+    pub(crate) output: Peak,
+    pub(crate) gate: [Peak; 2],
+    pub(crate) compressor: [Peak; 2],
+    pub(crate) channel_meters: BTreeMap<String, [f32; 2]>,
+    pub(crate) mix_meters: BTreeMap<Mix, [f32; 2]>,
+    pub(crate) presets: BTreeMap<String, Sound>,
+    pub(crate) naming: Option<String>,
+    pub(crate) active_input: Option<InputField>,
+    pub(crate) input_focus: FocusHandle,
+    pub(crate) problem: Option<String>,
     pub tracks: Rc<RefCell<HashMap<Slider, Bounds<Pixels>>>>,
 }
 
@@ -103,25 +156,44 @@ impl MicApp {
             Ok(presets) => (presets, None),
             Err(e) => (BTreeMap::new(), Some(format!("{e:#}"))),
         };
-        let chain =
-            std::env::var_os("HOME").map(|h| Path::new(&h).join(".config/call-setup/callmic.conf"));
         Self {
             workers,
             connected: false,
             state: State::default(),
             settings: Settings::default().complete(),
             edited: None,
+            mixer: Mixer::default().complete(),
+            mixer_edited: None,
+            pads: Pads::new(),
+            pads_edited: None,
+            active_tab: ViewTab::Mixer,
+            active_mix: Mix::Stream,
+            processing_source: Source::Xdm100,
+            active_bank: 0,
+            selected_pad: 0,
+            recordings: Vec::new(),
+            selected_recording: None,
+            export_preset: ExportPreset::Spotify,
+            export_format: ExportFormat::Wav24,
+            export_output: String::new(),
+            export_status: None,
+            marker_input: String::new(),
+            firmware_path: String::new(),
+            firmware_busy: false,
+            firmware_report: None,
             gain: None,
             gain_edited: None,
             assist: Assist::Idle,
             output: Peak::new(),
             gate: [Peak::new(); 2],
             compressor: [Peak::new(); 2],
+            channel_meters: BTreeMap::new(),
+            mix_meters: BTreeMap::new(),
             presets,
             naming: None,
-            name_focus: cx.focus_handle(),
+            active_input: None,
+            input_focus: cx.focus_handle(),
             problem,
-            call_chain: chain.is_some_and(|p| p.exists()),
             tracks: Rc::default(),
         }
     }
@@ -138,6 +210,17 @@ impl MicApp {
                 if !recent(self.edited) {
                     self.settings = state.settings.clone();
                 }
+                if !recent(self.mixer_edited) {
+                    self.mixer = state.mixer.clone();
+                    if self.processing_source != Source::Xdm100
+                        && self.mixer.channel(&self.processing_source).is_none()
+                    {
+                        self.processing_source = Source::Xdm100;
+                    }
+                }
+                if !recent(self.pads_edited) {
+                    self.pads = state.pads.clone();
+                }
                 self.state = state;
             }
             Update::Service(Event::Meters(meters)) => {
@@ -150,6 +233,27 @@ impl MicApp {
                         peak.update(read);
                     }
                 }
+                self.channel_meters = meters.channels;
+                self.mix_meters = meters.mixes;
+            }
+            Update::Service(Event::Recordings(list)) => {
+                self.recordings = list;
+                if let Some(i) = self.selected_recording
+                    && i >= self.recordings.len()
+                {
+                    self.selected_recording = None;
+                }
+                if self.selected_recording.is_none() && !self.recordings.is_empty() {
+                    self.select_recording(0, cx);
+                    return;
+                }
+            }
+            Update::Service(Event::ExportResult { output, error }) => {
+                self.export_status = Some(match (output, error) {
+                    (Some(path), None) => Ok(format!("Exported to {}", path.display())),
+                    (_, Some(err)) => Err(err),
+                    (None, None) => Err("export did not produce a file".into()),
+                });
             }
             Update::Gain(gain) => {
                 if !recent(self.gain_edited) {
@@ -165,11 +269,15 @@ impl MicApp {
                     Err(e) => format!("Gain unchanged: {e}"),
                 })
             }
+            Update::Firmware(result) => {
+                self.firmware_busy = false;
+                self.firmware_report = Some(result);
+            }
         }
         cx.notify();
     }
 
-    fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
+    pub(crate) fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
         change(&mut self.settings);
         self.edited = Some(Instant::now());
         let _ = self
@@ -179,8 +287,85 @@ impl MicApp {
         cx.notify();
     }
 
+    pub(crate) fn edit_mixer(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Mixer)) {
+        change(&mut self.mixer);
+        self.mixer_edited = Some(Instant::now());
+        let _ = self
+            .workers
+            .service
+            .send(Request::SetMixer(self.mixer.clone()));
+        cx.notify();
+    }
+
+    pub(crate) fn edit_pads(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Pads)) {
+        change(&mut self.pads);
+        self.pads_edited = Some(Instant::now());
+        let _ = self
+            .workers
+            .service
+            .send(Request::SetPads(self.pads.clone()));
+        cx.notify();
+    }
+
+    pub(crate) fn current_processing_sound(&self) -> &Sound {
+        if self.processing_source == Source::Xdm100 {
+            &self.settings.sound
+        } else {
+            self.mixer
+                .channel(&self.processing_source)
+                .map_or(&self.settings.sound, |c| &c.sound)
+        }
+    }
+
+    pub(crate) fn edit_processing_sound(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Sound),
+    ) {
+        if self.processing_source == Source::Xdm100 {
+            self.edit(cx, |s| change(&mut s.sound));
+        } else {
+            let src = self.processing_source.clone();
+            self.edit_mixer(cx, |m| {
+                if let Some(ch) = m.channels.iter_mut().find(|c| c.source == src) {
+                    change(&mut ch.sound);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn select_recording(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.recordings.len() {
+            self.selected_recording = Some(idx);
+            self.refresh_export_output();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn refresh_export_output(&mut self) {
+        let Some(entry) = self.selected_recording.and_then(|i| self.recordings.get(i)) else {
+            return;
+        };
+        let tag = match self.export_preset {
+            ExportPreset::Spotify => "spotify",
+            ExportPreset::ApplePodcasts => "apple",
+            ExportPreset::YouTube => "youtube",
+            ExportPreset::SoundCloud => "soundcloud",
+            ExportPreset::Twitch => "twitch",
+            ExportPreset::Broadcast => "broadcast",
+            ExportPreset::Custom { .. } => "custom",
+        };
+        let ext = self.export_format.extension();
+        let file = entry
+            .dir
+            .join(format!("{}-{tag}.{ext}", entry.name.replace(' ', "_")));
+        self.export_output = file.to_string_lossy().into_owned();
+    }
+
     pub fn slide_to(&mut self, slider: Slider, position: f32, cx: &mut Context<Self>) {
         let value = slider.spec().value_at(position as f64);
+        let pad_id = self.selected_pad;
+        let active_mix = self.active_mix;
         match slider {
             Slider::Gain => {
                 let gain = value as f32;
@@ -190,35 +375,285 @@ impl MicApp {
                 cx.notify();
             }
             Slider::MonitorLevel => self.edit(cx, |s| s.monitor_level = value),
-            Slider::Param(param) => self.edit(cx, |s| s.sound.set(param, value)),
+            Slider::Param(param) => self.edit_processing_sound(cx, |s| s.set(param, value)),
+            Slider::ChannelLevel(idx) => self.edit_mixer(cx, |m| {
+                if let Some(ch) = m.channels.get_mut(idx) {
+                    ch.level = value;
+                }
+            }),
+            Slider::ChannelGain(idx) => self.edit_mixer(cx, |m| {
+                if let Some(ch) = m.channels.get_mut(idx) {
+                    ch.gain = value;
+                }
+            }),
+            Slider::ChannelSendOffset(idx) => self.edit_mixer(cx, |m| {
+                if let Some(ch) = m.channels.get_mut(idx) {
+                    ch.sends.insert(active_mix, Send::Linked(value));
+                }
+            }),
+            Slider::ChannelSendLevel(idx) => self.edit_mixer(cx, |m| {
+                if let Some(ch) = m.channels.get_mut(idx) {
+                    ch.sends.insert(active_mix, Send::Unlinked(value));
+                }
+            }),
+            Slider::MixOutputLevel(mix) => self.edit_mixer(cx, |m| {
+                m.outputs.entry(mix).or_default().level = value;
+            }),
+            Slider::VoiceReverbMix => self.edit_mixer(cx, |m| {
+                if let Some(r) = &mut m.voice.reverb {
+                    r.mix = value / 100.0;
+                }
+            }),
+            Slider::VoiceReverbLowCut => self.edit_mixer(cx, |m| {
+                if let Some(r) = &mut m.voice.reverb {
+                    r.low_cut = value;
+                }
+            }),
+            Slider::VoiceReverbHighCut => self.edit_mixer(cx, |m| {
+                if let Some(r) = &mut m.voice.reverb {
+                    r.high_cut = value;
+                }
+            }),
+            Slider::VoiceEchoMix => self.edit_mixer(cx, |m| {
+                if let Some(e) = &mut m.voice.echo {
+                    e.mix = value / 100.0;
+                }
+            }),
+            Slider::VoiceEchoDelay => self.edit_mixer(cx, |m| {
+                if let Some(e) = &mut m.voice.echo {
+                    e.delay = value / 1000.0;
+                }
+            }),
+            Slider::VoiceEchoDecay => self.edit_mixer(cx, |m| {
+                if let Some(e) = &mut m.voice.echo {
+                    e.decay = value / 100.0;
+                }
+            }),
+            Slider::VoiceEchoLowCut => self.edit_mixer(cx, |m| {
+                if let Some(e) = &mut m.voice.echo {
+                    e.low_cut = value;
+                }
+            }),
+            Slider::VoiceEchoHighCut => self.edit_mixer(cx, |m| {
+                if let Some(e) = &mut m.voice.echo {
+                    e.high_cut = value;
+                }
+            }),
+            Slider::VoiceRobotMix => self.edit_mixer(cx, |m| {
+                if let Some(r) = &mut m.voice.robot {
+                    r.mix = value / 100.0;
+                }
+            }),
+            Slider::VoiceMegaphoneMix => self.edit_mixer(cx, |m| {
+                if let Some(mg) = &mut m.voice.megaphone {
+                    mg.mix = value / 100.0;
+                }
+            }),
+            Slider::VoiceMegaphoneDrive => self.edit_mixer(cx, |m| {
+                if let Some(mg) = &mut m.voice.megaphone {
+                    mg.drive = value / 100.0;
+                }
+            }),
+            Slider::VoicePitch => self.edit_mixer(cx, |m| {
+                m.voice.pitch = Some((value * 10.0).round() / 10.0);
+            }),
+            Slider::PadSampleGain => self.edit_pads(cx, |p| {
+                if let Some(Pad {
+                    action: PadAction::Sound(s),
+                    ..
+                }) = p.get_mut(&pad_id)
+                {
+                    s.gain = value;
+                }
+            }),
+            Slider::PadFadeIn => self.edit_pads(cx, |p| {
+                if let Some(Pad {
+                    action: PadAction::Sound(s),
+                    ..
+                }) = p.get_mut(&pad_id)
+                {
+                    s.fade_in = value;
+                }
+            }),
+            Slider::PadFadeOut => self.edit_pads(cx, |p| {
+                if let Some(Pad {
+                    action: PadAction::Sound(s),
+                    ..
+                }) = p.get_mut(&pad_id)
+                {
+                    s.fade_out = value;
+                }
+            }),
+            Slider::PadMixerFadeIn => self.edit_pads(cx, |p| {
+                if let Some(Pad {
+                    action:
+                        PadAction::Mixer {
+                            action: MixerAction::Fade { in_seconds, .. },
+                            ..
+                        },
+                    ..
+                }) = p.get_mut(&pad_id)
+                {
+                    *in_seconds = value;
+                }
+            }),
+            Slider::PadMixerFadeOut => self.edit_pads(cx, |p| {
+                if let Some(Pad {
+                    action:
+                        PadAction::Mixer {
+                            action: MixerAction::Fade { out_seconds, .. },
+                            ..
+                        },
+                    ..
+                }) = p.get_mut(&pad_id)
+                {
+                    *out_seconds = value;
+                }
+            }),
+            Slider::PadDuckDepth => self.edit_pads(cx, |p| {
+                if let Some(Pad {
+                    action:
+                        PadAction::Mixer {
+                            action: MixerAction::Ducking { depth },
+                            ..
+                        },
+                    ..
+                }) = p.get_mut(&pad_id)
+                {
+                    *depth = value;
+                }
+            }),
         }
     }
 
-    fn store_presets(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn store_presets(&mut self, cx: &mut Context<Self>) {
         self.problem = settings::save_presets(&self.presets)
             .err()
             .map(|e| format!("{e:#}"));
         cx.notify();
     }
 
-    fn type_name(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let Some(name) = &mut self.naming else { return };
+    pub(crate) fn firmware(&self) -> Option<Firmware> {
+        self.state.mic.as_ref().map(|m| m.firmware)
+    }
+
+    fn field_value(&self, field: InputField) -> String {
+        let pad = self.pads.get(&self.selected_pad);
+        match field {
+            InputField::PresetName => self.naming.clone().unwrap_or_default(),
+            InputField::PadName => pad.map(|p| p.name.clone()).unwrap_or_default(),
+            InputField::PadFile => match pad.map(|p| &p.action) {
+                Some(PadAction::Sound(s)) => s.file.to_string_lossy().into_owned(),
+                _ => String::new(),
+            },
+            InputField::PadCensorFile => match pad.map(|p| &p.action) {
+                Some(PadAction::Mixer {
+                    action: MixerAction::Censor { file: Some(path) },
+                    ..
+                }) => path.to_string_lossy().into_owned(),
+                _ => String::new(),
+            },
+            InputField::MarkerLabel => self.marker_input.clone(),
+            InputField::ExportOutput => self.export_output.clone(),
+            InputField::FirmwarePath => self.firmware_path.clone(),
+        }
+    }
+
+    fn set_field_value(&mut self, field: InputField, value: String, cx: &mut Context<Self>) {
+        let id = self.selected_pad;
+        match field {
+            InputField::PresetName => self.naming = Some(value),
+            InputField::PadName => self.edit_pads(cx, |p| {
+                if let Some(entry) = p.get_mut(&id) {
+                    entry.name = value;
+                }
+            }),
+            InputField::PadFile => self.edit_pads(cx, |p| {
+                if let Some(Pad {
+                    action: PadAction::Sound(s),
+                    ..
+                }) = p.get_mut(&id)
+                {
+                    s.file = PathBuf::from(value);
+                }
+            }),
+            InputField::PadCensorFile => self.edit_pads(cx, |p| {
+                if let Some(Pad {
+                    action:
+                        PadAction::Mixer {
+                            action: MixerAction::Censor { file },
+                            ..
+                        },
+                    ..
+                }) = p.get_mut(&id)
+                {
+                    let trimmed = value.trim();
+                    *file = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(trimmed))
+                    };
+                }
+            }),
+            InputField::MarkerLabel => self.marker_input = value,
+            InputField::ExportOutput => self.export_output = value,
+            InputField::FirmwarePath => self.firmware_path = value,
+        }
+    }
+
+    fn handle_input_key(&mut self, field: InputField, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let max_len: usize = if field == InputField::PresetName { 30 } else { 256 };
+        let mut val = self.field_value(field);
         match event.keystroke.key.as_str() {
-            "escape" => self.naming = None,
-            "backspace" => drop(name.pop()),
+            "escape" => {
+                if field == InputField::PresetName {
+                    self.naming = None;
+                }
+                self.active_input = None;
+            }
+            "backspace" => {
+                val.pop();
+                self.set_field_value(field, val, cx);
+            }
             "enter" => {
-                let name = name.trim().to_owned();
-                self.naming = None;
-                if !name.is_empty() {
-                    self.presets.insert(name, self.settings.sound.clone());
-                    self.store_presets(cx);
+                match field {
+                    InputField::PresetName => {
+                        let name = val.trim().to_owned();
+                        self.naming = None;
+                        self.active_input = None;
+                        if !name.is_empty() {
+                            self.presets
+                                .insert(name, self.current_processing_sound().clone());
+                            self.store_presets(cx);
+                        }
+                    }
+                    InputField::MarkerLabel => {
+                        let label = val.trim().to_owned();
+                        self.marker_input.clear();
+                        let _ = self.workers.service.send(Request::RecordMarker(label));
+                    }
+                    _ => {
+                        self.active_input = None;
+                    }
+                }
+            }
+            "v" if event.keystroke.modifiers.control || event.keystroke.modifiers.platform => {
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    let remain = max_len.saturating_sub(val.chars().count());
+                    val.extend(clean.chars().take(remain));
+                    self.set_field_value(field, val, cx);
                 }
             }
             _ => match &event.keystroke.key_char {
                 Some(typed)
-                    if name.chars().count() < 30 && !typed.chars().any(char::is_control) =>
+                    if val.chars().count() < max_len
+                        && !typed.chars().any(char::is_control) =>
                 {
-                    name.push_str(typed)
+                    val.push_str(typed);
+                    self.set_field_value(field, val, cx);
                 }
                 _ => return,
             },
@@ -227,8 +662,58 @@ impl MicApp {
         cx.notify();
     }
 
-    fn firmware(&self) -> Option<Firmware> {
-        self.state.mic.as_ref().map(|m| m.firmware)
+    pub(crate) fn text_input_box(
+        &self,
+        id: &'static str,
+        field: InputField,
+        placeholder: &'static str,
+        min_width: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let focused = self.active_input == Some(field) && self.input_focus.is_focused(window);
+        let value = self.field_value(field);
+        let display = if value.is_empty() {
+            if focused {
+                "|".into()
+            } else {
+                placeholder.into()
+            }
+        } else if focused {
+            format!("{value}|")
+        } else {
+            value.clone()
+        };
+
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .when(self.active_input == Some(field), |s| {
+                s.track_focus(&self.input_focus).on_key_down(
+                    cx.listener(move |app, event: &KeyDownEvent, _, cx| {
+                        app.handle_input_key(field, event, cx)
+                    }),
+                )
+            })
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.active_input = Some(field);
+                window.focus(&app.input_focus, cx);
+                cx.notify();
+            }))
+            .px_3()
+            .py_1()
+            .min_w(min_width)
+            .rounded_md()
+            .cursor_text()
+            .bg(theme::background())
+            .border_1()
+            .border_color(if focused { theme::live() } else { theme::track() })
+            .text_color(if value.is_empty() && !focused {
+                theme::dim()
+            } else {
+                theme::text()
+            })
+            .child(display)
     }
 
     fn header(&self, cx: &mut Context<Self>) -> Div {
@@ -245,301 +730,110 @@ impl MicApp {
                 } else {
                     (theme::live(), "Live")
                 };
-                (colour, title, format!("XDM-100, firmware {}", mic.firmware))
+                (colour, title, format!("XDM-100 · firmware {}", mic.firmware))
             }
         };
-        div()
-            .flex()
-            .items_center()
-            .gap_4()
-            .child(
-                div()
-                    .size(px(44.))
-                    .rounded_full()
-                    .border_4()
-                    .border_color(colour),
-            )
-            .child(
-                div()
-                    .child(div().text_xl().child(title))
-                    .child(div().text_color(theme::dim()).child(detail)),
-            )
-            .children(self.state.mic.as_ref().map(|mic| {
-                let mute = !mic.muted;
-                let label = if mute { "Mute" } else { "Unmute" };
-                div().flex_1().flex().justify_end().child(button(
-                    "mute",
-                    label,
-                    false,
-                    cx,
-                    move |app, _, _| {
-                        let _ = app.workers.service.send(Request::Mute(mute));
-                    },
-                ))
-            }))
-    }
 
-    fn input(&self, cx: &mut Context<Self>) -> Div {
-        let listening = matches!(self.assist, Assist::Listening);
-        let note = match &self.assist {
-            Assist::Idle => "Speak normally for 8 seconds and the gain is set for you".into(),
-            Assist::Listening => "Listening. Speak as you would on a call".into(),
-            Assist::Done(result) => result.clone(),
-        };
-        panel()
-            .child(slider(
-                self,
-                Slider::Gain,
-                self.gain.map(f64::from),
+        let rec = &self.state.recorder;
+        let rec_btn = if rec.recording {
+            accent_button(
+                "hdr-rec",
+                format!("REC {}", format_duration(rec.elapsed_secs)),
                 true,
+                theme::muted(),
                 cx,
-            ))
-            .child(meter("Level", self.output.level, self.output.held))
+                |app, _, _| {
+                    let _ = app.workers.service.send(Request::RecordStop);
+                },
+            )
+        } else {
+            accent_button(
+                "hdr-rec",
+                "Rec",
+                false,
+                theme::muted(),
+                cx,
+                |app, _, _| {
+                    let _ = app.workers.service.send(Request::RecordStart {
+                        tracks: Tracks::Stereo,
+                        name: None,
+                    });
+                },
+            )
+        };
+
+        let mixer_btn = accent_button(
+            "hdr-mixer-toggle",
+            if self.mixer.enabled {
+                "Mixer: ON"
+            } else {
+                "Mixer: OFF"
+            },
+            self.mixer.enabled,
+            theme::ok(),
+            cx,
+            |app, _, cx| app.edit_mixer(cx, |m| m.enabled = !m.enabled),
+        );
+
+        let mut controls = div().flex().flex_wrap().items_center().gap_2().child(mixer_btn).child(rec_btn);
+        if let Some(mic) = &self.state.mic {
+            let mute = !mic.muted;
+            controls = controls.child(accent_button(
+                "mute",
+                if mute { "Mute" } else { "Unmute" },
+                mic.muted,
+                theme::muted(),
+                cx,
+                move |app, _, _| {
+                    let _ = app.workers.service.send(Request::Mute(mute));
+                },
+            ));
+        }
+
+        let top_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_4()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(button(
-                        "assist",
-                        "Gain assist",
-                        listening,
-                        cx,
-                        |app, _, cx| {
-                            if app.gain.is_some() && !matches!(app.assist, Assist::Listening) {
-                                app.assist = Assist::Listening;
-                                let _ = app.workers.gain.send(GainRequest::Assist);
-                                cx.notify();
-                            }
-                        },
-                    ))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(theme::dim())
-                            .child(note),
+                            .size(px(38.))
+                            .rounded_full()
+                            .border_4()
+                            .border_color(colour),
+                    )
+                    .child(
+                        div()
+                            .child(div().text_lg().child(title))
+                            .child(div().text_xs().text_color(theme::dim()).child(detail)),
                     ),
             )
-    }
+            .child(controls);
 
-    fn high_pass(&self, cx: &mut Context<Self>) -> Div {
-        let options = [
-            (HighPass::Off, "Off"),
-            (HighPass::Low, "75 Hz"),
-            (HighPass::High, "150 Hz"),
-        ];
-        panel()
-            .child(heading(
-                "High-pass filter",
-                "Removes rumble and desk knocks",
-            ))
-            .child(div().flex().gap_2().children(options.map(|(value, label)| {
-                let chosen = self.settings.sound.high_pass == value;
-                button(
-                    format!("high-pass-{label}"),
-                    label,
-                    chosen,
-                    cx,
-                    move |app, _, cx| app.edit(cx, |s| s.sound.high_pass = value),
-                )
-            })))
-    }
-
-    fn effect(&self, effect: Effect, cx: &mut Context<Self>) -> Div {
-        let (id, title, purpose) = match effect {
-            Effect::Gate => ("gate", "Noise gate", "Quietens the mic between words"),
-            Effect::Compressor => (
-                "compressor",
-                "Compressor",
-                "Evens out loud and quiet speech",
-            ),
-            Effect::Exciter => ("exciter", "Aural Exciter", "Adds clarity and brightness"),
-            Effect::BigBottom => ("big-bottom", "Big Bottom", "Adds depth to a voice"),
-        };
-        let on = self.settings.sound.enabled.contains(&effect);
-        let params = Param::ALL.into_iter().filter(|p| p.effect() == effect);
-        // With no mic there is nothing to protect, and the service sends only what the mic can take.
-        let adjustable = self.firmware().is_none_or(|f| f.can_set(effect));
-        let meters = match effect {
-            Effect::Gate if on => Some(self.gate),
-            Effect::Compressor if on => Some(self.compressor),
-            _ => None,
-        };
-        panel()
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .child(heading(title, purpose))
-                    .child(switch(id, title, on, cx, move |app, cx| {
-                        app.edit(cx, |s| s.sound.toggle(effect))
-                    })),
-            )
-            .children(
-                params
-                    .filter(|_| adjustable)
-                    .map(|p| {
-                        slider(
-                            self,
-                            Slider::Param(p),
-                            Some(self.settings.sound.get(p)),
-                            on,
-                            cx,
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .when(!adjustable, |s| {
-                s.child(
-                    div()
-                        .text_color(theme::dim())
-                        .child("Adjusting this gate needs firmware 1.1.0"),
-                )
-            })
-            .children(meters.map(|[before, after]| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(meter("Before", before.level, before.held))
-                    .child(meter("After", after.level, after.held))
-            }))
-    }
-
-    fn knob_button(&self, cx: &mut Context<Self>) -> Div {
-        let options = [
-            (ButtonMode::Mute, "Mutes the mic"),
-            (ButtonMode::Monitor, "Toggles monitoring"),
-        ];
-        panel()
-            .child(heading("Mic button", "What a press on the knob does"))
-            .child(div().flex().gap_2().children(options.map(|(value, label)| {
-                button(
-                    label,
-                    label,
-                    self.settings.button == value,
-                    cx,
-                    move |app, _, cx| app.edit(cx, |s| s.button = value),
-                )
-            })))
-    }
-
-    fn monitoring(&self, cx: &mut Context<Self>) -> Div {
-        let able = self.firmware().is_none_or(Firmware::can_monitor);
-        let on = self.settings.monitoring;
-        panel()
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .child(heading(
-                        "Direct monitoring",
-                        "Hear yourself in headphones plugged into the mic",
-                    ))
-                    .when(able, |s| {
-                        s.child(switch(
-                            "monitoring",
-                            "Direct monitoring",
-                            on,
-                            cx,
-                            |app, cx| app.edit(cx, |s| s.monitoring = !s.monitoring),
-                        ))
-                    }),
-            )
-            .child(if able {
-                slider(
-                    self,
-                    Slider::MonitorLevel,
-                    Some(self.settings.monitor_level),
-                    on,
-                    cx,
-                )
-            } else {
-                div()
-                    .text_color(theme::dim())
-                    .child("Needs firmware 1.1.0")
-                    .into_any_element()
-            })
-    }
-
-    fn preset_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let mut bar = div().flex().flex_wrap().items_center().gap_2();
-        for (name, sound) in settings::builtin_presets() {
-            let chosen = self.settings.sound == sound;
-            bar = bar.child(button(name, name, chosen, cx, move |app, _, cx| {
-                app.edit(cx, |s| s.sound = sound.clone())
+        let mut tabs = div().flex().flex_wrap().gap_2();
+        for (tab, id, label) in ViewTab::ALL {
+            tabs = tabs.child(button(id, label, self.active_tab == tab, cx, move |app, _, cx| {
+                app.active_tab = tab;
+                if tab == ViewTab::Recordings {
+                    let _ = app.workers.service.send(Request::ListRecordings);
+                } else if tab == ViewTab::Routing || tab == ViewTab::Mixer {
+                    let _ = app.workers.service.send(Request::ListDevices);
+                }
+                cx.notify();
             }));
         }
-        for (name, sound) in &self.presets {
-            let chosen = self.settings.sound == sound.clone().complete();
-            let sound = sound.clone().complete();
-            bar = bar.child(button(
-                format!("preset-{name}"),
-                name.clone(),
-                chosen,
-                cx,
-                move |app, _, cx| app.edit(cx, |s| s.sound = sound.clone()),
-            ));
-            if chosen {
-                let name = name.clone();
-                bar = bar.child(button(
-                    format!("delete-{name}"),
-                    "Delete",
-                    false,
-                    cx,
-                    move |app, _, cx| {
-                        app.presets.remove(&name);
-                        app.store_presets(cx);
-                    },
-                ));
-            }
-        }
-        match &self.naming {
-            Some(name) => bar.child(
-                div()
-                    .id("preset-name")
-                    .track_focus(&self.name_focus)
-                    .on_key_down(
-                        cx.listener(|app, event: &KeyDownEvent, _, cx| app.type_name(event, cx)),
-                    )
-                    .px_3()
-                    .py_1()
-                    .min_w(px(180.))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(if self.name_focus.is_focused(window) {
-                        theme::live()
-                    } else {
-                        theme::track()
-                    })
-                    .child(if name.is_empty() {
-                        "Name, then Enter".into()
-                    } else {
-                        format!("{name}|")
-                    }),
-            ),
-            None => bar.child(button(
-                "save-preset",
-                "Save preset",
-                false,
-                cx,
-                |app, window, cx| {
-                    app.naming = Some(String::new());
-                    window.focus(&app.name_focus, cx);
-                    cx.notify();
-                },
-            )),
-        }
+
+        div().flex().flex_col().gap_3().child(top_row).child(tabs)
     }
 
     fn notices(&self) -> Vec<Div> {
-        let doubled = [Effect::Gate, Effect::Compressor]
-            .iter()
-            .any(|e| self.settings.sound.enabled.contains(e));
-        let chain = (self.call_chain && doubled)
-            .then(|| "Call Mic has its own gate and compressor, so your voice is processed twice on calls".to_owned());
-        [chain, self.state.error.clone(), self.problem.clone()]
+        [self.state.error.clone(), self.problem.clone()]
             .into_iter()
             .flatten()
             .map(|text| {
@@ -555,26 +849,17 @@ impl MicApp {
     }
 }
 
-fn panel() -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_4()
-        .rounded_lg()
-        .bg(theme::panel())
-}
-
-fn heading(title: &'static str, purpose: &'static str) -> Div {
-    div()
-        .pb_1()
-        .child(div().text_base().child(title))
-        .child(div().text_color(theme::dim()).child(purpose))
-}
-
 impl Render for MicApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let column = || div().flex().flex_col().flex_1().min_w(px(380.)).gap_3();
+        let body = match self.active_tab {
+            ViewTab::Mixer => mixer_view::render(self, cx),
+            ViewTab::Processing => processing_view::render(self, window, cx),
+            ViewTab::Pads => pads_view::render(self, window, cx),
+            ViewTab::Recordings => recordings_view::render(self, window, cx),
+            ViewTab::Routing => routing_view::render(self, cx),
+            ViewTab::Firmware => firmware_view::render(self, window, cx),
+        };
+
         div()
             .id("app")
             .size_full()
@@ -592,28 +877,7 @@ impl Render for MicApp {
                     .p_5()
                     .child(self.header(cx))
                     .children(self.notices())
-                    .child(self.preset_bar(window, cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_start()
-                            .gap_3()
-                            .child(
-                                column()
-                                    .child(self.input(cx))
-                                    .child(self.high_pass(cx))
-                                    .child(self.effect(Effect::Gate, cx))
-                                    .child(self.knob_button(cx)),
-                            )
-                            .child(
-                                column()
-                                    .child(self.effect(Effect::Compressor, cx))
-                                    .child(self.effect(Effect::Exciter, cx))
-                                    .child(self.effect(Effect::BigBottom, cx))
-                                    .child(self.monitoring(cx)),
-                            ),
-                    ),
+                    .child(body),
             )
     }
 }
@@ -621,27 +885,43 @@ impl Render for MicApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workers::FirmwareRequest;
     use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, point};
     use std::sync::mpsc::{Receiver, channel};
-    use xdm100_core::ipc::MicState;
+    use xdm100_core::{
+        ipc::MicState,
+        protocol::Effect,
+        settings::Param,
+    };
 
     struct Sent {
         service: Receiver<Request>,
         gain: Receiver<GainRequest>,
+        firmware: Receiver<FirmwareRequest>,
     }
 
-    fn open(
+    fn open_tab(
         cx: &mut TestAppContext,
         firmware: Firmware,
+        tab: ViewTab,
     ) -> (Entity<MicApp>, Sent, &mut VisualTestContext) {
         let (service, service_rx) = channel();
         let (gain, gain_rx) = channel();
+        let (firmware_tx, firmware_rx) = channel();
         let (app, cx) = cx.add_window_view(|_, cx| {
-            let mut app = MicApp::with(Workers { service, gain }, cx);
+            let mut app = MicApp::with(
+                Workers {
+                    service,
+                    gain,
+                    firmware: firmware_tx,
+                },
+                cx,
+            );
             app.presets.clear();
+            app.active_tab = tab;
             app
         });
-        cx.simulate_resize(gpui::size(px(940.), px(1400.)));
+        cx.simulate_resize(gpui::size(px(1160.), px(1600.)));
         app.update(cx, |app, cx| {
             app.receive(Update::Connected(true), cx);
             let mic = Some(MicState {
@@ -663,9 +943,17 @@ mod tests {
             Sent {
                 service: service_rx,
                 gain: gain_rx,
+                firmware: firmware_rx,
             },
             cx,
         )
+    }
+
+    fn open(
+        cx: &mut TestAppContext,
+        firmware: Firmware,
+    ) -> (Entity<MicApp>, Sent, &mut VisualTestContext) {
+        open_tab(cx, firmware, ViewTab::Processing)
     }
 
     fn click(cx: &mut VisualTestContext, id: &'static str) {
@@ -681,6 +969,17 @@ mod tests {
             Some(Request::Set(settings)) => settings,
             other => panic!("expected settings, got {other:?}"),
         }
+    }
+
+    fn last_mixer(sent: &Sent) -> Mixer {
+        sent.service
+            .try_iter()
+            .filter_map(|r| match r {
+                Request::SetMixer(m) => Some(m),
+                _ => None,
+            })
+            .last()
+            .expect("expected SetMixer")
     }
 
     #[gpui::test]
@@ -757,5 +1056,60 @@ mod tests {
             app.receive(Update::Service(Event::State(State::default())), cx);
             assert_eq!(app.settings.sound.get(Param::GateThreshold), 0.0);
         });
+    }
+
+    #[gpui::test]
+    fn mixer_tab_switches_submixes_and_updates_channel_sends_and_mute(cx: &mut TestAppContext) {
+        let (_, sent, cx) = open_tab(cx, Firmware::CURRENT, ViewTab::Mixer);
+        click(cx, "mix-tab-chat");
+        click(cx, "send-indep-0");
+        let mixer = last_mixer(&sent);
+        assert!(matches!(mixer.channels[0].send(Mix::Chat), Send::Unlinked(_)));
+        click(cx, "ch-mute-0");
+        assert!(last_mixer(&sent).channels[0].muted);
+        click(cx, "hdr-mixer-toggle");
+        assert!(!last_mixer(&sent).enabled);
+    }
+
+    #[gpui::test]
+    fn voice_fx_switches_send_updated_mixer_voice_config(cx: &mut TestAppContext) {
+        let (_, sent, cx) = open_tab(cx, Firmware::CURRENT, ViewTab::Processing);
+        click(cx, "vfx-reverb");
+        assert!(last_mixer(&sent).voice.reverb.is_some());
+        click(cx, "vfx-disguise");
+        assert!(last_mixer(&sent).voice.disguise);
+    }
+
+    #[gpui::test]
+    fn smart_pads_assign_and_trigger_press_and_release(cx: &mut TestAppContext) {
+        let (_, sent, cx) = open_tab(cx, Firmware::CURRENT, ViewTab::Pads);
+        click(cx, "pad-type-mixer");
+        let set_pads = sent
+            .service
+            .try_iter()
+            .any(|r| matches!(r, Request::SetPads(p) if p.contains_key(&0)));
+        assert!(set_pads);
+        click(cx, "pad-tile-0");
+        let reqs: Vec<Request> = sent.service.try_iter().collect();
+        assert!(reqs.contains(&Request::PadPress(0)));
+        assert!(reqs.contains(&Request::PadRelease(0)));
+    }
+
+    #[gpui::test]
+    fn routing_and_firmware_tabs_dispatch_requests(cx: &mut TestAppContext) {
+        let (app, sent, cx) = open_tab(cx, Firmware::CURRENT, ViewTab::Routing);
+        click(cx, "route-ull");
+        assert!(last_mixer(&sent).ultra_low_latency);
+        click(cx, "tab-firmware");
+        app.update(cx, |app, cx| {
+            app.firmware_path = "/tmp/example.bin".into();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click(cx, "fw-simulate");
+        assert!(matches!(
+            sent.firmware.try_iter().last(),
+            Some(FirmwareRequest::Simulate(p)) if p == std::path::Path::new("/tmp/example.bin")
+        ));
     }
 }

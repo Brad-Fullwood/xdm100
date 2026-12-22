@@ -10,6 +10,7 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 xdm100-core.workspace = true
+xdm100-firmware.workspace = true
 futures = "0.3"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }

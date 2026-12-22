@@ -264,6 +264,24 @@ pub fn save_presets(presets: &BTreeMap<String, Sound>) -> Result<()> {
     write(&folder()?.join("presets.json"), presets)
 }
 
+pub fn load_mixer() -> Result<crate::mixer::Mixer> {
+    Ok(read::<crate::mixer::Mixer>(&folder()?.join("mixer.json"))?
+        .unwrap_or_default()
+        .complete())
+}
+
+pub fn save_mixer(mixer: &crate::mixer::Mixer) -> Result<()> {
+    write(&folder()?.join("mixer.json"), mixer)
+}
+
+pub fn load_pads() -> Result<crate::mixer::Pads> {
+    Ok(read::<crate::mixer::Pads>(&folder()?.join("pads.json"))?.unwrap_or_default())
+}
+
+pub fn save_pads(pads: &crate::mixer::Pads) -> Result<()> {
+    write(&folder()?.join("pads.json"), pads)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
