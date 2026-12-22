@@ -21,6 +21,8 @@ const RATE: usize = SAMPLE_RATE as usize;
 const PRE_ROLL: usize = RATE / 4;
 /// This much sound counts as speech. A mouse click is shorter.
 const SPEECH: usize = RATE * 12 / 100;
+/// With less than this in it, the take was a noise: a door, a knock on the desk.
+const WORDS: usize = RATE * 4 / 10;
 /// Speaking has ended after this much quiet.
 const PAUSE: usize = RATE * 11 / 10;
 const TAIL: usize = RATE * 3 / 10;
@@ -98,8 +100,8 @@ impl MicCheck {
         let level = 10.0 * (power / block.len() as f64 + 1e-12).log10() as f32;
         let speaking = self.phase == CheckPhase::Speaking;
         // Words get quieter towards their end, so less is enough to go on than to start.
-        let over = if speaking { 6.0 } else { 10.0 };
-        let voiced = level > (self.floor + over).max(-62.0);
+        let (over, least) = if speaking { (6.0, -56.0) } else { (10.0, -52.0) };
+        let voiced = level > (self.floor + over).max(least);
         if !speaking && level > SILENT_DB {
             let rise = 3.0 * block.len() as f32 / SAMPLE_RATE;
             self.floor = level.min(self.floor + rise);
@@ -140,6 +142,11 @@ impl MicCheck {
     }
 
     fn finish(&mut self) {
+        if self.power.1 < WORDS {
+            self.take.clear();
+            self.phase = CheckPhase::Waiting;
+            return self.reset_counts();
+        }
         self.take.truncate(self.take.len() - self.quiet.saturating_sub(TAIL));
         let level = 10.0 * (self.power.0 / self.power.1.max(1) as f64 + 1e-12).log10() as f32;
         let headroom = -1.0 - 20.0 * self.peak.max(1e-6).log10();
@@ -238,11 +245,13 @@ mod tests {
     }
 
     #[test]
-    fn a_click_and_a_muted_mic_play_nothing() {
+    fn noises_and_a_muted_mic_play_nothing() {
         let mut check = MicCheck::default();
         for _ in 0..5 {
-            feed(&mut check, 1.0, 0.0005);
+            assert_eq!(peak(&feed(&mut check, 2.0, 0.0005)), 0.0);
             feed(&mut check, 0.03, 0.3);
+            feed(&mut check, 1.0, 0.0005);
+            feed(&mut check, 0.3, 0.3);
         }
         assert_eq!(peak(&feed(&mut check, 3.0, 0.0005)), 0.0);
         assert_eq!(peak(&feed(&mut check, 3.0, 0.0)), 0.0);

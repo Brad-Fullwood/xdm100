@@ -8,7 +8,7 @@ use std::{
     f32::consts::TAU,
     fs::File,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use symphonia::core::{
     audio::SampleBuffer,
@@ -95,7 +95,7 @@ pub fn decode_audio_file(path: &Path) -> Result<Vec<[f32; 2]>> {
 }
 
 struct PlayingSound {
-    samples: Arc<Vec<[f32; 2]>>,
+    samples: Sound,
     start: usize,
     end: usize,
     pos: usize,
@@ -117,7 +117,7 @@ impl PlayingSound {
 
 pub struct PadEngine {
     pads: Pads,
-    cache: HashMap<PathBuf, Arc<Vec<[f32; 2]>>>,
+    sounds: Sounds,
     playing: BTreeMap<u8, PlayingSound>,
     resume_pos: HashMap<u8, usize>,
     /// Active voice pads in activation order (newest wins).
@@ -138,14 +138,51 @@ impl Default for PadEngine {
     }
 }
 
+type Sound = Arc<Vec<[f32; 2]>>;
+
+/// The decoded sound files. Clones share them, so another thread can load while audio runs.
+#[derive(Clone, Default)]
+pub struct Sounds(Arc<Mutex<HashMap<PathBuf, Sound>>>);
+
+impl Sounds {
+    fn get(&self, file: &Path) -> Option<Sound> {
+        self.0.lock().unwrap().get(file).cloned()
+    }
+
+    /// Read the files these pads play. This takes a while, so never call it from the audio thread.
+    pub fn load(&self, pads: &Pads) {
+        for pad in pads.values() {
+            let file = match &pad.action {
+                PadAction::Sound(s) => &s.file,
+                PadAction::Mixer {
+                    action: MixerAction::Censor { file: Some(f) },
+                    ..
+                } => f,
+                _ => continue,
+            };
+            if file.as_os_str().is_empty() || self.get(file).is_some() {
+                continue;
+            }
+            match decode_audio_file(file) {
+                Ok(sound) => drop(self.0.lock().unwrap().insert(file.clone(), Arc::new(sound))),
+                Err(e) => eprintln!("pad sound {}: {e:#}", file.display()),
+            }
+        }
+    }
+}
+
 impl PadEngine {
+    pub fn with_sounds(sounds: Sounds) -> Self {
+        Self { sounds, ..Self::new() }
+    }
+
     pub fn new() -> Self {
         let midi_out = MidiOutput::new("UNIFY")
             .ok()
             .and_then(|out| out.create_virtual("UNIFY MIDI Out").ok());
         Self {
             pads: BTreeMap::new(),
-            cache: HashMap::new(),
+            sounds: Sounds::default(),
             playing: BTreeMap::new(),
             resume_pos: HashMap::new(),
             active_voice_pads: vec![],
@@ -160,23 +197,6 @@ impl PadEngine {
     }
 
     pub fn set_pads(&mut self, pads: Pads) {
-        // Preload audio files referenced by sound or censor pads.
-        for pad in pads.values() {
-            let path = match &pad.action {
-                PadAction::Sound(s) if !s.file.as_os_str().is_empty() => Some(&s.file),
-                PadAction::Mixer {
-                    action: MixerAction::Censor { file: Some(f) },
-                    ..
-                } => Some(f),
-                _ => None,
-            };
-            if let Some(p) = path
-                && !self.cache.contains_key(p)
-                && let Ok(decoded) = decode_audio_file(p)
-            {
-                self.cache.insert(p.clone(), Arc::new(decoded));
-            }
-        }
         self.playing.retain(|id, _| pads.contains_key(id));
         self.active_voice_pads.retain(|id| pads.contains_key(id));
         self.active_action_pads.retain(|id| pads.contains_key(id));
@@ -185,7 +205,7 @@ impl PadEngine {
 
     /// Inject a pre-decoded sound buffer directly (useful for unit tests and built-in tones).
     pub fn preload_buffer(&mut self, key: PathBuf, samples: Vec<[f32; 2]>) {
-        self.cache.insert(key, Arc::new(samples));
+        self.sounds.0.lock().unwrap().insert(key, Arc::new(samples));
     }
 
     pub fn press(&mut self, id: u8) {
@@ -254,15 +274,7 @@ impl PadEngine {
             self.stop_sound(id, sample.resume);
             return;
         }
-        let samples = if let Some(buf) = self.cache.get(&sample.file) {
-            buf.clone()
-        } else if !sample.file.as_os_str().is_empty()
-            && let Ok(decoded) = decode_audio_file(&sample.file)
-        {
-            let arc = Arc::new(decoded);
-            self.cache.insert(sample.file.clone(), arc.clone());
-            arc
-        } else {
+        let Some(samples) = self.sounds.get(&sample.file) else {
             return;
         };
         if samples.is_empty() {
@@ -537,7 +549,7 @@ impl PadEngine {
                 ..
             }) = self.pads.get(id)
             {
-                self.cache.get(f).cloned()
+                self.sounds.get(f)
             } else {
                 None
             }

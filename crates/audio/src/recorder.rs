@@ -205,25 +205,6 @@ impl Recorder {
         Ok(Some(entry))
     }
 
-    pub fn start_audition(&mut self, path: Option<&Path>) -> Result<()> {
-        match path {
-            None => {
-                self.audition = None;
-                Ok(())
-            }
-            Some(p) => {
-                let (frames, sr) = read_wav_stereo(p)?;
-                self.audition = Some(AuditionPlayer {
-                    path: p.to_path_buf(),
-                    frames,
-                    sample_rate: sr,
-                    pos: 0,
-                });
-                Ok(())
-            }
-        }
-    }
-
     pub fn mix_audition(&mut self, out: &mut [[f32; 2]]) {
         let Some(player) = &mut self.audition else {
             return;
@@ -274,6 +255,18 @@ pub struct AuditionPlayer {
     pub frames: Vec<[f32; 2]>,
     pub sample_rate: u32,
     pub pos: usize,
+}
+
+impl AuditionPlayer {
+    pub fn open(path: &Path) -> Result<Self> {
+        let (frames, sample_rate) = read_wav_stereo(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            frames,
+            sample_rate,
+            pos: 0,
+        })
+    }
 }
 
 /// Bumped each time a recording's loudness and peaks are saved. The service compares it to

@@ -11,7 +11,7 @@ use crate::{
     voice::{Pedal, ROOMS},
     workers::{GainRequest, LISTEN},
 };
-use gpui::{Context, Div, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Hsla, Pixels, SharedString, Window, div, prelude::*, px};
 use xdm100_core::{
     ipc::{CheckPhase, Hears, Request},
     mixer::{Mix, Source, Voice},
@@ -542,26 +542,29 @@ pub fn listeners(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         ))
 }
 
+/// The same in every state, so that the dials below stay where they are.
+const CHECK_HEIGHT: Pixels = px(96.);
+
 /// Plays back what was said, again and again, while the dials are being turned.
 fn mic_check(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     let Some(check) = &app.state.check else {
-        return panel().child(
+        return panel().min_h(CHECK_HEIGHT).justify_center().child(
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap_4()
                 .child(if app.connected {
-                    button("mic-check", Some("headphones"), "Hear yourself", Look::Lit(theme::amber()), cx, |app, _, _| {
+                    button("mic-check", Some("mic"), "Start mic check", Look::Lit(theme::amber()), cx, |app, _, _| {
                         app.send(Request::MicCheck(true))
                     })
                 } else {
-                    blocked("mic-check", "Hear yourself", "The mic is not connected")
+                    blocked("mic-check", "Start mic check", "The mic is not connected")
                 })
                 .child(
                     div().flex_1().min_w(px(280.)).child(note(
-                        "Say something, then stop. It plays back what you said and listens again, so \
-                         you can turn a dial, talk, and hear the difference.",
+                        "Say something, then stop: you hear it back. Turn a dial, say it again, and hear \
+                         the difference. It keeps going until you press Stop.",
                     )),
                 ),
         );
@@ -588,6 +591,7 @@ fn mic_check(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     });
     let muted = app.state.mic.as_ref().is_some_and(|m| m.muted);
     panel()
+        .min_h(CHECK_HEIGHT)
         .gap_3()
         .child(
             div()
@@ -612,7 +616,9 @@ fn mic_check(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                     )
                 }),
         )
-        .children(level.map(note))
+        .child(note(level.unwrap_or_else(|| {
+            "It plays about a second after you stop. One go can be up to 20 seconds.".into()
+        })))
         .when(muted, |s| s.child(muted_warning("Your mic is muted, so nothing is heard.", cx)))
 }
 

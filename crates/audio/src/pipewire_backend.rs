@@ -2,7 +2,7 @@
 //! sinks and sources ONLY while the mixer is enabled, leaving the raw XDM-100 untouched.
 //! With the mixer off, the mic captures and the Monitor playback stream open only while a
 //! recording, an audition or a pad needs them, and close after `DEMAND_HOLD` of quiet.
-use crate::{check::MicCheck, dsp::SAMPLE_RATE, engine::MixEngine, ring::Ring};
+use crate::{check::MicCheck, dsp::SAMPLE_RATE, engine::MixEngine, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring};
 use anyhow::{Context, Result};
 use pipewire::{
     self as pw,
@@ -72,7 +72,7 @@ enum EngineCmd {
     },
     RecordStop,
     RecordMarker(String),
-    PlayRecording(Option<PathBuf>),
+    Audition(Option<AuditionPlayer>),
     SeekRecording(f64),
     MicCheck(bool),
     MicCheckReplay,
@@ -82,6 +82,7 @@ enum EngineCmd {
 pub struct AudioHandle {
     tx: PwSender<EngineCmd>,
     snapshot: Arc<Mutex<AudioSnapshot>>,
+    sounds: Sounds,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -90,11 +91,13 @@ impl AudioHandle {
         let (tx, rx) = channel::channel::<EngineCmd>();
         let snapshot = Arc::new(Mutex::new(AudioSnapshot::default()));
         let snap_bg = snapshot.clone();
+        let sounds = Sounds::default();
+        let (loading, for_engine) = (pads.clone(), sounds.clone());
 
         let thread = thread::Builder::new()
             .name("xdm100-pipewire".into())
             .spawn(move || {
-                if let Err(e) = run_pipewire_loop(rx, snap_bg.clone(), mixer, pads) {
+                if let Err(e) = run_pipewire_loop(rx, snap_bg.clone(), mixer, pads, for_engine) {
                     let mut s = snap_bg.lock().unwrap();
                     s.running = false;
                     s.failed = Some(format!("audio engine: {e:#}"));
@@ -102,11 +105,14 @@ impl AudioHandle {
             })
             .context("spawn PipeWire audio thread")?;
 
-        Ok(Self {
+        let handle = Self {
             tx,
             snapshot,
+            sounds,
             thread: Some(thread),
-        })
+        };
+        handle.load_sounds(loading);
+        Ok(handle)
     }
 
     pub fn snapshot(&self) -> AudioSnapshot {
@@ -135,7 +141,13 @@ impl AudioHandle {
     }
 
     pub fn set_pads(&self, pads: Pads) {
+        self.load_sounds(pads.clone());
         let _ = self.tx.send(EngineCmd::SetPads(pads));
+    }
+
+    fn load_sounds(&self, pads: Pads) {
+        let sounds = self.sounds.clone();
+        thread::spawn(move || sounds.load(&pads));
     }
 
     pub fn pad_press(&self, id: u8) {
@@ -163,7 +175,16 @@ impl AudioHandle {
     }
 
     pub fn play_recording(&self, path: Option<PathBuf>) {
-        let _ = self.tx.send(EngineCmd::PlayRecording(path));
+        let Some(path) = path else {
+            let _ = self.tx.send(EngineCmd::Audition(None));
+            return;
+        };
+        // A long recording takes a while to read, and the audio thread must not wait for it.
+        let (tx, snapshot) = (self.tx.clone(), self.snapshot.clone());
+        thread::spawn(move || match AuditionPlayer::open(&path) {
+            Ok(player) => drop(tx.send(EngineCmd::Audition(Some(player)))),
+            Err(e) => snapshot.lock().unwrap().error = Some(format!("{e:#}")),
+        });
     }
 
     pub fn seek_recording(&self, seconds: f64) {
@@ -191,12 +212,17 @@ struct ActiveStream {
     target: Option<String>,
 }
 
+struct Device {
+    name: String,
+    channels: u32,
+}
+
 struct GraphState {
     engine: MixEngine,
     inputs: HashMap<Source, ActiveStream>,
     outputs: HashMap<Mix, ActiveStream>,
-    /// PipeWire nodes by id, to know which one went away.
-    nodes: HashMap<u32, String>,
+    /// PipeWire nodes by id.
+    nodes: HashMap<u32, Device>,
     active_key: String,
     /// Streams are open: the mixer's streams, or the on-demand streams while the mixer is off.
     active: bool,
@@ -274,6 +300,7 @@ fn audio_format_pod(channels: u32) -> Vec<u8> {
     .into_inner()
 }
 
+/// A mono mic needs a `mono` stream. PipeWire links it to the left side only of a stereo one.
 fn spawn_input_stream(
     core: &pw::core::CoreRc,
     name: &str,
@@ -431,21 +458,6 @@ fn topology_key(mixer: &Mixer, demand: bool) -> String {
     )
 }
 
-/// Names and channel counts of the PipeWire nodes. The registry events carry no channel count.
-fn list_nodes() -> Vec<(String, u32)> {
-    let Ok(out) = Command::new("pw-dump").arg("Node").output() else {
-        return vec![];
-    };
-    let dump: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    dump.iter()
-        .filter_map(|n| {
-            let props = &n["info"]["props"];
-            let channels = props["audio.channels"].as_u64().unwrap_or(2) as u32;
-            Some((props["node.name"].as_str()?.to_owned(), channels))
-        })
-        .collect()
-}
-
 fn rebuild_streams(core: &pw::core::CoreRc, state: &mut GraphState) -> Result<()> {
     let key = topology_key(&state.engine.mixer, state.demand_open);
     if key == state.active_key {
@@ -470,9 +482,14 @@ fn rebuild_streams(core: &pw::core::CoreRc, state: &mut GraphState) -> Result<()
 /// it appears, see `wants_device`.
 fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
     let on_demand = !state.engine.mixer.enabled;
-    let nodes = list_nodes();
-    let xdm_in = nodes.iter().find(|(name, _)| name.starts_with(XDM_PREFIX));
-    let xdm_hp = nodes.iter().find(|(name, _)| name.starts_with(XDM_HEADPHONES_PREFIX));
+    // Never ask another program such as `pw-dump` here. PipeWire makes it wait for this thread,
+    // and every program that connects to PipeWire then hangs.
+    let named = |prefix: &str| {
+        let device = state.nodes.values().find(|n| n.name.starts_with(prefix))?;
+        Some((device.name.clone(), device.channels))
+    };
+    let xdm_in = named(XDM_PREFIX);
+    let xdm_hp = named(XDM_HEADPHONES_PREFIX);
     let latency = if state.engine.mixer.ultra_low_latency {
         "128/48000"
     } else {
@@ -505,7 +522,7 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
                 }
             }
             Source::Xdm100 => {
-                if let Some((target, channels)) = xdm_in {
+                if let Some((target, channels)) = &xdm_in {
                     let mono = *channels == 1;
                     let props = properties! {
                         "media.type" => "Audio",
@@ -532,10 +549,10 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
                 }
             }
             Source::Mic(node) => {
-                let Some((_, channels)) = nodes.iter().find(|(name, _)| name == node) else {
+                let Some(device) = state.nodes.values().find(|n| n.name == *node) else {
                     continue;
                 };
-                let mono = *channels == 1;
+                let mono = device.channels == 1;
                 let name = format!("unify_capture_{}", ch.source.key());
                 let props = properties! {
                     "media.type" => "Audio",
@@ -587,7 +604,7 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
         } else if mix.is_output() {
             let target = out_cfg.device.clone().or_else(|| {
                 if mix == Mix::Headphones1 {
-                    xdm_hp.map(|(name, _)| name.clone())
+                    xdm_hp.as_ref().map(|(name, _)| name.clone())
                 } else {
                     None
                 }
@@ -615,11 +632,24 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
     }
 }
 
+fn device_found(core: &pw::core::CoreRc, state: &mut GraphState, id: u32, device: Device) {
+    let wanted = state.wants_device(&device.name);
+    // The first headphones mix may be on the default device while the XDM-100 is away.
+    if wanted && device.name.starts_with(XDM_HEADPHONES_PREFIX) {
+        state.outputs.remove(&Mix::Headphones1);
+    }
+    state.nodes.insert(id, device);
+    if wanted {
+        fill_streams(core, state);
+    }
+}
+
 fn run_pipewire_loop(
     rx: channel::Receiver<EngineCmd>,
     snapshot: Arc<Mutex<AudioSnapshot>>,
     mixer: Mixer,
     pads: Pads,
+    sounds: Sounds,
 ) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).context("create PipeWire MainLoop")?;
@@ -628,6 +658,7 @@ fn run_pipewire_loop(
     let core = context.connect_rc(None).context("connect to PipeWire daemon")?;
 
     let mut engine = MixEngine::new(mixer.complete());
+    engine.pads = PadEngine::with_sounds(sounds);
     engine.pads.set_pads(pads);
     let state = Rc::new(RefCell::new(GraphState {
         engine,
@@ -639,43 +670,77 @@ fn run_pipewire_loop(
         demand_open: false,
     }));
 
-    if let Err(e) = rebuild_streams(&core, &mut state.borrow_mut()) {
-        snapshot.lock().unwrap().error = Some(format!("{e:#}"));
-    }
-
     // Follow devices that are unplugged and plugged in again.
     let registry = core.get_registry_rc().context("follow PipeWire devices")?;
+    let mics = Rc::new(RefCell::new(HashMap::new()));
     let _registry_listener = registry
         .add_listener_local()
         .global({
             let state = state.clone();
             let core = core.clone();
+            let mics = mics.clone();
+            let registry = registry.downgrade();
             move |global| {
-                let name = global.props.and_then(|p| p.get("node.name"));
-                let (pw::types::ObjectType::Node, Some(name)) = (&global.type_, name) else {
+                let prop = |key| global.props.and_then(|p| p.get(key));
+                let (pw::types::ObjectType::Node, Some(name)) = (&global.type_, prop("node.name")) else {
                     return;
                 };
-                let mut st = state.borrow_mut();
-                st.nodes.insert(global.id, name.to_owned());
-                if st.wants_device(name) {
-                    // The Speakers mix may be on the default device while the XDM-100 is away.
-                    if name.starts_with(XDM_HEADPHONES_PREFIX) {
-                        st.outputs.remove(&Mix::Headphones1);
-                    }
-                    fill_streams(&core, &mut st);
+                let (id, name) = (global.id, name.to_owned());
+                if prop("media.class") != Some("Audio/Source") || name.starts_with("unify_") {
+                    return device_found(&core, &mut state.borrow_mut(), id, Device { name, channels: 2 });
                 }
+                // The channel count of a mic comes with its details.
+                let Some(Ok(node)) = registry.upgrade().map(|r| r.bind::<pw::node::Node, _>(global)) else {
+                    return;
+                };
+                let listener = node
+                    .add_listener_local()
+                    .info({
+                        let state = state.clone();
+                        let core = core.clone();
+                        move |info| {
+                            let mut st = state.borrow_mut();
+                            let channels = info.props().and_then(|p| p.get("audio.channels"));
+                            if let Some(channels) = channels.and_then(|c| c.parse().ok())
+                                && !st.nodes.contains_key(&id)
+                            {
+                                device_found(&core, &mut st, id, Device { name: name.clone(), channels });
+                            }
+                        }
+                    })
+                    .register();
+                mics.borrow_mut().insert(id, (listener, node));
             }
         })
         .global_remove({
             let state = state.clone();
             let core = core.clone();
             move |id| {
+                mics.borrow_mut().remove(&id);
                 let mut st = state.borrow_mut();
-                let Some(name) = st.nodes.remove(&id) else { return };
+                let Some(device) = st.nodes.remove(&id) else { return };
                 let count = st.outputs.len();
-                st.device_gone(&name);
+                st.device_gone(&device.name);
                 if st.outputs.len() < count {
                     fill_streams(&core, &mut st);
+                }
+            }
+        })
+        .register();
+
+    // Open the streams once PipeWire has named every device there is.
+    let listed = core.sync(0).context("list PipeWire devices")?;
+    let _core_listener = core
+        .add_listener_local()
+        .done({
+            let state = state.clone();
+            let core = core.clone();
+            let snapshot = snapshot.clone();
+            move |_, seq| {
+                if seq == listed
+                    && let Err(e) = rebuild_streams(&core, &mut state.borrow_mut())
+                {
+                    snapshot.lock().unwrap().error = Some(format!("{e:#}"));
                 }
             }
         })
@@ -734,11 +799,7 @@ fn run_pipewire_loop(
                         check.replay();
                     }
                 }
-                EngineCmd::PlayRecording(path) => {
-                    if let Err(e) = st.engine.recorder.start_audition(path.as_deref()) {
-                        err = Some(format!("{e:#}"));
-                    }
-                }
+                EngineCmd::Audition(player) => st.engine.recorder.audition = player,
                 EngineCmd::Shutdown => {
                     let auto_level = st.engine.mixer.auto_level;
                     let _ = st.engine.recorder.stop(auto_level);

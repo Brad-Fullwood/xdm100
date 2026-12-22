@@ -494,7 +494,8 @@ impl MicApp {
             self.export_format.extension()
         );
         let source = entry.mix_file.clone();
-        let folder = std::env::var_os("HOME").map_or_else(|| entry.dir.clone(), PathBuf::from);
+        let home = std::env::var_os("HOME").map_or_else(|| entry.dir.clone(), PathBuf::from);
+        let folder = Some(home.join("Music")).filter(|m| m.is_dir()).unwrap_or(home);
         let answer = cx.prompt_for_new_path(&folder, Some(&suggested));
         cx.spawn(async move |this, cx| {
             let result = answer.await;

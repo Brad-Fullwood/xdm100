@@ -168,7 +168,7 @@ pub fn muted_warning(text: &'static str, cx: &mut Context<MicApp>) -> Div {
 fn describe_loudness(entry: &RecordingEntry) -> Option<String> {
     let loudness = entry.loudness?;
     let words = match loudness {
-        l if l < -60.0 => return Some("Silent: the mic was muted or switched off".into()),
+        l if l < -60.0 => return Some("Silent: nobody spoke, or the mic was muted".into()),
         l if l < -30.0 => "very quiet",
         l if l < -20.0 => "a little quiet",
         l if l < -12.0 => "a normal level",

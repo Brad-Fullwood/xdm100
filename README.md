@@ -6,8 +6,8 @@ Linux software for the RØDE XDM-100 USB microphone. It replaces RØDE UNIFY, wh
 
 ## What it does
 
-- **Mic.** Gain, rumble filter, noise gate, compressor, Aural Exciter and Big Bottom. These run inside the microphone, so every program hears the result. Gain assist listens for 8 seconds and sets the gain. Sounds can be saved as presets.
-- **Voice effects.** Reverb, echo, pitch, robot, megaphone and disguise. These run on the computer, so they reach the mixer's microphones and recordings.
+- **Mic.** Gain, rumble filter, noise gate, compressor, Aural Exciter and Big Bottom. These run inside the microphone, so every program hears the result. Gain assist listens for 8 seconds and sets the gain. Sounds can be saved as presets. The mic check plays back what you say each time you stop talking, so you can compare settings.
+- **Voice effects.** Reverb, echo, pitch, robot, megaphone and disguise. These run on the computer, so they reach recordings and the mixer's microphones. The window lists the programs that are using a microphone and lets you choose, for each one, the plain XDM-100 or a mix with the effects.
 - **Mixer.** Combines the microphone, programs and pads, with a separate blend for a stream, a call, recordings, speakers and headphones. While it is on, it adds PipeWire devices whose names start with "Mixer:". They go away when it is turned off. The XDM-100 itself stays available as a normal microphone.
 - **Pads.** 64 buttons that play a sound, change your voice, control the mix or send MIDI.
 - **Recordings.** One WAV file, or one for each channel as well. The volume is set to -16 LUFS when you stop. Copies can be saved at the loudness Spotify, YouTube and other services ask for.
@@ -29,7 +29,7 @@ This builds the programs, puts them in `~/.local/bin`, adds a menu entry and sta
 
 Microphones shipped with 1.0.0 work. Version 1.1.0 makes the noise gate dials take effect inside the microphone and lets you hear yourself in headphones plugged into it. The Firmware page installs it.
 
-The update sends the same USB reports as RØDE UNIFY does, compared with a capture of UNIFY 1.1.0 updating a simulated microphone. This code has not yet updated a real one. RØDE offers no way back to an older version.
+The update sends the same USB reports as RØDE UNIFY does, compared with a capture of UNIFY 1.1.0 updating a simulated microphone. It has updated one real microphone from 1.0.0 to 1.1.0, in 8 seconds. RØDE offers no way back to an older version.
 
 RØDE's firmware is not in this repository. The app downloads it from RØDE's server and accepts only the version it was tested with. See [docs/firmware.md](docs/firmware.md).
 
