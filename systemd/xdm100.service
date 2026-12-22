@@ -1,0 +1,10 @@
+[Unit]
+Description=RØDE XDM-100 onboard effects and mute button
+
+[Service]
+ExecStart=%h/.local/bin/xdm100d service
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

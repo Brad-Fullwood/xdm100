@@ -1,0 +1,3 @@
+# Let the logged-in user open the RØDE XDM-100 control interface (HID, vendor page).
+# The number must stay below 73 so that systemd's uaccess rule sees the tag.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="19f7", ATTRS{idProduct}=="0033", TAG+="uaccess"

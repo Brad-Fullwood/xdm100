@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=XDM-100
+Comment=Gain, effects and mute for the RØDE XDM-100
+Exec=xdm100-gui
+Icon=audio-input-microphone
+Categories=AudioVideo;Audio;Mixer;
+StartupWMClass=xdm100
