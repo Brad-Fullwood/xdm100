@@ -74,7 +74,7 @@ fn part(folder: &Path, file: &Wanted) -> PathBuf {
 pub fn found(folder: &Path) -> Model {
     if FILES.iter().all(|f| size(&folder.join(f.name)) == f.len) {
         Model::Ready
-    } else if folder.exists() {
+    } else if FILES.iter().any(|f| size(&folder.join(f.name)) + size(&part(folder, f)) > 0) {
         Model::Failed(PAUSED.into())
     } else {
         Model::Missing

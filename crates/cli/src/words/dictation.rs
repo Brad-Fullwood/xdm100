@@ -129,7 +129,7 @@ impl Work {
             }
             let muted = self.shared.muted.load(Ordering::Relaxed);
             self.update(|state| {
-                if muted && state.notice.is_none() {
+                if muted {
                     state.notice = Some(MUTED.into());
                 } else if !muted && state.notice.as_deref() == Some(MUTED) {
                     state.notice = None;
