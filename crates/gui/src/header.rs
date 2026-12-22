@@ -198,7 +198,12 @@ pub fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                                 .child(div().text_size(px(13.5)).text_color(theme::dim()).child(status.detail)),
                         ),
                 )
-                .child(scope(app, status.lamp))
+                // The Mic page shows the same as light.
+                .child(if app.page == Page::Mic {
+                    div().flex_1().into_any_element()
+                } else {
+                    scope(app, status.lamp).into_any_element()
+                })
                 .child(
                     div()
                         .flex()

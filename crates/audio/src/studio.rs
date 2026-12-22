@@ -106,6 +106,10 @@ impl StudioChain {
         self.equalise(sound, studio);
         self.meters.steady = self.steady.process(sound, amount(studio.steady), self.voice);
         self.limiter.process(sound);
+        for (peak, sound) in self.meters.peaks.iter_mut().zip([&input, &*sound]) {
+            // A reader looks every 50 ms, and must not miss a peak between two looks.
+            *peak = sound.iter().fold(*peak * 0.80, |top, s| top.max(s.abs()));
+        }
         if self.watched {
             self.before.hear(&input);
             self.after.hear(sound);

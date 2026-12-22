@@ -2,7 +2,10 @@
 use crate::{
     calls_view,
     controls::{Control, Grab},
-    dictation_view, firmware_view, header, mic_view, mixer_view, pads_view, recordings_view, studio_view, theme,
+    dictation_view, firmware_view, header,
+    hero::{self, Shared},
+    light::{Screen, Trail},
+    mic_view, mixer_view, pads_view, recordings_view, studio_view, theme,
     voice::Pedal,
     workers::{
         self, FirmwareCheck, FirmwareRequest, FirmwareTask, GainRequest, Progress, Update, Workers,
@@ -10,12 +13,14 @@ use crate::{
 };
 use futures::StreamExt;
 use gpui::{
-    Context, FocusHandle, KeyDownEvent, PathPromptOptions, Pixels, Role, Stateful, Window, actions,
+    Context, FocusHandle, KeyDownEvent, PathPromptOptions, Pixels, Role, Stateful, Task, Window, actions,
     div, prelude::*, px,
 };
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
+    rc::Rc,
     time::{Duration, Instant},
 };
 use xdm100_core::{
@@ -28,6 +33,9 @@ use xdm100_core::{
 };
 
 actions!(xdm100, [Tab, TabBack]);
+
+/// Between two frames of the live pictures. Twice as many cost twice the work and look the same.
+const FRAME: Duration = Duration::from_millis(30);
 
 /// How long the service's answers are ignored after an edit here, so a control does not jump back
 /// while it is dragged.
@@ -106,6 +114,16 @@ pub struct Peak {
     since: Instant,
 }
 
+/// Meter readings as their needles show them: following, not jumping.
+#[derive(Default)]
+pub struct Needles {
+    pub gate: f32,
+    pub compressor: f32,
+    pub clean: f32,
+    pub deess: f32,
+    pub steady: f32,
+}
+
 pub enum Assist {
     Idle,
     Listening,
@@ -123,6 +141,15 @@ pub struct MicApp {
     pub(crate) studio_meters: StudioMeters,
     /// The point of the equaliser that the dials turn.
     pub(crate) band: usize,
+    pub(crate) trail: Shared<Trail>,
+    /// What the live pictures keep from one frame to the next.
+    pub(crate) way: Shared<Screen>,
+    pub(crate) tube: Shared<Screen>,
+    pub(crate) needles: Needles,
+    /// The next frame of the live pictures.
+    frame: Option<Task<()>>,
+    started: Instant,
+    drawn: Instant,
     pub(crate) mixer: Mixer,
     mixer_edited: Option<Instant>,
     pub(crate) pads: Pads,
@@ -220,6 +247,13 @@ impl MicApp {
             studio_edited: None,
             studio_meters: StudioMeters::default(),
             band: 1,
+            trail: Rc::new(RefCell::new(Trail::new())),
+            way: hero::screen(),
+            tube: hero::screen(),
+            needles: Needles::default(),
+            frame: None,
+            started: Instant::now(),
+            drawn: Instant::now(),
             mixer: Mixer::default().complete(),
             mixer_edited: None,
             pads: Pads::new(),
@@ -264,6 +298,28 @@ impl MicApp {
         }
     }
 
+    pub(crate) fn clock(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
+
+    fn move_needles(&mut self) {
+        let since = std::mem::replace(&mut self.drawn, Instant::now()).elapsed().as_secs_f32();
+        let part = 1.0 - (-since / 0.07).exp();
+        let taken = |[before, after]: [Peak; 2]| {
+            if before.level < -60.0 { 0.0 } else { (before.level - after.level).max(0.0) }
+        };
+        let (n, studio) = (&mut self.needles, &self.studio_meters);
+        for (needle, to) in [
+            (&mut n.gate, taken(self.gate)),
+            (&mut n.compressor, taken(self.compressor)),
+            (&mut n.clean, studio.clean),
+            (&mut n.deess, studio.deess),
+            (&mut n.steady, studio.steady),
+        ] {
+            *needle += (to - *needle) * part;
+        }
+    }
+
     pub fn receive(&mut self, update: Update, cx: &mut Context<Self>) {
         match update {
             Update::Connected(on) => {
@@ -304,6 +360,8 @@ impl MicApp {
                         peak.update(read);
                     }
                 }
+                let [before, after] = meters.studio.peaks;
+                self.trail.borrow_mut().hear(before, after);
                 self.studio_meters = meters.studio;
                 self.scope.pop_front();
                 self.scope.push_back(meters.output);
@@ -899,6 +957,17 @@ fn update_all<K: Ord>(shown: &mut BTreeMap<K, [Peak; 2]>, read: BTreeMap<K, [f32
 
 impl Render for MicApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.move_needles();
+        // Readings come 20 times a second, which is smooth enough for a window in the background.
+        if self.page == Page::Mic && self.connected && window.is_window_active() && self.frame.is_none() {
+            self.frame = Some(cx.spawn(async |this, cx| {
+                cx.background_executor().timer(FRAME).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.frame = None;
+                    cx.notify();
+                });
+            }));
+        }
         let page = match self.page {
             Page::Mic => mic_view::render(self, window, cx),
             Page::Calls => calls_view::render(self, cx),

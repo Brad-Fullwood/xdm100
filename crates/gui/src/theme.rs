@@ -24,6 +24,8 @@ colours! {
     dim = 0xb9ad9d,
     ink = 0x16130f,
     knob = 0x1b1816,
+    /// The lights around a dial on a painted plate.
+    glow = 0xffd591,
     red = 0xef5543,
     amber = 0xf4b43c,
     live = 0x5fcf96,

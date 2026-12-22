@@ -6,6 +6,8 @@ use crate::{
         Control, Look, about, button, dial, face, format, lamp, needle, note, on_plate, on_rack,
         swing, tip, title, toggle,
     },
+    hero::Shared,
+    light::{self, Screen},
     theme,
 };
 use gpui::{
@@ -168,7 +170,7 @@ fn plate_of(app: &MicApp, module: Module, cx: &mut Context<MicApp>) -> Div {
             "Noise removal",
             theme::paint(9),
             "Takes out fans, keyboards and traffic, also while you talk.",
-            needle(if on { meters.clean } else { 0.0 }),
+            needle(on.then_some(app.needles.clean)),
             "How much noise it is taking out now, in dB.",
         ),
         Module::Deess => (
@@ -176,7 +178,7 @@ fn plate_of(app: &MicApp, module: Module, cx: &mut Context<MicApp>) -> Div {
             "De-esser",
             theme::paint(5),
             "Softens sharp S and T sounds.",
-            needle(if on { meters.deess } else { 0.0 }),
+            needle(on.then_some(app.needles.deess)),
             "How much it is softening an S now, in dB.",
         ),
         Module::Steady => (
@@ -184,7 +186,7 @@ fn plate_of(app: &MicApp, module: Module, cx: &mut Context<MicApp>) -> Div {
             "Steady level",
             theme::paint(3),
             "Keeps you at one loudness when you lean back or turn away.",
-            swing(if on { meters.steady } else { 0.0 }),
+            swing(on.then_some(app.needles.steady)),
             "How much it is turning you up or down now, in dB. The middle is no change.",
         ),
     };
@@ -203,7 +205,7 @@ fn plate_of(app: &MicApp, module: Module, cx: &mut Context<MicApp>) -> Div {
                 .flex()
                 .items_center()
                 .gap_4()
-                .child(dial(Control::Studio(module), Some(amount), 100., on_plate(), cx))
+                .child(dial(Control::Studio(module), Some(amount), 104., on_plate().lit(on), cx))
                 .child(
                     div()
                         .flex()
@@ -279,7 +281,7 @@ fn equaliser(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         (Control::BandFreq(band), eq.bands[band].freq),
         (Control::BandWidth(band), eq.bands[band].q),
     ] {
-        dials = dials.child(dial(control, Some(value), 62., on_plate(), cx));
+        dials = dials.child(dial(control, Some(value), 66., on_plate().lit(on), cx));
     }
     face(if on { colour } else { theme::faded(colour) })
         .w_full()
@@ -336,7 +338,7 @@ pub fn switch(studio: &mut Studio, change: impl FnOnce(&mut Studio)) {
 fn screen(app: &MicApp, on: bool, cx: &mut Context<MicApp>) -> Div {
     let bands = app.studio.eq.bands;
     let (before, after) = (app.studio_meters.before.clone(), app.studio_meters.after.clone());
-    let selected = app.band;
+    let (selected, tube) = (app.band, app.tube.clone());
     let mut plot = div()
         .id("equaliser-plot")
         .debug_selector(|| "equaliser-plot".into())
@@ -354,7 +356,8 @@ fn screen(app: &MicApp, on: bool, cx: &mut Context<MicApp>) -> Div {
         }))
         .child(
             canvas(|_, _, _| (), move |area, (), window, _| {
-                paint_screen(area, &before, &after, &bands, on, selected, window)
+                paint_spectra(area, &before, &after, &tube, window);
+                paint_curves(area, &bands, on, selected, window)
             })
             .absolute()
             .inset_0(),
@@ -400,8 +403,8 @@ fn screen(app: &MicApp, on: bool, cx: &mut Context<MicApp>) -> Div {
                 .flex()
                 .flex_wrap()
                 .gap_4()
-                .child(key_to(theme::dim(), "The plain mic"))
-                .child(key_to(theme::live(), if app.studio.on { "What apps hear" } else { "What apps hear: the same, studio sound is off" })),
+                .child(key_to(theme::exciter(), "Taken out of the plain mic"))
+                .child(key_to(theme::live(), if app.studio.on { "What apps hear" } else { "What apps hear: the plain mic, because studio sound is off" })),
         )
 }
 
@@ -558,15 +561,16 @@ fn paint_line(area: Bounds<Pixels>, heights: &[f32], width: f32, colour: Hsla, w
     }
 }
 
-fn paint_screen(
-    area: Bounds<Pixels>,
-    before: &[f32],
-    after: &[f32],
-    bands: &[Band; 5],
-    on: bool,
-    selected: usize,
-    window: &mut Window,
-) {
+/// Levels as light, behind everything else on the screen.
+fn paint_spectra(area: Bounds<Pixels>, before: &[f32], after: &[f32], tube: &Shared<Screen>, window: &mut Window) {
+    // The tube reaches to the edge of the screen, the scale does not.
+    let height = |db: &f32| (db - FLOOR) / (CEILING - FLOOR);
+    let heights = |levels: &[f32]| levels.iter().map(height).collect::<Vec<_>>();
+    let colours = [theme::exciter(), theme::live(), theme::paint(7)].map(light::rgb);
+    light::paint_tube(area, &heights(before), &heights(after), colours, tube, window);
+}
+
+fn paint_curves(area: Bounds<Pixels>, bands: &[Band; 5], on: bool, selected: usize, window: &mut Window) {
     for freq in [50., 100., 200., 500., 1000., 2000., 5000., 10_000.] {
         let x = area.left() + area.size.width * EQ_FREQ.position(freq) as f32;
         window.paint_quad(fill(
@@ -582,17 +586,6 @@ fn paint_screen(
             theme::line().opacity(strength),
         ));
     }
-    let heights = |levels: &[f32]| -> Vec<f32> {
-        levels.iter().map(|db| (db - FLOOR) / (CEILING - FLOOR)).collect()
-    };
-    if before.len() == SPECTRUM {
-        paint_area(area, &heights(before), 0.0, theme::dim().opacity(0.30), window);
-    }
-    if after.len() == SPECTRUM {
-        let after = heights(after);
-        paint_area(area, &after, 0.0, theme::live().opacity(0.22), window);
-        paint_line(area, &after, 1.6, theme::live(), window);
-    }
     let gains = |bands: &[Band]| -> Vec<f32> {
         (0..SPECTRUM * 2 - 1)
             .map(|half| {
@@ -605,5 +598,8 @@ fn paint_screen(
     };
     let strength = if on { 1.0 } else { 0.45 };
     paint_area(area, &gains(&bands[selected..=selected]), 0.5, band_colour(selected).opacity(0.28 * strength), window);
-    paint_line(area, &gains(bands), 2.6, theme::cream().opacity(strength), window);
+    let whole = gains(bands);
+    paint_line(area, &whole, 9.0, theme::cream().opacity(0.10 * strength), window);
+    paint_line(area, &whole, 5.0, theme::cream().opacity(0.16 * strength), window);
+    paint_line(area, &whole, 2.4, theme::cream().opacity(strength), window);
 }

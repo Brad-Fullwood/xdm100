@@ -6,20 +6,20 @@ use crate::{
         Control, Look, about, blocked, button, choices, dial, face, icon, lamp, led_row, needle, note, on_plate,
         on_rack, panel, plate, tip, title, toggle,
     },
-    recordings_view::muted_warning,
+    hero,
     theme,
     voice::{Pedal, ROOMS},
     workers::{GainRequest, LISTEN},
 };
-use gpui::{Context, Div, FontWeight, Hsla, Pixels, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
 use xdm100_core::{
-    ipc::{CheckPhase, Hears, Request},
+    ipc::{Hears, Request},
     mixer::{Mix, Source, Voice},
     protocol::{Effect, Firmware},
     settings::{self, ButtonMode, HighPass, Param, Sound},
 };
 
-const RACK: [Effect; 4] = [Effect::Gate, Effect::Compressor, Effect::Exciter, Effect::BigBottom];
+pub const RACK: [Effect; 4] = [Effect::Gate, Effect::Compressor, Effect::Exciter, Effect::BigBottom];
 
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let xdm = app.sound_of == Source::Xdm100;
@@ -31,14 +31,13 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .gap_4()
         .children(which_mic(app, cx))
         .child(if xdm {
-            mic_check(app, cx)
+            hero::render(app, window, cx)
         } else {
             note(
                 "This mic has no processing of its own, so these modules run in the mixer. Apps \
                  hear them through the mixer's microphones.",
             )
         })
-        .when(xdm, |s| s.child(path(app, cx)))
         .child(presets(app, window, cx))
         .child(match stage {
             Stage::Mic => modules(app, xdm, cx),
@@ -57,88 +56,6 @@ fn modules(app: &MicApp, xdm: bool, cx: &mut Context<MicApp>) -> Div {
         rack = rack.child(headphones(app, cx));
     }
     rack
-}
-
-/// The way the voice takes, with what each stop does to it now. A click opens a stop.
-fn path(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
-    let list = |names: Vec<&'static str>, none: &'static str| {
-        if names.is_empty() { none.to_owned() } else { names.join(", ") }
-    };
-    let sound = &app.settings.sound;
-    let inside: Vec<_> = RACK
-        .into_iter()
-        .filter(|e| sound.enabled.contains(e))
-        .map(|e| describe(e).name)
-        .collect();
-    let studio = crate::studio_view::running(&app.studio);
-    let effects: Vec<_> = Pedal::ALL
-        .into_iter()
-        .filter(|p| p.is_on(&app.mixer.voice))
-        .map(Pedal::label)
-        .collect();
-    let mut apps: Vec<_> = app.state.listeners.iter().map(|l| l.name.clone()).collect();
-    apps.dedup();
-    let stops = [
-        (Stage::Mic, "Inside the mic", theme::cream(), !inside.is_empty(), list(inside, "Plain")),
-        (Stage::Studio, "Studio sound", theme::paint(7), !studio.is_empty(), list(studio, "Off")),
-        (Stage::Effects, "Voice effects", theme::phones(), !effects.is_empty(), list(effects, "None")),
-        (
-            Stage::Apps,
-            "Apps",
-            theme::live(),
-            !apps.is_empty(),
-            if apps.is_empty() { "None is listening".into() } else { apps.join(", ") },
-        ),
-    ];
-    let mut row = div().flex().items_center();
-    for (i, (stage, name, colour, on, detail)) in stops.into_iter().enumerate() {
-        let open = app.stage == stage;
-        let id = format!("stage-{i}");
-        if i > 0 {
-            row = row.child(div().flex_none().w(px(18.)).h(px(3.)).bg(theme::line()));
-        }
-        row = row.child(
-            div()
-                .id(SharedString::from(id.clone()))
-                .debug_selector(move || id)
-                .role(gpui::Role::Tab)
-                .aria_label(name)
-                .aria_toggled(if open { gpui::Toggled::True } else { gpui::Toggled::False })
-                .tab_index(0)
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap_3()
-                .px_4()
-                .py(px(9.))
-                .rounded_md()
-                .cursor_pointer()
-                .bg(if open { colour } else { theme::panel() })
-                .text_color(if open { theme::ink() } else { theme::text() })
-                .when(!open, |s| s.hover(|s| s.bg(theme::raised())))
-                .focus_visible(|s| s.border_2().border_color(theme::text()))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.stage = stage;
-                    cx.notify();
-                }))
-                .child(lamp(on, theme::red(), 13.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .child(title(name, 20.).truncate())
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .line_height(px(17.))
-                                .truncate()
-                                .when(!open, |s| s.text_color(theme::dim()))
-                                .child(detail),
-                        ),
-                ),
-        );
-    }
-    row
 }
 
 /// Shown when the mixer has more microphones than the XDM-100.
@@ -327,6 +244,10 @@ struct Face {
     dials: &'static [Param],
 }
 
+pub fn name_of(effect: Effect) -> &'static str {
+    describe(effect).name
+}
+
 fn describe(effect: Effect) -> Face {
     use Param::*;
     match effect {
@@ -381,15 +302,12 @@ fn module(app: &MicApp, effect: Effect, cx: &mut Context<MicApp>) -> Div {
     let in_mic = app.sound_of == Source::Xdm100;
     let needs_mixer =
         effect == Effect::Gate && in_mic && app.firmware().is_some_and(|f| !f.can_set(effect));
-    let peaks = match effect {
-        Effect::Gate => Some(app.gate),
-        Effect::Compressor => Some(app.compressor),
-        _ => None,
-    }
-    .filter(|_| on && in_mic);
-    let reduction = peaks.map_or(0.0, |[before, after]| {
-        if before.level < -60.0 { 0.0 } else { (before.level - after.level).max(0.0) }
-    });
+    let reduction = match effect {
+        Effect::Gate => app.needles.gate,
+        Effect::Compressor => app.needles.compressor,
+        _ => 0.0,
+    };
+    let reduction = (on && in_mic).then_some(reduction);
     let mut dials = div().grid().grid_cols(spec.dials.len().min(3) as u16).gap_y_2();
     let diameter = if spec.dials.len() > 2 { 66. } else { 100. };
     for &param in spec.dials {
@@ -397,7 +315,7 @@ fn module(app: &MicApp, effect: Effect, cx: &mut Context<MicApp>) -> Div {
             Control::Param(param),
             Some(sound.get(param)),
             diameter,
-            on_plate(),
+            on_plate().lit(on),
             cx,
         )));
     }
@@ -498,7 +416,7 @@ fn headphones(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                 .flex()
                 .items_center()
                 .gap_4()
-                .child(dial(Control::MonitorLevel, level, 100., on_plate(), cx))
+                .child(dial(Control::MonitorLevel, level, 100., on_plate().lit(on), cx))
                 .child(
                     div()
                         .flex()
@@ -598,94 +516,6 @@ pub fn listeners(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         })
 }
 
-/// The same in every state, so that the dials below stay where they are.
-const CHECK_HEIGHT: Pixels = px(96.);
-
-/// Plays back what was said, again and again, while the dials are being turned.
-fn mic_check(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
-    let Some(check) = &app.state.check else {
-        return panel().min_h(CHECK_HEIGHT).justify_center().child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_4()
-                .child(if app.connected {
-                    button("mic-check", Some("mic"), "Start mic check", Look::Lit(theme::amber()), cx, |app, _, _| {
-                        app.send(Request::MicCheck(true))
-                    })
-                } else {
-                    blocked("mic-check", "Start mic check", "The mic is not connected")
-                })
-                .child(
-                    div().flex_1().min_w(px(280.)).child(note(
-                        "Say something, then stop: you hear it back. Change studio sound while it plays, \
-                         or turn a dial of the mic and talk again. It keeps going until you press Stop.",
-                    )),
-                ),
-        );
-    };
-    let (words, colour) = match (check.phase, check.level_db) {
-        (CheckPhase::Waiting, None) => ("Say something", theme::live()),
-        (CheckPhase::Waiting, _) => ("Turn a dial, then talk again", theme::live()),
-        (CheckPhase::Speaking, _) => ("Stop talking to hear it back", theme::red()),
-        (CheckPhase::Playing, _) => ("This is what you sounded like", theme::amber()),
-    };
-    let level = check.level_db.zip(check.raised_db).map(|(level, raised)| {
-        let words = match level {
-            l if l < -45 => "very quiet, so turn up the gain",
-            l if l < -32 => "a little quiet",
-            l if l < -14 => "a good level",
-            _ => "loud, so turn down the gain",
-        };
-        let played = match raised {
-            0 => String::new(),
-            r if r > 0 => format!(" Played {r} dB louder than it was, to make it easy to judge."),
-            r => format!(" Played {} dB quieter than it was.", -r),
-        };
-        format!("Your voice was {words} ({level} dB on average).{played}")
-    });
-    let muted = app.state.mic.as_ref().is_some_and(|m| m.muted);
-    panel()
-        .min_h(CHECK_HEIGHT)
-        .gap_3()
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_4()
-                .child(button("mic-check", Some("square"), "Stop", Look::Lit(theme::red()), cx, |app, _, _| {
-                    app.send(Request::MicCheck(false))
-                }))
-                .child(lamp(true, colour, 14.))
-                .child(title(words, 26.).flex_1().min_w(px(280.)))
-                .child(toggle(
-                    "check-studio",
-                    "Studio sound",
-                    app.studio.on,
-                    on_rack(theme::live()),
-                    cx,
-                    crate::studio_view::flip_all,
-                ).tooltip(tip("Flip this while it plays to compare with the plain mic.")))
-                .when(check.level_db.is_some(), |s| {
-                    s.child(
-                        button("mic-check-again", Some("play"), "Play it again", Look::Quiet, cx, |app, _, _| {
-                            app.send(Request::MicCheckReplay)
-                        })
-                        .tooltip(tip(
-                            "Changes to studio sound and voice effects are heard at once, while it \
-                             plays. The modules inside the mic need you to talk again.",
-                        )),
-                    )
-                }),
-        )
-        .child(note(level.unwrap_or_else(|| {
-            "It plays about a second after you stop. One go can be up to 20 seconds.".into()
-        })))
-        .when(muted, |s| s.child(muted_warning("Your mic is muted, so nothing is heard.", cx)))
-}
-
 fn paint_of(pedal: Pedal) -> Hsla {
     match pedal {
         Pedal::Reverb => theme::big_bottom(),
@@ -722,7 +552,7 @@ fn pedal_box(voice: &Voice, of_pad: bool, pedal: Pedal, cx: &mut Context<MicApp>
             2 => 60.,
             _ => 44.,
         };
-        dials = dials.child(dial(control, param.get(voice), diameter, on_plate(), cx));
+        dials = dials.child(dial(control, param.get(voice), diameter, on_plate().lit(on), cx));
     }
     plate(if on { colour } else { theme::faded(colour) })
         .flex_1()

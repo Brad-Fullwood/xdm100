@@ -173,6 +173,8 @@ pub struct StudioMeters {
     pub before: Vec<f32>,
     /// As programs hear it.
     pub after: Vec<f32>,
+    /// The peak level now, falling quickly, before and after.
+    pub peaks: [f32; 2],
     /// How sure the noise remover is that this is speech, from 0 to 1.
     pub voice: f32,
     /// dB taken off by each module now, and the dB steady level adds.

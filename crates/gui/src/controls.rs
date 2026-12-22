@@ -2,6 +2,7 @@
 //! menus.
 use crate::{
     app::MicApp,
+    material,
     studio_view::Module,
     theme,
     voice::VoiceParam,
@@ -184,6 +185,16 @@ pub struct Skin {
     pub text: Hsla,
     pub soft: Hsla,
     pub accent: Hsla,
+    /// The light ring of a dial.
+    pub light: Hsla,
+    /// Off for a module that is switched off: its dials still show where they stand.
+    pub lit: bool,
+}
+
+impl Skin {
+    pub fn lit(self, lit: bool) -> Self {
+        Self { lit, ..self }
+    }
 }
 
 pub fn on_plate() -> Skin {
@@ -191,6 +202,8 @@ pub fn on_plate() -> Skin {
         text: theme::ink(),
         soft: theme::ink().opacity(0.28),
         accent: theme::ink(),
+        light: theme::glow(),
+        lit: true,
     }
 }
 
@@ -199,6 +212,8 @@ pub fn on_rack(accent: Hsla) -> Skin {
         text: theme::text(),
         soft: theme::line(),
         accent,
+        light: accent,
+        lit: true,
     }
 }
 
@@ -304,25 +319,6 @@ fn around(centre: Point<Pixels>, radius: f32, angle: f32) -> Point<Pixels> {
     )
 }
 
-fn arc(centre: Point<Pixels>, radius: f32, from: f32, to: f32, width: f32, colour: Hsla, window: &mut Window) {
-    if (to - from).abs() < 0.003 {
-        return;
-    }
-    let (from, to) = (from.min(to), from.max(to));
-    let mut path = PathBuilder::stroke(px(width));
-    path.move_to(around(centre, radius, angle(from)));
-    path.arc_to(
-        point(px(radius), px(radius)),
-        px(0.),
-        (to - from) * 270.0 > 180.0,
-        true,
-        around(centre, radius, angle(to)),
-    );
-    if let Ok(path) = path.build() {
-        window.paint_path(path, colour);
-    }
-}
-
 fn line(from: Point<Pixels>, to: Point<Pixels>, width: f32, colour: Hsla, window: &mut Window) {
     let mut path = PathBuilder::stroke(px(width));
     path.move_to(from);
@@ -339,64 +335,54 @@ fn disc(centre: Point<Pixels>, radius: f32) -> Bounds<Pixels> {
     )
 }
 
+/// Lights around the knob of a dial.
+const LIGHTS: usize = 31;
+
 /// `from` is where the lit arc starts: the left end, or the middle for a dial that goes both ways.
-fn paint_dial(area: Bounds<Pixels>, position: Option<f32>, from: f32, skin: Skin, window: &mut Window) {
+fn paint_dial(area: Bounds<Pixels>, position: f32, from: f32, skin: Skin, window: &mut Window) {
     let centre = area.center();
     let outer = f32::from(area.size.width) / 2.0;
-    let ring = outer - 3.0;
-    let body = outer - 9.0;
-    for tick in 0..=10 {
-        let at = angle(tick as f32 / 10.0);
-        let long = if tick % 5 == 0 { 0.0 } else { 1.5 };
-        line(
-            around(centre, outer - 5.5 + long, at),
-            around(centre, outer - 0.5, at),
-            1.2,
-            skin.soft,
-            window,
-        );
-    }
-    if let Some(position) = position {
-        arc(centre, ring, from, position, 3.5, skin.accent, window);
-    }
-    let bounds = disc(centre, body);
-    window.paint_drop_shadows(
-        bounds,
-        Corners::all(px(body)),
-        &[BoxShadow::new(px(0.), px(body * 0.16), gpui::black().opacity(0.45)).blur_radius(px(body * 0.3))],
-    );
-    let top = theme::mix(theme::knob(), theme::text(), 0.24);
+    // A black collar carries the lights.
     window.paint_quad(quad(
-        bounds,
-        px(body),
-        linear_gradient(180., linear_color_stop(top, 0.), linear_color_stop(theme::knob(), 0.8)),
-        px(1.),
-        gpui::black(),
-        BorderStyle::Solid,
-    ));
-    let cap = body * 0.72;
-    window.paint_quad(quad(
-        disc(centre, cap),
-        px(cap),
+        disc(centre, outer),
+        px(outer),
         linear_gradient(
             180.,
-            linear_color_stop(theme::knob(), 0.),
-            linear_color_stop(theme::mix(theme::knob(), theme::text(), 0.12), 1.),
+            linear_color_stop(theme::well(), 0.),
+            linear_color_stop(theme::mix(theme::knob(), theme::text(), 0.10), 1.),
         ),
-        px(0.),
-        gpui::transparent_black(),
+        px(1.),
+        theme::ink(),
         BorderStyle::Solid,
     ));
-    if let Some(position) = position {
-        let at = angle(position);
-        line(
-            around(centre, body * 0.38, at),
-            around(centre, body * 0.92, at),
-            (body * 0.13).max(2.2),
-            theme::text(),
-            window,
-        );
+    let width = (outer * 0.13).clamp(3.2, 6.0);
+    let ring = outer - width * 0.5 - 2.0;
+    let count = if outer < 28.0 { LIGHTS / 2 + 1 } else { LIGHTS };
+    let (low, high) = (from.min(position), from.max(position));
+    let step = 1.0 / (count - 1) as f32;
+    let strength = if skin.lit { 1.0 } else { 0.38 };
+    for i in 0..count {
+        let at = i as f32 * step;
+        // The light at the edge fades in, so a slow turn moves smoothly.
+        let on = ((high - at) / step + 1.0).clamp(0.0, 1.0) * ((at - low) / step + 1.0).clamp(0.0, 1.0);
+        let turn = angle(at);
+        let (inside, outside) = (around(centre, ring - width / 2.0, turn), around(centre, ring + width / 2.0, turn));
+        let thick = (outer * 0.052).clamp(1.5, 2.6);
+        line(inside, outside, thick, theme::mix(theme::well(), skin.light, 0.16 + 0.84 * on * strength), window);
+        if on > 0.0 && skin.lit {
+            line(inside, outside, thick * 2.6, skin.light.opacity(0.20 * on), window);
+        }
     }
+    let body = outer - width - 5.0;
+    material::knob(disc(centre, body * 1.5), window);
+    let at = angle(position);
+    line(
+        around(centre, body * 0.34, at),
+        around(centre, body * 0.90, at),
+        (body * 0.13).max(2.2),
+        theme::text(),
+        window,
+    );
 }
 
 /// A knob with its name and value under it. `value` is `None` when it has nothing to control.
@@ -409,7 +395,7 @@ pub fn dial(
 ) -> AnyElement {
     let spec = control.spec();
     // With nothing to control it rests at its default, dimmed.
-    let position = Some(spec.position(value.unwrap_or(spec.default)) as f32);
+    let position = spec.position(value.unwrap_or(spec.default)) as f32;
     let from = if spec.min == -spec.max { 0.5 } else { 0.0 };
     adjustable(control, value, 200.0, cx)
         .flex()
@@ -566,76 +552,104 @@ pub fn led_row(level: f32, held: f32) -> Div {
     )
 }
 
-/// How far a stage turns the sound down, in dB, on a needle meter.
-pub fn needle(reduction: f32) -> Div {
-    gauge(
-        [0.0f32, 3.0, 6.0, 10.0, 15.0, 20.0].map(|db| (db / 20.0, db >= 10.0)),
-        reduction / 20.0,
-        -50.0,
-        -80.0,
-    )
+/// How far a stage turns the sound down, in dB, on a needle meter. Dark without a reading.
+pub fn needle(reduction: Option<f32>) -> Div {
+    let marks = [(0.0, "0", false), (3.0, "3", false), (6.0, "6", false), (10.0, "10", true), (20.0, "20", true)];
+    // Small changes get most of the scale.
+    let place = |db: f32| (db.clamp(0.0, 20.0) / 20.0).powf(0.62);
+    gauge(marks.map(|(db, name, hot)| (place(db), name, hot)), reduction.map(place), -62.0, -56.0)
 }
 
 /// How far a stage turns the sound up or down, in dB, on a needle meter that rests in the middle.
-pub fn swing(change: f32) -> Div {
-    gauge([-12.0f32, -6.0, 0.0, 6.0, 12.0].map(|db| (0.5 + db / 24.0, false)), 0.5 + change / 24.0, -130.0, 80.0)
+pub fn swing(change: Option<f32>) -> Div {
+    let marks = [(-12.0, "-12", false), (-6.0, "-6", false), (0.0, "0", false), (6.0, "+6", false), (12.0, "+12", false)];
+    let place = |db: f32| 0.5 + db / 24.0;
+    gauge(marks.map(|(db, name, hot)| (place(db), name, hot)), change.map(place), -118.0, 56.0)
 }
+
+const GAUGE: (f32, f32) = (132.0, 70.0);
 
 /// Marks and the needle from 0 to 1 along an arc in degrees. A mark can be red.
-fn gauge<const N: usize>(marks: [(f32, bool); N], reading: f32, start: f32, sweep: f32) -> Div {
-    div().rounded_md().overflow_hidden().child(
-        canvas(|_, _, _| (), move |area, (), window, _| {
-            window.paint_quad(quad(
-                area,
-                px(6.),
-                linear_gradient(
-                    180.,
-                    linear_color_stop(gpui::rgb(0xfff3cf), 0.),
-                    linear_color_stop(gpui::rgb(0xf0cf86), 1.),
-                ),
-                px(2.),
-                theme::ink(),
-                BorderStyle::Solid,
-            ));
-            let pivot = point(area.center().x, area.bottom() + px(14.));
-            let reach = f32::from(area.size.height);
-            let at = |part: f32| (start + sweep * part.clamp(0.0, 1.0)) * PI / 180.0;
-            for (mark, hot) in marks {
-                line(
-                    around(pivot, reach - 6.0, at(mark)),
-                    around(pivot, reach + 1.0, at(mark)),
-                    1.6,
-                    if hot { theme::red() } else { theme::ink() },
-                    window,
-                );
-            }
-            line(
-                around(pivot, 17.0, at(reading)),
-                around(pivot, reach - 2.0, at(reading)),
-                1.8,
-                theme::ink(),
-                window,
-            );
-        })
-        .w(px(92.))
-        .h(px(46.)),
-    )
+fn gauge<const N: usize>(marks: [(f32, &'static str, bool); N], reading: Option<f32>, start: f32, sweep: f32) -> Div {
+    let turn = move |part: f32| (start + sweep * part.clamp(0.0, 1.0)) * PI / 180.0;
+    // Below the paper, so the needle swings along a shallow arc.
+    let (pivot, reach) = (GAUGE.1 + 26.0, 74.0);
+    let mut face = div()
+        .relative()
+        .flex_none()
+        .w(px(GAUGE.0))
+        .h(px(GAUGE.1))
+        .rounded_md()
+        .overflow_hidden()
+        .child(
+            canvas(|_, _, _| (), move |area, (), window, _| {
+                material::gauge(area, reading.is_some(), window);
+                let pivot = point(area.center().x, area.top() + px(pivot));
+                let ink = theme::ink().opacity(0.85);
+                let mut path = PathBuilder::stroke(px(1.4));
+                for i in 0..=24 {
+                    let to = around(pivot, reach - 8.0, turn(i as f32 / 24.0));
+                    if i == 0 { path.move_to(to) } else { path.line_to(to) }
+                }
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, ink);
+                }
+                for (mark, _, hot) in marks {
+                    line(
+                        around(pivot, reach - 8.0, turn(mark)),
+                        around(pivot, reach - 1.0, turn(mark)),
+                        1.8,
+                        if hot { theme::mix(theme::red(), theme::ink(), 0.25) } else { ink },
+                        window,
+                    );
+                }
+                let at = turn(reading.unwrap_or(if start > -90.0 { 0.0 } else { 0.5 }));
+                let needle = |by: f32, colour: Hsla, window: &mut Window| {
+                    let by = point(px(by), px(by));
+                    line(around(pivot, 20.0, at) + by, around(pivot, reach + 2.0, at) + by, 1.9, colour, window);
+                };
+                needle(2.5, theme::ink().opacity(0.22), window);
+                needle(0.0, theme::ink(), window);
+                window.paint_quad(quad(
+                    area,
+                    px(5.),
+                    gpui::transparent_black(),
+                    px(2.),
+                    theme::ink(),
+                    BorderStyle::Solid,
+                ));
+            })
+            .absolute()
+            .inset_0(),
+        );
+    for (mark, name, hot) in marks {
+        let at = around(point(px(GAUGE.0 / 2.0), px(pivot)), reach + 7.0, turn(mark));
+        face = face.child(
+            div()
+                .absolute()
+                .left(at.x - px(12.))
+                .top(at.y - px(7.))
+                .w(px(24.))
+                .text_center()
+                .font_family(theme::LABEL)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(px(11.5))
+                .line_height(px(13.))
+                .text_color(if hot { theme::mix(theme::red(), theme::ink(), 0.35) } else { theme::ink() })
+                .child(name),
+        );
+    }
+    face
 }
 
-/// A small lamp, glowing when lit.
+/// A small jewel lamp, glowing when lit.
 pub fn lamp(on: bool, colour: Hsla, diameter: f32) -> Div {
-    div()
-        .flex_none()
-        .size(px(diameter))
-        .rounded_full()
-        .border_1()
-        .border_color(theme::ink())
-        .bg(if on { colour } else { theme::mix(colour, theme::ink(), 0.75) })
-        .when(on, |s| {
-            s.shadow(vec![
-                BoxShadow::new(px(0.), px(0.), colour.opacity(0.75)).blur_radius(px(diameter)),
-            ])
+    div().flex_none().size(px(diameter)).child(
+        canvas(|_, _, _| (), move |area, (), window, _| {
+            material::lamp(disc(area.center(), diameter * 1.5), on, colour, window)
         })
+        .size_full(),
+    )
 }
 
 pub fn icon(name: &str, side: f32, colour: Hsla) -> Svg {
@@ -1042,6 +1056,8 @@ pub fn plate(colour: Hsla) -> Div {
         ])
         .child(
             canvas(|_, _, _| (), |area, (), window, _| {
+                material::sheen(area, px(6.), window);
+                material::grain(area, window);
                 let inset = px(11.);
                 for (i, centre) in [
                     point(area.left() + inset, area.top() + inset),
