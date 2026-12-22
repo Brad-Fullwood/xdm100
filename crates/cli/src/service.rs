@@ -44,6 +44,7 @@ struct Peer {
     /// Written by us and not yet taken by the client.
     unsent: Vec<u8>,
     meters: bool,
+    spectrum: bool,
 }
 
 struct ExportDone {
@@ -78,6 +79,8 @@ struct Service {
     apps_rx: Receiver<Result<Programs>>,
     /// Set while a client has meters on, so the refresh thread reads the list.
     apps_wanted: Arc<AtomicBool>,
+    /// A client shows the spectrum.
+    watching: bool,
 }
 
 pub fn run() -> Result<()> {
@@ -147,6 +150,7 @@ pub fn run() -> Result<()> {
         apps_tx,
         apps_rx,
         apps_wanted,
+        watching: false,
     };
 
     let mut next_slow = Instant::now();
@@ -168,6 +172,13 @@ pub fn run() -> Result<()> {
                 && let Some(audio) = &service.audio
             {
                 audio.mic_check(false);
+            }
+        }
+        let watching = service.peers.iter().any(|p| p.spectrum);
+        if watching != service.watching {
+            service.watching = watching;
+            if let Some(audio) = &service.audio {
+                audio.watch(watching);
             }
         }
         service.drain_apps();
@@ -455,6 +466,7 @@ impl Service {
                 pending: vec![],
                 unsent: vec![],
                 meters: false,
+                spectrum: false,
             });
         }
         Ok(())
@@ -624,7 +636,7 @@ impl Service {
             | Request::GetTranscript(_)
             | Request::SetCuts { .. }
             | Request::SaveTranscript { .. } => {}
-            Request::Get | Request::Meters(_) => {}
+            Request::Get | Request::Meters(_) | Request::Spectrum(_) => {}
         }
         self.sync_audio_state();
         self.state.error = self.error();
@@ -683,6 +695,7 @@ impl Peer {
             let line: Vec<u8> = self.pending.drain(..=end).collect();
             match serde_json::from_slice(&line) {
                 Ok(Request::Meters(on)) => self.meters = on,
+                Ok(Request::Spectrum(on)) => self.spectrum = on,
                 Ok(request) => requests.push(request),
                 Err(e) => {
                     eprintln!("bad request: {e}");

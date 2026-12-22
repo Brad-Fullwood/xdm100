@@ -28,6 +28,8 @@ pub enum Request {
     Mute(bool),
     /// Start or stop [`Event::Meters`] for this client.
     Meters(bool),
+    /// Have [`Meters::studio`] filled too, which keeps the mic open.
+    Spectrum(bool),
     /// Update and persist the virtual mixer configuration.
     SetMixer(Mixer),
     /// Update and persist the SMART pad assignments.
@@ -175,7 +177,7 @@ pub struct CheckState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Hears {
-    /// The XDM-100 itself, without voice pedals and pads.
+    /// The XDM-100, with studio sound and voice pedals when they are on.
     Xdm100,
     Mix(Mix),
     /// Another microphone, by its description.

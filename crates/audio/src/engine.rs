@@ -4,12 +4,13 @@ use crate::{
     dsp::{ChannelDsp, SAMPLE_RATE, db_to_lin},
     pads::PadEngine,
     recorder::Recorder,
+    studio::StudioChain,
     voice_fx::VoiceFxProcessor,
 };
 use std::collections::{BTreeMap, HashMap};
 use xdm100_core::{
     ipc::Meters,
-    mixer::{ActiveActions, Mix, Mixer, PadStatus, Source},
+    mixer::{ActiveActions, Mix, Mixer, PadStatus, Source, Voice},
     protocol::{Effect, Firmware},
     settings::Sound,
     studio::Studio,
@@ -25,6 +26,9 @@ pub struct MixEngine {
     pub xdm_sound: Sound,
     pub xdm_firmware: Option<Firmware>,
     pub studio: Studio,
+    /// Studio sound for the mixer and recordings. Programs that use the mic get theirs from
+    /// [`crate::filter`].
+    pub chain: StudioChain,
     pub pads: PadEngine,
     pub recorder: Recorder,
     /// Set while the mic check is on.
@@ -46,6 +50,7 @@ impl MixEngine {
             xdm_sound: Sound::default(),
             xdm_firmware: None,
             studio: Studio::default(),
+            chain: StudioChain::default(),
             pads: PadEngine::new(),
             recorder: Recorder::new(),
             check: None,
@@ -71,6 +76,11 @@ impl MixEngine {
         self.pads.active_actions()
     }
 
+    /// The voice pedals in use now: a held pad's, or the ones on the Mic page.
+    pub fn voice(&self) -> Voice {
+        self.pads.active_voice().unwrap_or_else(|| self.mixer.voice.clone())
+    }
+
     /// Process one block of `n_frames` across all configured channels and submixes.
     pub fn process(&mut self, n_frames: usize, inputs: &HashMap<Source, Vec<[f32; 2]>>) -> MixOutputs {
         let mut meters = Meters::default();
@@ -91,10 +101,7 @@ impl MixEngine {
         let (fade_gain, duck_gain, exclude_host_fade) = self.pads.render(&mut pad_buf, host_peak);
         let actions = self.pads.active_actions();
         let backchannel = self.pads.backchannel_sources();
-        let effective_voice = self
-            .pads
-            .active_voice()
-            .unwrap_or_else(|| self.mixer.voice.clone());
+        let effective_voice = self.voice();
 
         // 3. Process each channel buffer: gain, software DSP, Voice FX, track recording, channel meter.
         let mut processed: Vec<(usize, Vec<[f32; 2]>)> =
@@ -142,10 +149,16 @@ impl MixEngine {
                 _ => {}
             }
 
-            if ch.source == Source::Xdm100
-                && let Some(check) = &mut self.check
-            {
-                check.hear(&buf);
+            if ch.source == Source::Xdm100 {
+                if let Some(check) = &mut self.check {
+                    check.hear(&buf);
+                }
+                let mut mono: Vec<f32> = buf.iter().map(|f| (f[0] + f[1]) / 2.0).collect();
+                self.chain.process(&mut mono, &self.studio);
+                for (to, s) in buf.iter_mut().zip(mono) {
+                    *to = [s; 2];
+                }
+                meters.studio = self.chain.meters();
             }
 
             // Voice FX on microphone channels
@@ -257,7 +270,7 @@ impl MixEngine {
             if mix == Mix::Monitor {
                 self.recorder.mix_audition(&mut bus);
                 if let Some(check) = &mut self.check {
-                    check.play(&mut bus, &effective_voice);
+                    check.play(&mut bus, &self.studio, &effective_voice);
                 }
             }
             if mix == Mix::Recording && self.recorder.is_recording() {

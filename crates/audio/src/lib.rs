@@ -4,10 +4,12 @@ pub mod check;
 pub mod dsp;
 pub mod engine;
 pub mod export;
+pub mod filter;
 pub mod pads;
 pub mod pipewire_backend;
 pub mod recorder;
 mod ring;
+pub mod studio;
 pub mod voice_fx;
 
 #[cfg(test)]
@@ -147,6 +149,14 @@ mod tests {
         }
     }
 
+    /// The mic comes a little later than the rest, see `studio::DELAY`.
+    fn settle(engine: &mut MixEngine, inputs: &HashMap<Source, Vec<[f32; 2]>>) -> crate::engine::MixOutputs {
+        for _ in 0..8 {
+            engine.process(256, inputs);
+        }
+        engine.process(256, inputs)
+    }
+
     #[test]
     fn mixer_routing_echo_avoidance_solo_and_all_mixer_action_pads_work() {
         let mut mixer = Mixer::default();
@@ -258,7 +268,7 @@ mod tests {
         inputs.insert(Source::Virtual(Virtual::Music), sine(330.0, 0.3, 256));
 
         // 1. Default routing: Chat callers hear XDM-100 + Music, NOT themselves; Monitor hears Chat+Music, NOT XDM-100.
-        let out = engine.process(256, &inputs);
+        let out = settle(&mut engine, &inputs);
         assert!(rms(&out.mixes[&Mix::Stream]) > 0.2);
         assert!(rms(&out.mixes[&Mix::Chat]) > 0.15);
         assert!(rms(&out.mixes[&Mix::Monitor]) > 0.15);
@@ -267,7 +277,7 @@ mod tests {
         engine.pads.press(0);
         let mut silent_inputs = HashMap::new();
         silent_inputs.insert(Source::Xdm100, vec![[0.0; 2]; 256]);
-        let out_pad = engine.process(256, &silent_inputs);
+        let out_pad = settle(&mut engine, &silent_inputs);
         assert!(rms(&out_pad.mixes[&Mix::Stream]) > 0.2);
         engine.pads.press(0); // Toggle off
 
@@ -275,24 +285,24 @@ mod tests {
         let mut mic_only = HashMap::new();
         mic_only.insert(Source::Xdm100, sine(440.0, 0.3, 256));
         engine.pads.press(2);
-        let out_tt = engine.process(256, &mic_only);
+        let out_tt = settle(&mut engine, &mic_only);
         assert!(rms(&out_tt.mixes[&Mix::Stream]) > 0.15);
         assert!(rms(&out_tt.mixes[&Mix::Chat]) < 1e-4);
         engine.pads.press(2); // Toggle off
 
         // 4. Backchannel silences XDM-100 on Stream & Recording.
         engine.pads.press(4);
-        let out_bc = engine.process(256, &mic_only);
+        let out_bc = settle(&mut engine, &mic_only);
         assert!(rms(&out_bc.mixes[&Mix::Stream]) < 1e-4);
         assert!(rms(&out_bc.mixes[&Mix::Recording]) < 1e-4);
         engine.pads.press(4); // Toggle off
 
         // 5. Censor overrides mixes with 1 kHz bleep and stops on release.
         engine.pads.press(1);
-        let out_c = engine.process(256, &silent_inputs);
+        let out_c = settle(&mut engine, &silent_inputs);
         assert!(rms(&out_c.mixes[&Mix::Stream]) > 0.1);
         engine.pads.release(1);
-        let out_after = engine.process(256, &silent_inputs);
+        let out_after = settle(&mut engine, &silent_inputs);
         assert!(rms(&out_after.mixes[&Mix::Stream]) < 1e-4);
 
         // 6. Ducking lowers Music when host mic is speaking.
@@ -301,10 +311,10 @@ mod tests {
         duck_in.insert(Source::Xdm100, sine(440.0, 0.3, 256));
         duck_in.insert(Source::Virtual(Virtual::Music), sine(330.0, 0.4, 256));
         // Monitor only hears Music (mic is off in Monitor), so we directly observe Music ducking!
-        let before = rms(&engine.process(256, &duck_in).mixes[&Mix::Monitor]);
+        let before = rms(&settle(&mut engine, &duck_in).mixes[&Mix::Monitor]);
         let mut after = before;
         for _ in 0..30 {
-            after = rms(&engine.process(256, &duck_in).mixes[&Mix::Monitor]);
+            after = rms(&settle(&mut engine, &duck_in).mixes[&Mix::Monitor]);
         }
         assert!(after < before * 0.5, "expected ducking: before={before} after={after}");
 

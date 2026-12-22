@@ -49,6 +49,11 @@ impl Biquad {
         }
     }
 
+    /// `b0 b1 b2 a1 a2`. What it has heard stays, so this can follow a dial.
+    pub fn set_coefficients(&mut self, coefficients: [f64; 5]) {
+        [self.b0, self.b1, self.b2, self.a1, self.a2] = coefficients.map(|c| c as f32);
+    }
+
     pub fn set_highpass(&mut self, freq: f32, q: f32, sr: f32) {
         let freq = freq.clamp(10.0, sr * 0.45);
         let w0 = 2.0 * PI * freq / sr;

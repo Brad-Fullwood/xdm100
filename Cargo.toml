@@ -25,6 +25,10 @@ debug = "line-tables-only"
 opt-level = 1
 debug = false
 
+# Sound is worked on in real time.
+[profile.dev.package.xdm100-audio]
+opt-level = 1
+
 [profile.release]
 strip = true
 

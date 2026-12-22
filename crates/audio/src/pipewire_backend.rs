@@ -1,8 +1,8 @@
 //! Native Rust PipeWire backend (`libpipewire-0.3`): dynamically creates virtual UNIFY
 //! sinks and sources ONLY while the mixer is enabled, leaving the raw XDM-100 untouched.
-//! With the mixer off, the mic captures and the Monitor playback stream open only while a
-//! recording, an audition or a pad needs them, and close after `DEMAND_HOLD` of quiet.
-use crate::{check::MicCheck, dsp::SAMPLE_RATE, engine::MixEngine, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring};
+//! With the mixer off, the mic captures and the Monitor playback stream open only while something
+//! needs them, and close after `DEMAND_HOLD` of quiet.
+use crate::{check::MicCheck, dsp::SAMPLE_RATE, engine::MixEngine, filter::{FilterSound, LINK_GROUP, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring};
 use anyhow::{Context, Result};
 use pipewire::{
     self as pw,
@@ -40,6 +40,9 @@ const XDM_PREFIX: &str = "alsa_input.usb-R__DE_R__DE_XDM-100_";
 const XDM_HEADPHONES_PREFIX: &str = "alsa_output.usb-R__DE_R__DE_XDM-100_";
 /// How long the on-demand streams stay open after nothing needs them.
 const DEMAND_HOLD: Duration = Duration::from_secs(2);
+/// How long programs stay on the filter after studio sound is turned off. Moving them back makes a
+/// short gap, and somebody who compares the two turns it on again soon.
+const FILTER_HOLD: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default)]
 pub struct AudioSnapshot {
@@ -65,6 +68,8 @@ enum EngineCmd {
     },
     SetPads(Pads),
     SetStudio(Studio),
+    /// Somebody looks at the spectrum.
+    Watch(bool),
     PadPress(u8),
     PadRelease(u8),
     PadStopAll,
@@ -151,6 +156,10 @@ impl AudioHandle {
         let _ = self.tx.send(EngineCmd::SetStudio(studio));
     }
 
+    pub fn watch(&self, on: bool) {
+        let _ = self.tx.send(EngineCmd::Watch(on));
+    }
+
     fn load_sounds(&self, pads: Pads) {
         let sounds = self.sounds.clone();
         thread::spawn(move || sounds.load(&pads));
@@ -230,16 +239,36 @@ struct GraphState {
     /// PipeWire nodes by id.
     nodes: HashMap<u32, Device>,
     active_key: String,
-    /// Streams are open: the mixer's streams, or the on-demand streams while the mixer is off.
-    active: bool,
-    /// Something needs the mics or the speakers, whether or not the mixer is on.
-    demand_open: bool,
+    /// Something needs the mics while the mixer is off.
+    mics: Demand,
+    /// Something needs the speakers, whether or not the mixer is on.
+    speakers: Demand,
+    /// What programs that use the mic hear.
+    filter: Option<StudioFilter>,
+    filter_sound: Arc<Mutex<FilterSound>>,
+    filter_wanted: Demand,
 }
 
 impl GraphState {
-    /// Virtual devices exist. The on-demand streams do not count.
-    fn mixer_running(&self) -> bool {
-        self.active && self.engine.mixer.enabled
+    /// Streams are wanted: the mixer's, or the on-demand ones.
+    fn active(&self) -> bool {
+        self.engine.mixer.enabled || self.mics.open || self.speakers.open || self.engine.chain.watched
+    }
+
+    fn wants_input(&self, source: &Source) -> bool {
+        let mixer = self.engine.mixer.enabled;
+        match source {
+            Source::Pads => false,
+            Source::Virtual(_) => mixer,
+            Source::Mic(_) => mixer || self.mics.open,
+            Source::Xdm100 => mixer || self.mics.open || self.engine.chain.watched,
+        }
+    }
+
+    fn wants_output(&self, mix: Mix) -> bool {
+        let mixer = &self.engine.mixer;
+        let demanded = mix == Mix::Monitor && self.speakers.open;
+        mix != Mix::Recording && (demanded || (mixer.enabled && mixer.output(mix).enabled))
     }
 
     /// Close the streams that were tied to a device that is gone.
@@ -247,12 +276,13 @@ impl GraphState {
         let stays = |s: &ActiveStream| s.target.as_deref() != Some(name);
         self.inputs.retain(|_, s| stays(s));
         self.outputs.retain(|_, s| stays(s));
+        self.filter.take_if(|f| f.target == name);
     }
 
     /// A stream is wanted on this device, and there is none yet.
     fn wants_device(&self, name: &str) -> bool {
-        if !self.active {
-            return false;
+        if self.filter_wanted.open && self.filter.is_none() && name.starts_with(XDM_PREFIX) {
+            return true;
         }
         let mixer = &self.engine.mixer;
         let mic = mixer.channels.iter().any(|c| {
@@ -261,30 +291,38 @@ impl GraphState {
                 Source::Mic(node) => node == name,
                 _ => false,
             };
-            wanted && !self.inputs.contains_key(&c.source)
+            wanted && self.wants_input(&c.source) && !self.inputs.contains_key(&c.source)
         });
         let speakers = Mix::ALL.into_iter().any(|m| {
             let wanted = match &mixer.output(m).device {
                 Some(device) => device == name,
                 None => m == Mix::Headphones1 && name.starts_with(XDM_HEADPHONES_PREFIX),
             };
-            wanted && self.outputs.get(&m).is_none_or(|s| s.target.as_deref() != Some(name))
+            wanted && self.wants_output(m) && self.outputs.get(&m).is_none_or(|s| s.target.as_deref() != Some(name))
         });
         mic || speakers
     }
 }
 
-/// Decides whether the on-demand streams stay open. They open while something is busy, stay
-/// open until `DEMAND_HOLD` after the last busy tick, and stay closed otherwise.
-fn demand_stays_open(busy: bool, open: bool, idle_since: Option<Instant>, now: Instant) -> (bool, Option<Instant>) {
-    if busy {
-        return (true, None);
+/// Something that opens at once when it is needed, and closes some time after the last need.
+#[derive(Default)]
+struct Demand {
+    open: bool,
+    idle_since: Option<Instant>,
+}
+
+impl Demand {
+    /// True when it has opened or closed.
+    fn update(&mut self, busy: bool, hold: Duration, now: Instant) -> bool {
+        let was = self.open;
+        if busy {
+            (self.open, self.idle_since) = (true, None);
+        } else if self.open {
+            let since = *self.idle_since.get_or_insert(now);
+            self.open = now.duration_since(since) < hold;
+        }
+        self.open != was
     }
-    if !open {
-        return (false, None);
-    }
-    let since = idle_since.unwrap_or(now);
-    (now.duration_since(since) < DEMAND_HOLD, Some(since))
 }
 
 pub(crate) fn audio_format_pod(channels: u32) -> Vec<u8> {
@@ -434,18 +472,10 @@ fn spawn_output_stream(
     })
 }
 
-fn topology_key(mixer: &Mixer, demand: bool) -> String {
+/// The mixer's streams are made again when this changes.
+fn topology_key(mixer: &Mixer) -> String {
     if !mixer.enabled {
-        if !demand {
-            return "disabled".into();
-        }
-        let mics: Vec<String> = mixer
-            .channels
-            .iter()
-            .filter(|c| c.source.is_mic())
-            .map(|c| c.source.key())
-            .collect();
-        return format!("demand|{}", mics.join(","));
+        return "off".into();
     }
     let chs: Vec<String> = mixer.channels.iter().map(|c| c.source.key()).collect();
     let outs: Vec<String> = Mix::ALL
@@ -464,30 +494,23 @@ fn topology_key(mixer: &Mixer, demand: bool) -> String {
     )
 }
 
-fn rebuild_streams(core: &pw::core::CoreRc, state: &mut GraphState) -> Result<()> {
-    let key = topology_key(&state.engine.mixer, state.demand_open);
+/// Bring the streams in line with what is wanted now. Those that stay are not interrupted.
+fn update_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
+    let key = topology_key(&state.engine.mixer);
+    let (mut inputs, mut outputs) = (std::mem::take(&mut state.inputs), std::mem::take(&mut state.outputs));
     if key == state.active_key {
-        return Ok(());
+        let sources: Vec<&Source> = state.engine.mixer.channels.iter().map(|c| &c.source).collect();
+        inputs.retain(|source, _| sources.contains(&source) && state.wants_input(source));
+        outputs.retain(|mix, _| state.wants_output(*mix));
+        (state.inputs, state.outputs) = (inputs, outputs);
     }
-    state.inputs.clear();
-    state.outputs.clear();
     state.active_key = key;
-
-    // Mixer off: only the mic captures and the Monitor playback, and only while demanded.
-    let on_demand = !state.engine.mixer.enabled;
-    if on_demand && !state.demand_open {
-        state.active = false;
-        return Ok(());
-    }
-    state.active = true;
     fill_streams(core, state);
-    Ok(())
 }
 
 /// Make the streams that are wanted and missing. A mic that is not connected gets its stream when
 /// it appears, see `wants_device`.
 fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
-    let on_demand = !state.engine.mixer.enabled;
     // Never ask another program such as `pw-dump` here. PipeWire makes it wait for this thread,
     // and every program that connects to PipeWire then hangs.
     let named = |prefix: &str| {
@@ -502,9 +525,20 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
         "256/48000"
     };
 
+    if !state.filter_wanted.open {
+        state.filter = None;
+    } else if state.filter.is_none()
+        && let Some((target, _)) = &xdm_in
+    {
+        match StudioFilter::open(core, target, state.filter_sound.clone()) {
+            Ok(filter) => state.filter = Some(filter),
+            Err(e) => eprintln!("failed to start studio sound: {e:#}"),
+        }
+    }
+
     // 1. Input streams: Virtual sinks (Audio/Sink) + Hardware mic captures
     for ch in &state.engine.mixer.channels {
-        if state.inputs.contains_key(&ch.source) || (on_demand && !ch.source.is_mic()) {
+        if state.inputs.contains_key(&ch.source) || !state.wants_input(&ch.source) {
             continue;
         }
         match &ch.source {
@@ -539,7 +573,7 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
                         "application.name" => "XDM-100",
                         "audio.position" => if mono { "MONO" } else { "FL,FR" },
                         "target.object" => target.as_str(),
-                        "node.link-group" => "xdm100.unify",
+                        "node.link-group" => LINK_GROUP,
                         "node.dont-reconnect" => "true",
                         "node.dont-move" => "true",
                         "node.latency" => latency,
@@ -550,8 +584,6 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
                     }
                         Err(e) => eprintln!("failed to create XDM-100 capture stream ({target}): {e:#}"),
                     }
-                } else {
-                    eprintln!("XDM-100 PipeWire source not found (prefix {XDM_PREFIX})");
                 }
             }
             Source::Mic(node) => {
@@ -569,7 +601,7 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
                     "application.name" => "XDM-100",
                     "audio.position" => if mono { "MONO" } else { "FL,FR" },
                     "target.object" => node.as_str(),
-                    "node.link-group" => "xdm100.unify",
+                    "node.link-group" => LINK_GROUP,
                     "node.dont-reconnect" => "true",
                     "node.dont-move" => "true",
                     "node.latency" => latency,
@@ -587,10 +619,7 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
     // 2. Output streams: Virtual capture sources (Stream, Chat) + Playback mixes (Monitor, Headphones 1..4)
     for mix in Mix::ALL {
         let out_cfg = state.engine.mixer.output(mix);
-        if mix == Mix::Recording || (on_demand && mix != Mix::Monitor) || (!on_demand && !out_cfg.enabled && !(mix == Mix::Monitor && state.demand_open)) {
-            continue;
-        }
-        if state.outputs.contains_key(&mix) {
+        if state.outputs.contains_key(&mix) || !state.wants_output(mix) {
             continue;
         }
         if let (Some(pw_name), Some(pw_desc)) = (mix.pipewire_name(), mix.pipewire_description()) {
@@ -624,7 +653,7 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
                 "node.name" => pw_name.as_str(),
                 "node.description" => desc.as_str(),
                 "application.name" => "XDM-100",
-                "node.link-group" => "xdm100.unify",
+                "node.link-group" => LINK_GROUP,
                 "node.latency" => latency,
             };
             if let Some(ref dev) = target {
@@ -674,8 +703,11 @@ fn run_pipewire_loop(
         outputs: HashMap::new(),
         nodes: HashMap::new(),
         active_key: String::new(),
-        active: false,
-        demand_open: false,
+        mics: Demand::default(),
+        speakers: Demand::default(),
+        filter: None,
+        filter_sound: Arc::default(),
+        filter_wanted: Demand::default(),
     }));
 
     // Follow devices that are unplugged and plugged in again.
@@ -743,12 +775,9 @@ fn run_pipewire_loop(
         .done({
             let state = state.clone();
             let core = core.clone();
-            let snapshot = snapshot.clone();
             move |_, seq| {
-                if seq == listed
-                    && let Err(e) = rebuild_streams(&core, &mut state.borrow_mut())
-                {
-                    snapshot.lock().unwrap().error = Some(format!("{e:#}"));
+                if seq == listed {
+                    update_streams(&core, &mut state.borrow_mut());
                 }
             }
         })
@@ -766,15 +795,17 @@ fn run_pipewire_loop(
             match cmd {
                 EngineCmd::SetMixer(m) => {
                     st.engine.set_mixer(m);
-                    if let Err(e) = rebuild_streams(&core, &mut st) {
-                        err = Some(format!("{e:#}"));
-                    }
+                    update_streams(&core, &mut st);
                 }
                 EngineCmd::SetHardware { firmware, sound } => {
                     st.engine.set_xdm_hardware(firmware, sound)
                 }
                 EngineCmd::SetPads(pads) => st.engine.pads.set_pads(pads),
                 EngineCmd::SetStudio(studio) => st.engine.studio = studio,
+                EngineCmd::Watch(on) => {
+                    st.engine.chain.watched = on;
+                    update_streams(&core, &mut st);
+                }
                 EngineCmd::PadPress(id) => st.engine.pads.press(id),
                 EngineCmd::PadRelease(id) => st.engine.pads.release(id),
                 EngineCmd::PadStopAll => st.engine.pads.stop_all(),
@@ -814,6 +845,7 @@ fn run_pipewire_loop(
                     let _ = st.engine.recorder.stop(auto_level);
                     st.inputs.clear();
                     st.outputs.clear();
+                    st.filter = None;
                     if let Some(loop_ref) = ml.upgrade() {
                         loop_ref.quit();
                     }
@@ -821,7 +853,7 @@ fn run_pipewire_loop(
                 }
             }
             let mut snap = snapshot.lock().unwrap();
-            snap.running = st.mixer_running();
+            snap.running = st.engine.mixer.enabled;
             snap.analysis_generation = crate::recorder::analysis_generation();
             snap.pad_status = st.engine.pad_status();
             snap.actions = st.engine.active_actions();
@@ -840,31 +872,28 @@ fn run_pipewire_loop(
         let core = core.clone();
         let snapshot = snapshot.clone();
         let tick_count = std::cell::Cell::new(0u32);
-        let idle_since = std::cell::Cell::new(None::<Instant>);
         move |_| {
             let mut st = state.borrow_mut();
-            let plays = st.engine.recorder.is_auditioning() || st.engine.check.is_some();
-            let busy = plays
-                || (!st.engine.mixer.enabled
-                    && (st.engine.recorder.is_recording() || st.engine.pads.is_busy()));
-            let (open, since) =
-                demand_stays_open(busy, st.demand_open, idle_since.get(), Instant::now());
-            idle_since.set(since);
-            if open != st.demand_open {
-                st.demand_open = open;
-                if let Err(e) = rebuild_streams(&core, &mut st) {
-                    snapshot.lock().unwrap().error = Some(format!("{e:#}"));
-                }
-                // The mixer keeps its devices, and only the Speakers mix comes and goes.
-                if st.engine.mixer.enabled && !st.engine.mixer.output(Mix::Monitor).enabled {
-                    if open {
-                        fill_streams(&core, &mut st);
-                    } else {
-                        st.outputs.remove(&Mix::Monitor);
-                    }
+            let now = Instant::now();
+            let sound = FilterSound { studio: st.engine.studio.clone(), voice: st.engine.voice() };
+            let engine = &st.engine;
+            let checks = engine.check.is_some();
+            let pads = !engine.mixer.enabled && engine.pads.is_busy();
+            let records = !engine.mixer.enabled && engine.recorder.is_recording();
+            let plays = engine.recorder.is_auditioning();
+            let mut changed = st.mics.update(checks || pads || records, DEMAND_HOLD, now);
+            changed |= st.speakers.update(checks || pads || plays, DEMAND_HOLD, now);
+            changed |= st.filter_wanted.update(sound.is_active(), FILTER_HOLD, now);
+            {
+                let mut shared = st.filter_sound.lock().unwrap();
+                if *shared != sound {
+                    *shared = sound;
                 }
             }
-            if !st.active {
+            if changed {
+                update_streams(&core, &mut st);
+            }
+            if !st.active() {
                 let mut snap = snapshot.lock().unwrap();
                 snap.running = false;
                 return;
@@ -889,7 +918,7 @@ fn run_pipewire_loop(
             if next.is_multiple_of(6)
                 && let Ok(mut snap) = snapshot.try_lock()
             {
-                snap.running = st.mixer_running();
+                snap.running = st.engine.mixer.enabled;
                 snap.meters = out.meters;
                 snap.analysis_generation = crate::recorder::analysis_generation();
                 snap.pad_status = st.engine.pad_status();
@@ -953,21 +982,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn on_demand_streams_open_when_busy_and_close_after_the_hold() {
-        let t0 = Instant::now();
-        // Busy opens them.
-        assert_eq!(demand_stays_open(true, false, None, t0), (true, None));
-        // Idle while open starts the hold timer and keeps them open.
-        let (open, since) = demand_stays_open(false, true, None, t0);
-        assert_eq!((open, since), (true, Some(t0)));
-        let (open, _) = demand_stays_open(false, true, since, t0 + Duration::from_millis(1999));
-        assert!(open);
-        // The hold has run out, so they close.
-        let (open, since) = demand_stays_open(false, true, since, t0 + DEMAND_HOLD);
-        assert_eq!((open, since), (false, Some(t0)));
-        // Idle while closed stays closed with no timer running.
-        assert_eq!(demand_stays_open(false, false, None, t0), (false, None));
-        // Busy again clears the idle timer.
-        assert_eq!(demand_stays_open(true, true, Some(t0), t0 + Duration::from_secs(1)), (true, None));
+    fn a_demand_opens_at_once_and_closes_after_the_hold() {
+        let start = Instant::now();
+        let after = |millis| start + Duration::from_millis(millis);
+        let mut demand = Demand::default();
+        assert!(!demand.update(false, DEMAND_HOLD, start));
+        assert!(demand.update(true, DEMAND_HOLD, start) && demand.open);
+        assert!(!demand.update(false, DEMAND_HOLD, start));
+        assert!(!demand.update(false, DEMAND_HOLD, after(1999)));
+        // A new need starts the time again.
+        assert!(!demand.update(true, DEMAND_HOLD, after(1999)));
+        assert!(!demand.update(false, DEMAND_HOLD, after(3000)));
+        assert!(!demand.update(false, DEMAND_HOLD, after(4999)) && demand.open);
+        assert!(demand.update(false, DEMAND_HOLD, after(5000)) && !demand.open);
     }
 }

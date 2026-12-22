@@ -39,6 +39,49 @@ pub struct Band {
     pub q: f64,
 }
 
+impl Band {
+    /// Filter coefficients `b0 b1 b2 a1 a2`, from Robert Bristow-Johnson's Audio EQ Cookbook.
+    pub fn coefficients(&self, rate: f64) -> [f64; 5] {
+        let a = 10f64.powf(self.gain / 40.0);
+        let (sin, cos) = (std::f64::consts::TAU * self.freq / rate).sin_cos();
+        let alpha = sin / (2.0 * self.q);
+        // The high shelf is the low one with the spectrum turned around.
+        let (cos, turn) = if self.shape == Shape::HighShelf { (-cos, -1.0) } else { (cos, 1.0) };
+        let (b, a) = if self.shape == Shape::Bell {
+            (
+                [1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a],
+                [1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a],
+            )
+        } else {
+            let (up, down, root) = (a + 1.0, a - 1.0, 2.0 * a.sqrt() * alpha);
+            (
+                [
+                    a * (up - down * cos + root),
+                    turn * 2.0 * a * (down - up * cos),
+                    a * (up - down * cos - root),
+                ],
+                [
+                    up + down * cos + root,
+                    turn * -2.0 * (down + up * cos),
+                    up + down * cos - root,
+                ],
+            )
+        };
+        [b[0] / a[0], b[1] / a[0], b[2] / a[0], a[1] / a[0], a[2] / a[0]]
+    }
+
+    /// How much it changes this frequency, in dB.
+    pub fn gain_at(&self, freq: f64, rate: f64) -> f64 {
+        let [b0, b1, b2, a1, a2] = self.coefficients(rate);
+        let (sin, cos) = (std::f64::consts::TAU * freq / rate).sin_cos();
+        let (sin2, cos2) = (2.0 * sin * cos, 2.0 * cos * cos - 1.0);
+        let power = |c0: f64, c1: f64, c2: f64| {
+            (c0 + c1 * cos + c2 * cos2).powi(2) + (c1 * sin + c2 * sin2).powi(2)
+        };
+        10.0 * (power(b0, b1, b2) / power(1.0, a1, a2)).log10()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Eq {
@@ -114,8 +157,13 @@ impl Studio {
     }
 }
 
-/// Points of [`Spectrum`], evenly spread by ratio from [`EQ_FREQ`]'s lowest to its highest.
+/// Points of a spectrum, evenly spread by ratio from [`EQ_FREQ`]'s lowest to its highest.
 pub const SPECTRUM: usize = 96;
+
+/// The frequency of a point.
+pub fn spectrum_freq(point: usize) -> f64 {
+    EQ_FREQ.min * (EQ_FREQ.max / EQ_FREQ.min).powf(point as f64 / (SPECTRUM - 1) as f64)
+}
 
 /// Levels in dB below full scale, for drawing.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -193,6 +241,19 @@ mod tests {
         let studio: Studio = serde_json::from_str("{}").unwrap();
         assert_eq!(studio, Studio::default());
         assert!(!studio.is_active());
+    }
+
+    #[test]
+    fn bands_change_the_sound_where_they_should() {
+        let band = |shape, freq| Band { shape, freq, gain: 6.0, q: 0.9 };
+        for (band, at, far) in [
+            (band(Shape::LowShelf, 200.0), 30.0, 5000.0),
+            (band(Shape::Bell, 1000.0), 1000.0, 50.0),
+            (band(Shape::HighShelf, 4000.0), 20_000.0, 200.0),
+        ] {
+            assert!((band.gain_at(at, 48_000.0) - 6.0).abs() < 0.3, "{band:?}");
+            assert!(band.gain_at(far, 48_000.0).abs() < 0.3, "{band:?}");
+        }
     }
 
     #[test]

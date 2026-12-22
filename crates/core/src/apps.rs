@@ -8,6 +8,9 @@ use crate::{
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// The studio sound that takes the place of the mic, see `docs/audio.md`.
+pub const STUDIO_NODE: &str = "unify_studio";
+
 /// The nodes and links of a `pw-dump` dump.
 struct Graph<'a> {
     /// Node id and properties.
@@ -88,7 +91,7 @@ pub fn parse_programs(dump: &str) -> serde_json::Result<(Vec<AppStream>, Vec<Lis
                 return None;
             }
             let source = node_name(from);
-            let hears = if source.starts_with(gain::NODE) {
+            let hears = if source.starts_with(gain::NODE) || source == STUDIO_NODE {
                 Hears::Xdm100
             } else if let Some(mix) = Mix::ALL.into_iter().find(|m| m.pipewire_name() == Some(source)) {
                 Hears::Mix(mix)
@@ -179,14 +182,16 @@ mod tests {
             node(1, "Audio/Source", &mic, ""),
             node(2, "Audio/Source", "unify_chat_mic", "XDM-100"),
             node(3, "Audio/Source", "webcam", ""),
+            node(5, "Audio/Source/Internal", STUDIO_NODE, "XDM-100"),
             node(4, "Audio/Sink", "speakers", ""),
             node(10, input, "Brave input", "Brave input"),
             node(11, input, "teams", "Teams"),
             node(12, input, "obs", "OBS"),
             node(13, input, "visualiser", "Cava"),
             node(14, input, "unify_capture_xdm100", "XDM-100"),
+            node(16, input, "zoom", "Zoom"),
             node(15, input, "idle", "Not connected"),
-            link(1, 10), link(2, 11), link(3, 12), link(4, 13), link(1, 14),
+            link(1, 10), link(2, 11), link(3, 12), link(4, 13), link(1, 14), link(5, 16),
         ]);
         let (_, listeners) = parse_programs(&dump.to_string()).unwrap();
         let listener = |id, name: &str, hears| Listener { id, name: name.into(), hears };
@@ -194,6 +199,7 @@ mod tests {
             listener(10, "Brave", Hears::Xdm100),
             listener(12, "OBS", Hears::Other("About webcam".into())),
             listener(11, "Teams", Hears::Mix(Mix::Chat)),
+            listener(16, "Zoom", Hears::Xdm100),
         ]);
     }
 }

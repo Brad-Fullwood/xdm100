@@ -1,17 +1,19 @@
 //! Mic check: say something, stop, and hear it back. Then it listens again, so both hands stay
 //! free for the dials.
 //!
-//! The take is kept as it came from the mic. The voice pedals are applied while it plays, so a
-//! pedal that is changed during playback is heard at once. What runs inside the mic is already in
-//! the take and needs new words.
+//! The take is kept as it came from the mic. Studio sound and the voice pedals are applied while it
+//! plays, so a change during playback is heard at once. What runs inside the mic is already in the
+//! take and needs new words.
 use crate::{
     dsp::{SAMPLE_RATE, db_to_lin},
+    studio::StudioChain,
     voice_fx::VoiceFxProcessor,
 };
 use std::collections::VecDeque;
 use xdm100_core::{
     ipc::{CheckPhase, CheckState},
     mixer::Voice,
+    studio::Studio,
 };
 
 type Frame = [f32; 2];
@@ -48,6 +50,7 @@ pub struct MicCheck {
     peak: f32,
     level_db: Option<f32>,
     gain_db: f32,
+    studio: StudioChain,
     voice: VoiceFxProcessor,
 }
 
@@ -65,6 +68,7 @@ impl Default for MicCheck {
             peak: 0.0,
             level_db: None,
             gain_db: 0.0,
+            studio: StudioChain::default(),
             voice: VoiceFxProcessor::new(SAMPLE_RATE),
         }
     }
@@ -165,21 +169,23 @@ impl MicCheck {
     }
 
     /// Add the take to what the speakers play.
-    pub fn play(&mut self, out: &mut [Frame], pedals: &Voice) {
+    pub fn play(&mut self, out: &mut [Frame], studio: &Studio, pedals: &Voice) {
         if self.phase != CheckPhase::Playing {
             return;
         }
-        let mut block = vec![[0.0; 2]; out.len()];
-        for (to, from) in block.iter_mut().zip(self.take.iter().skip(self.pos)) {
-            *to = *from;
+        let gain = db_to_lin(self.gain_db);
+        let mut mono = vec![0.0; out.len()];
+        for (to, from) in mono.iter_mut().zip(self.take.iter().skip(self.pos)) {
+            *to = (from[0] + from[1]) / 2.0 * gain;
         }
+        self.studio.process(&mut mono, studio);
+        let mut block: Vec<Frame> = mono.iter().map(|s| [*s; 2]).collect();
         if pedals.is_active() {
             self.voice.process(&mut block, pedals);
         }
-        let gain = db_to_lin(self.gain_db);
         for (to, from) in out.iter_mut().zip(&block) {
             for c in 0..2 {
-                to[c] = (to[c] + from[c] * gain).clamp(-1.0, 1.0);
+                to[c] = (to[c] + from[c]).clamp(-1.0, 1.0);
             }
         }
         self.pos += out.len();
@@ -205,7 +211,7 @@ mod tests {
             });
             check.hear(&block);
             let mut out = [[0.0; 2]; BLOCK];
-            check.play(&mut out, &Voice::default());
+            check.play(&mut out, &Studio::default(), &Voice::default());
             played.extend(out);
         }
         played
