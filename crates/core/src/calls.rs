@@ -39,8 +39,14 @@ impl Default for CallSettings {
 
 impl CallSettings {
     pub fn is_call_app(&self, program: &str) -> bool {
+        self.call_app(program).is_some()
+    }
+
+    /// The entry of [`Self::apps`] this program goes by.
+    pub fn call_app(&self, program: &str) -> Option<&str> {
         let program = program.to_lowercase();
-        self.apps.iter().any(|app| !app.is_empty() && program.contains(&app.to_lowercase()))
+        let known = |app: &&String| !app.is_empty() && program.contains(&app.to_lowercase());
+        self.apps.iter().find(known).map(String::as_str)
     }
 }
 
@@ -66,6 +72,103 @@ impl Talk {
     pub fn your_share(&self) -> Option<f64> {
         let all = self.you_secs + self.them_secs;
         (all >= 5.0).then(|| self.you_secs / all)
+    }
+}
+
+/// Seconds in one step of a [`TalkLog`].
+pub const SLOT: f64 = 0.1;
+/// Slots of silence that end your turn.
+const PAUSE: u64 = 30;
+/// Slots of only them talking that end your turn. A short "yes" does not.
+const THEIR_TURN: u32 = 15;
+
+/// Adds up who talks, one [`SLOT`] at a time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TalkLog {
+    slots: u64,
+    you: u64,
+    them: u64,
+    both: u64,
+    longest: u64,
+    /// Slots in each of `parts`.
+    part: u64,
+    parts: Vec<[u32; 2]>,
+    /// First slot of your turn, and the one after your last word in it.
+    turn: Option<[u64; 2]>,
+    their_run: u32,
+}
+
+impl Default for TalkLog {
+    fn default() -> Self {
+        Self {
+            slots: 0,
+            you: 0,
+            them: 0,
+            both: 0,
+            longest: 0,
+            part: 10,
+            parts: vec![],
+            turn: None,
+            their_run: 0,
+        }
+    }
+}
+
+impl TalkLog {
+    pub fn add(&mut self, you: bool, them: bool) {
+        if self.slots.is_multiple_of(self.part) {
+            if self.parts.len() == LANE {
+                self.part *= 2;
+                self.parts = self.parts.chunks(2).map(|p| [p[0][0] + p[1][0], p[0][1] + p[1][1]]).collect();
+            }
+            self.parts.push([0; 2]);
+        }
+        let part = self.parts.last_mut().expect("a part was added");
+        part[0] += u32::from(you);
+        part[1] += u32::from(them);
+        self.you += u64::from(you);
+        self.them += u64::from(them);
+        self.both += u64::from(you && them);
+        self.slots += 1;
+        if you {
+            let start = self.turn.map_or(self.slots - 1, |t| t[0]);
+            self.turn = Some([start, self.slots]);
+            self.longest = self.longest.max(self.slots - start);
+            self.their_run = 0;
+        } else if let Some([_, end]) = self.turn {
+            self.their_run += u32::from(them);
+            if self.slots - end >= PAUSE || self.their_run >= THEIR_TURN {
+                self.turn = None;
+                self.their_run = 0;
+            }
+        }
+    }
+
+    pub fn secs(&self) -> f64 {
+        self.slots as f64 * SLOT
+    }
+
+    /// How long you have been talking without a break. 0 when it is not your turn.
+    pub fn turn_secs(&self) -> f64 {
+        self.turn.map_or(0.0, |[start, end]| (end - start) as f64 * SLOT)
+    }
+
+    pub fn talk(&self) -> Talk {
+        let secs = |slots: u64| slots as f64 * SLOT;
+        let filled = |i: usize| (self.slots - i as u64 * self.part).min(self.part);
+        Talk {
+            you_secs: secs(self.you),
+            them_secs: secs(self.them),
+            both_secs: secs(self.both),
+            longest_you_secs: secs(self.longest),
+            lane: self
+                .parts
+                .iter()
+                .enumerate()
+                .map(|(i, part)| part.map(|n| (u64::from(n) * 100 / filled(i)) as u8))
+                .collect(),
+        }
     }
 }
 
@@ -122,5 +225,40 @@ mod tests {
         assert_eq!(talk.your_share(), None);
         talk.them_secs = 9.0;
         assert_eq!(talk.your_share(), Some(0.25));
+    }
+
+    fn log(turns: &[(u32, bool, bool)]) -> TalkLog {
+        let mut log = TalkLog::default();
+        for (slots, you, them) in turns {
+            (0..*slots).for_each(|_| log.add(*you, *them));
+        }
+        log
+    }
+
+    #[test]
+    fn a_long_call_keeps_its_shape_in_a_short_lane() {
+        // You talk in the first half, they in the second, for two hours.
+        let log = log(&[(36_000, true, false), (36_000, false, true)]);
+        let talk = log.talk();
+        assert_eq!(log.secs().round(), 7200.0);
+        assert!(talk.lane.len() <= LANE && talk.lane.len() > LANE / 2);
+        assert_eq!((talk.lane[0], *talk.lane.last().unwrap()), ([100, 0], [0, 100]));
+        assert!((talk.you_secs - 3600.0).abs() < 0.01 && (talk.them_secs - 3600.0).abs() < 0.01);
+        assert!((talk.longest_you_secs - 3600.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_turn_goes_on_through_a_breath_and_a_yes_but_not_through_an_answer() {
+        assert_eq!(log(&[(100, true, false), (20, false, false), (100, true, false)]).turn_secs(), 22.0);
+        assert_eq!(log(&[(100, true, false), (8, false, true), (100, true, false)]).turn_secs(), 20.8);
+        assert_eq!(log(&[(100, true, false), (30, false, false)]).turn_secs(), 0.0);
+        let answered = log(&[(100, true, false), (15, false, true), (50, true, false)]);
+        assert_eq!((answered.turn_secs(), answered.talk().longest_you_secs), (5.0, 10.0));
+    }
+
+    #[test]
+    fn talking_at_once_counts_for_both() {
+        let talk = log(&[(50, true, false), (10, true, true), (40, false, true)]).talk();
+        assert_eq!((talk.you_secs, talk.them_secs, talk.both_secs), (6.0, 5.0, 1.0));
     }
 }

@@ -1,4 +1,5 @@
 //! One daemon owns the XDM-100 HID interface, PipeWire virtual mixer, SMART Pads and recorder.
+use crate::calls::{self, Before, Do, Muted, News};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
@@ -22,7 +23,7 @@ use xdm100_core::{
     device::Mic,
     gain,
     ipc::{self, AppStream, Event, Listener, MicState, Request, State},
-    mixer::{Mix, Virtual},
+    mixer::{Mix, Source, Virtual},
     protocol::{self, Command, DeviceParam, Effect, Refused, Stage},
     recording,
     settings::{self, ButtonMode, Settings},
@@ -78,6 +79,11 @@ struct Service {
     apps_rx: Receiver<Result<Programs>>,
     /// Set while a client has meters on, so the refresh thread reads the list.
     apps_wanted: Arc<AtomicBool>,
+    calls: Option<(Sender<Do>, Receiver<News>)>,
+    /// What the calls thread knows about it.
+    muted: Muted,
+    /// The recording of the call going on. It is listed when it is finished.
+    call_recording: Option<PathBuf>,
 }
 
 pub fn run() -> Result<()> {
@@ -120,6 +126,11 @@ pub fn run() -> Result<()> {
         });
     }
 
+    let (calls_thread, calls_error) = match calls::start(calls.clone()) {
+        Ok(started) => (Some(started), None),
+        Err(e) => (None, Some(format!("calls: {e:#}"))),
+    };
+
     let mut service = Service {
         mic: None,
         audio,
@@ -135,7 +146,7 @@ pub fn run() -> Result<()> {
             ..State::default()
         },
         mic_error: None,
-        request_error: None,
+        request_error: calls_error,
         audio_error: audio_err,
         peers: vec![],
         heartbeat_next: false,
@@ -147,6 +158,9 @@ pub fn run() -> Result<()> {
         apps_tx,
         apps_rx,
         apps_wanted,
+        calls: calls_thread,
+        muted: Muted::default(),
+        call_recording: None,
     };
 
     let mut next_slow = Instant::now();
@@ -157,6 +171,7 @@ pub fn run() -> Result<()> {
             next_slow = now + SLOW;
         }
         service.drain_exports();
+        service.drain_calls();
         let metering = service.peers.iter().any(|p| p.meters);
         service.apps_wanted.store(metering, Ordering::Relaxed);
         if metering {
@@ -218,7 +233,8 @@ impl Service {
     /// Sends the recordings list to every client. Recordings without loudness or peaks get
     /// them computed in the background, and the list goes out again when they are saved.
     fn send_recordings(&mut self) {
-        let list = recording::list_recordings().unwrap_or_default();
+        let mut list = recording::list_recordings().unwrap_or_default();
+        list.retain(|r| Some(&r.dir) != self.call_recording.as_ref());
         xdm100_audio::recorder::backfill_analysis(&list);
         self.broadcast(&Event::Recordings(list), |_| true);
     }
@@ -251,6 +267,71 @@ impl Service {
                 },
                 |_| true,
             );
+        }
+    }
+
+    fn call(&self, what: Do) {
+        if let Some((calls, _)) = &self.calls {
+            let _ = calls.send(what);
+        }
+    }
+
+    fn drain_calls(&mut self) {
+        let own = |c: &xdm100_core::mixer::Channel| c.source == Source::Xdm100;
+        let muted = Muted {
+            knob: self.state.mic.as_ref().is_some_and(|m| m.muted),
+            mixer: self.state.mixer.channels.iter().any(|c| own(c) && c.muted),
+        };
+        if muted != self.muted {
+            self.muted = muted;
+            self.call(Do::Muted(muted));
+        }
+        let news: Vec<News> = self.calls.iter().flat_map(|(_, news)| news.try_iter()).collect();
+        for news in news {
+            match news {
+                News::Tell { event, often } => self.broadcast(&event, |p| p.meters || !often),
+                News::Started => self.call_started(),
+                News::Ended => self.call_ended(),
+                News::Recording(dir) => {
+                    self.call_recording = dir;
+                    self.send_recordings();
+                }
+                News::Error(error) => self.request_error = Some(error),
+            }
+        }
+    }
+
+    fn call_started(&mut self) {
+        let wanted = self.state.calls.clone();
+        let mut missing = None;
+        let preset = wanted.preset.and_then(|name| {
+            let mut presets = settings::presets().unwrap_or_default();
+            let own = settings::builtin_presets().into_iter().find(|(n, _)| *n == name);
+            let own = own.map(|(_, sound)| settings::Preset { sound, studio: None });
+            let found = presets.remove(&name).or(own);
+            missing = found.is_none().then(|| format!("The sound {name} for calls is gone. Choose another."));
+            found
+        });
+        let before = Before::new(&self.state, preset, wanted.no_pedals);
+        if !before.is_empty() {
+            match calls::save_before(&before) {
+                Ok(()) => before.begin(&self.state).into_iter().for_each(|r| self.handle(r)),
+                Err(e) => missing = Some(format!("{e:#}")),
+            }
+        }
+        if missing.is_some() {
+            self.request_error = missing;
+        }
+    }
+
+    fn call_ended(&mut self) {
+        match calls::load_before() {
+            Ok(Some(before)) => before.end(&self.state).into_iter().for_each(|r| self.handle(r)),
+            Ok(None) => return,
+            Err(e) => self.request_error = Some(format!("{e:#}")),
+        }
+        if let Err(e) = calls::forget_before() {
+            self.request_error = Some(format!("{e:#}"));
         }
     }
 
@@ -463,7 +544,7 @@ impl Service {
     fn handle(&mut self, request: Request) {
         if !matches!(
             request,
-            Request::Get | Request::Meters(_) | Request::ListRecordings | Request::ListDevices
+            Request::Get | Request::Meters(_) | Request::ListRecordings | Request::ListDevices | Request::ListCalls
         ) {
             self.request_error = None;
         }
@@ -614,7 +695,16 @@ impl Service {
             }
             Request::Tune(_) => {}
             // Calls
-            Request::SetCalls(_) | Request::CallNotes(_) | Request::ListCalls | Request::ClearCalls => {}
+            Request::SetCalls(calls) => {
+                self.state.calls = calls;
+                self.call(Do::Settings(self.state.calls.clone()));
+                if let Err(e) = settings::save_calls(&self.state.calls) {
+                    self.request_error = Some(format!("{e:#}"));
+                }
+            }
+            Request::CallNotes(on) => self.call(Do::Notes(on)),
+            Request::ListCalls => return self.call(Do::List),
+            Request::ClearCalls => self.call(Do::Clear),
             // Speech to text
             Request::SetWords(_)
             | Request::DownloadModel

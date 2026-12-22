@@ -7480,6 +7480,7 @@ dependencies = [
  "xdm100-audio",
  "xdm100-core",
  "xdm100-firmware",
+ "zbus 6.8.0",
 ]
 
 [[package]]

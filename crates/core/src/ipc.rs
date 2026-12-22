@@ -88,7 +88,7 @@ pub enum Request {
     SetCalls(CallSettings),
     /// Keep the sound of this call and make notes of it when it ends, or stop and throw it away.
     CallNotes(bool),
-    /// Answered with an [`Event::PastCalls`].
+    /// Answered with an [`Event::Call`] and an [`Event::PastCalls`].
     ListCalls,
     /// Forget all past calls. Their recordings stay.
     ClearCalls,
@@ -119,9 +119,10 @@ pub enum Event {
         output: Option<PathBuf>,
         error: Option<String>,
     },
-    /// The call going on now, once a second and when it starts and ends.
+    /// The call going on now, when it starts and ends and once a second. Ten times a second to
+    /// clients that have meters on.
     Call(Option<Call>),
-    /// Newest first.
+    /// The last 200, newest first.
     PastCalls(Vec<PastCall>),
     /// `None` when there is no transcript.
     Transcript { dir: PathBuf, transcript: Option<Transcript> },
