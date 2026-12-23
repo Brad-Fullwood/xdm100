@@ -7,9 +7,10 @@ use crate::{
     page::{self, Width, filled},
     theme,
     transcript_view::{always, copy_button},
+    when,
     workers::{FirmwareRequest, FirmwareTask, Progress},
 };
-use gpui::{Context, Div, FontWeight, Stateful, Window, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px};
 use std::process::Command;
 use xdm100_core::{ipc::Request, protocol::Firmware, recording::recordings_dir, words::Model};
 
@@ -73,9 +74,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 .child(div().flex().child(again(Look::Quiet, cx))),
         ),
         None => None,
-        // Nobody needs three steps that are done.
-        Some(Ok(_)) if up_to_date && !app.update_tool && app.firmware_task.is_none() => None,
-        Some(Ok(_)) => Some(steps(app, &latest, up_to_date, cx)),
+        // Nobody needs three steps that are done, but a large monitor has the room.
+        Some(Ok(_)) if up_to_date && !app.update_tool && !huge && app.firmware_task.is_none() => None,
+        Some(Ok(_)) => Some(steps(app, &latest, up_to_date, huge, cx)),
     };
     let knob = mic_view::knob_press(app, cx);
     let computer = panel()
@@ -83,9 +84,10 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .child(toggle("studio", "De-noise, De-esser, Equaliser and Steady", app.studio.on, on_rack(theme::live()), cx, crate::studio_view::flip_all))
         .child(note("They run for every app and delay your voice by 0.06 seconds, which nobody notices on a call. Off, apps get the mic as it is."));
     let (kept, speech) = (recordings(app, cx), speech(app, cx));
+    let keeping = keeping_up(app);
     let (inside, outside, about) = (keys(), commands(app, cx), about(app, cx));
     if small {
-        return page::stack().child(first).children(update).child(knob).child(computer).child(kept).child(speech).child(outside).child(inside).child(about);
+        return page::stack().child(first).children(update).child(knob).child(computer).child(keeping).child(kept).child(speech).child(outside).child(inside).child(about);
     }
     let pair = |a: Div, b: Div| div().flex().flex_none().gap(px(16.)).child(a.flex_1().min_w_0()).child(b.flex_1().min_w_0());
     // Few settings, so on a large monitor they stand together in the middle.
@@ -96,15 +98,53 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 .child(first.flex_none())
                 .children(update.map(|u| u.flex_none()))
                 .child(pair(knob, computer))
-                .child(filled(pair(kept, speech))),
+                .child(pair(kept, speech))
+                .child(filled(keeping)),
         )
         .child(
             page::column("settings-keys", Some(if huge { 620. } else if Width::of(window) == Width::Large { 480. } else { 380. }))
-                .child(filled(inside))
+                .child(inside.flex_none())
                 .child(outside.flex_none())
-                .child(about.flex_none()),
+                .child(filled(about)),
         );
-    div().flex().justify_center().size_full().child(columns)
+    let page = div().flex().justify_center().size_full();
+    if huge { page.items_center().child(columns.h_auto().max_h_full()) } else { page.child(columns) }
+}
+
+/// A large number and what it counts.
+fn number(what: impl Into<SharedString>, value: String) -> Div {
+    div().flex().flex_col().child(title(value, 34.)).child(div().text_color(theme::dim()).child(what.into()))
+}
+
+/// Whether a call can have broken up because of this computer.
+fn keeping_up(app: &MicApp) -> Div {
+    let kept = &app.state.keeping_up;
+    let time = match kept.minutes {
+        m if m < 60 => format!("{m} min"),
+        m => format!("{} h {} min", m / 60, m % 60),
+    };
+    let (glyph, colour, words) = match kept.last {
+        Some(last) => (
+            "triangle-alert",
+            theme::amber(),
+            format!("Last on {} at {}. This computer had too much to do at that moment.", when::date(last), when::clock(last)),
+        ),
+        None if kept.minutes == 0 && (!app.studio.on || app.state.listeners.is_empty()) => ("info", theme::dim(), "It counts while an app listens and one of the steps on this computer is on.".to_owned()),
+        None => ("check", theme::live(), "Not once was this computer too slow for your voice, since it started to listen.".to_owned()),
+    };
+    panel()
+        .child(title("Breaks in your voice", 22.))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_x_8()
+                .gap_y_2()
+                .child(number(if kept.breaks == 1 { "break" } else { "breaks" }, kept.breaks.to_string()))
+                .child(number("noise got through", kept.noisy.to_string()))
+                .child(number("listened to", time)),
+        )
+        .child(div().debug_selector(move || format!("kept-{glyph}")).flex().items_center().gap_2().child(icon(glyph, 18., colour)).child(note(words).flex_1().min_w_0()))
 }
 
 /// Where recordings are, and how much room they take.
@@ -119,9 +159,6 @@ fn recordings(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         mb if mb < 1000.0 => format!("{mb:.0} MB"),
         mb => format!("{:.1} GB", mb / 1000.0),
     });
-    let number = |what: &'static str, value: String| {
-        div().flex().flex_col().child(title(value, 34.)).child(div().text_color(theme::dim()).child(what))
-    };
     panel()
         .child(title("Recordings", 22.))
         .child(
@@ -214,6 +251,7 @@ fn commands(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
 
 fn about(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     panel()
+        .child(title("This program", 22.))
         .children(app.facts.starts.map(|on| {
             toggle("after-login", "Start after login", on, on_rack(theme::live()), cx, move |app: &mut MicApp, cx: &mut Context<MicApp>| {
                 app.facts.starts = Some(!on);
@@ -336,7 +374,7 @@ fn summary(
         .flex_wrap()
         .gap_2()
         .child(again(Look::Ink, cx))
-        .when(up_to_date && app.firmware_check.as_ref().is_some_and(Result::is_ok), |s| {
+        .when(up_to_date && !header::huge(window) && app.firmware_check.as_ref().is_some_and(Result::is_ok), |s| {
             let (label, open) = if app.update_tool { ("Hide the update tool", false) } else { ("Update tool", true) };
             s.child(
                 button("update-tool", Some("cpu"), label, Look::Ink, cx, move |app, _, cx| {
@@ -480,7 +518,7 @@ fn action(app: &MicApp, task: FirmwareTask, idle: Div) -> Div {
     }
 }
 
-fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>) -> Div {
+fn steps(app: &MicApp, latest: &str, up_to_date: bool, across: bool, cx: &mut Context<MicApp>) -> Div {
     let Some(Ok(check)) = &app.firmware_check else {
         return div();
     };
@@ -576,11 +614,14 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
         _ => action(app, FirmwareTask::Install, install),
     };
 
+    let one = |step: Div| if across { step.flex_1().min_w_0() } else { step };
     let after = |done: bool| if done { Step::Now } else { Step::Later };
     panel()
         .gap_6()
         .p_6()
-        .child(step(
+        // Beside each other where three have the room for their words.
+        .when(across, |s| s.flex_row())
+        .child(one(step(
             1,
             "Download",
             if check.cached { Step::Done } else { Step::Now },
@@ -590,8 +631,8 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
                 format!("Gets version {latest} from RØDE's website (59 MB) and checks that it is genuine.")
             },
             action(app, FirmwareTask::Fetch, fetch),
-        ))
-        .child(step(
+        )))
+        .child(one(step(
             2,
             "Test run",
             if app.rehearsed { Step::Done } else { after(check.cached) },
@@ -599,8 +640,8 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
              You can skip it."
                 .into(),
             action(app, FirmwareTask::Rehearse, rehearse),
-        ))
-        .child(step(
+        )))
+        .child(one(step(
             3,
             "Install",
             if up_to_date { Step::Done } else { after(check.cached) },
@@ -613,5 +654,5 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
                 .gap_3()
                 .when(!up_to_date && !check.checks.is_empty(), |s| s.child(checks))
                 .child(install),
-        ))
+        )))
 }

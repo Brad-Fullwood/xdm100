@@ -6,12 +6,15 @@ use crate::{
         Control, Look, button, fader, fader_scale, format, icon, lamp, led_column, led_row, menu, note, on_rack, panel, tip,
         title, toggle,
     },
-    header, mic_view,
+    header,
+    history::HALVES,
+    mic_view,
     page::{self, Width, filled},
     pads_view, theme,
 };
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, Hsla, MouseButton, Role, SharedString, Toggled, Window, div, prelude::*, px,
+    AnyElement, Bounds, ClickEvent, Context, Div, FontWeight, Hsla, MouseButton, Role, SharedString, Toggled, Window, canvas, div, fill, point,
+    prelude::*, px, size,
 };
 use xdm100_core::{
     ipc::Request,
@@ -115,7 +118,7 @@ fn shown_mixes(mixer: &Mixer) -> Vec<Mix> {
 
 /// What everything but the faders of the mixer needs of the window's height, with the programs under them and beside them.
 const AROUND: f32 = 584.0;
-const AROUND_ALONE: f32 = 524.0;
+const AROUND_ALONE: f32 = 474.0;
 /// The line under a channel that says how it follows the Stream mix. That mix has no such line, so its faders are longer.
 const LINK_LINE: f32 = 40.0;
 
@@ -142,7 +145,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let with_pads = high > 1300. && !small;
     let fader = match (width, with_pads) {
         (Width::Small, _) => 150.,
-        (Width::Large, false) => (high - AROUND_ALONE).clamp(150., 520.),
+        (Width::Large, false) => (high - AROUND_ALONE).clamp(150., 570.),
         (_, false) => (high - AROUND).clamp(150., 470.),
         _ => ((high - AROUND) * 0.55).clamp(150., 600.),
     };
@@ -163,7 +166,10 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 .child(head(app, cx).flex_none())
                 .child(console.flex_none())
                 .child(match pads {
-                    Some(pads) => filled(div().flex().gap(px(16.)).child(programs.flex_1().min_w_0()).child(pads.flex_1().min_w_0())),
+                    Some(pads) => {
+                        let left = div().flex().flex_col().gap(px(16.)).child(programs.flex_none()).child(filled(last_minute(app)));
+                        filled(div().flex().gap(px(16.)).child(left.flex_1().min_w_0()).child(pads.flex_1().min_w_0()))
+                    }
                     None => filled(programs),
                 }),
         ),
@@ -172,7 +178,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 .size_auto()
                 .flex_1()
                 .child(page::column("mixer-page", None).child(console.flex_none()).children(pads.map(filled)))
-                .child(page::column("mixer-programs", Some(if header::huge(window) { 460. } else { 330. })).child(filled(programs))),
+                .child(page::column("mixer-programs", Some(if header::huge(window) { 460. } else { 330. })).child(programs.flex_none()).child(filled(last_minute(app)))),
         ),
     }
 }
@@ -653,7 +659,8 @@ fn master(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Div {
                         .flex_none()
                         .items_center()
                         .gap_2()
-                        .pt(px(40.))
+                        // In line with the faders beside it.
+                        .when(!fit.small, |s| s.pt(px(40.)))
                         .child(faders(control, level, peaks, colour, fit, cx).when(!enabled, |s| s.opacity(0.45)))
                         .child(match level {
                             Some(_) => value_under(control, level, cx),
@@ -764,6 +771,63 @@ fn add_channel(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Option<Div> 
                 app.edit_mixer(cx, |m| m.channels.push(Channel::new(source)));
             })),
     )
+}
+
+/// Every channel over the last minute, to see who was too loud and who could not be heard.
+fn last_minute(app: &MicApp) -> Div {
+    let lanes = app.lanes.borrow();
+    let rows = app.mixer.channels.iter().enumerate().map(|(index, channel)| {
+        let levels = lanes.get(&channel.source.key()).map(|m| m.levels()).unwrap_or_default();
+        let colour = theme::paint(channel.colour).opacity(if channel.muted { 0.35 } else { 1.0 });
+        let (glyph, _) = source_look(&channel.source);
+        div()
+            .debug_selector(move || format!("lane-{index}"))
+            .relative()
+            .flex_1()
+            .min_h(px(34.))
+            .max_h(px(110.))
+            .rounded_md()
+            .bg(theme::well())
+            .overflow_hidden()
+            .child(
+                canvas(|_, _, _| (), move |area, (), window, _| {
+                    let pitch = area.size.width / HALVES as f32;
+                    let wide = (pitch - px(if pitch > px(3.) { 1.5 } else { 0.6 })).max(px(1.));
+                    for i in 0..HALVES {
+                        let db = levels.iter().rev().nth(i).copied().unwrap_or(SILENT);
+                        let tall = (area.size.height * 0.92 * ((db + 60.0) / 60.0).clamp(0.0, 1.0)).max(px(1.));
+                        let from = point(area.right() - pitch * (i + 1) as f32, area.center().y - tall / 2.0);
+                        let old = 1.0 - 0.55 * i as f32 / HALVES as f32;
+                        window.paint_quad(fill(Bounds::new(from, size(wide, tall)), colour.opacity(colour.a * old)).corner_radii(px(1.)));
+                    }
+                })
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(5.))
+                    .left(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(5.))
+                    .rounded_sm()
+                    .bg(theme::well().opacity(0.8))
+                    .text_size(px(13.))
+                    .child(icon(glyph, 13., theme::paint(channel.colour)))
+                    .child(channel_name(app, channel)),
+            )
+    });
+    let words = |words: &'static str| div().text_size(px(13.)).text_color(theme::dim()).child(words);
+    panel()
+        .flex()
+        .flex_col()
+        .child(title("The last minute", 22.))
+        .child(note("How loud every channel was, before its fader."))
+        .child(div().flex().flex_col().flex_1().gap(px(6.)).children(rows))
+        .child(div().flex().justify_between().child(words("A minute ago")).child(words("Now")))
 }
 
 /// The programs making sound now, each with the channel it plays into.

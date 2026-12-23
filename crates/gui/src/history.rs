@@ -41,8 +41,28 @@ impl Reading {
 #[derive(Default)]
 pub struct History {
     readings: VecDeque<Reading>,
-    /// The loudest level in dB of each half second of the last minute, with when it began.
-    minute: VecDeque<(Instant, f32)>,
+    minute: Minute,
+}
+
+/// The loudest level in dB of each half second of the last minute, with when it began.
+#[derive(Default)]
+pub struct Minute(VecDeque<(Instant, f32)>);
+
+impl Minute {
+    pub fn hear(&mut self, level: f32, now: Instant) {
+        match self.0.back_mut() {
+            Some((began, loudest)) if now.saturating_duration_since(*began) < Duration::from_millis(500) => *loudest = loudest.max(level),
+            _ => self.0.push_back((now, level)),
+        }
+        if self.0.len() > HALVES {
+            self.0.pop_front();
+        }
+    }
+
+    /// The newest last.
+    pub fn levels(&self) -> Vec<f32> {
+        self.0.iter().map(|(_, level)| *level).collect()
+    }
 }
 
 /// How many half seconds are kept.
@@ -86,14 +106,7 @@ impl History {
             deess: studio.deess,
             steady: studio.steady,
         });
-        let level = decibels(meters.output);
-        match self.minute.back_mut() {
-            Some((began, loudest)) if now.saturating_duration_since(*began) < Duration::from_millis(500) => *loudest = loudest.max(level),
-            _ => self.minute.push_back((now, level)),
-        }
-        if self.minute.len() > HALVES {
-            self.minute.pop_front();
-        }
+        self.minute.hear(decibels(meters.output), now);
         while self.readings.front().is_some_and(|r| now.saturating_duration_since(r.at) > Duration::from_secs_f32(SPAN + 1.0)) {
             self.readings.pop_front();
         }
@@ -107,7 +120,7 @@ impl History {
 
     /// The loudest level of each half second of the last minute, the newest last.
     pub fn minute(&self) -> Vec<f32> {
-        self.minute.iter().map(|(_, level)| *level).collect()
+        self.minute.levels()
     }
 
     /// The most that a step did in the last moment. It stands long enough to be read, and agrees with the picture.

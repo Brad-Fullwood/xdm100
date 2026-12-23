@@ -270,12 +270,13 @@ impl Service {
     fn sync_audio_state(&mut self) {
         let Some(audio) = &self.audio else { return };
         let snap = audio.snapshot();
-        let sounds = audio.pad_sounds_generation();
+        let (sounds, keeping_up) = (audio.pad_sounds_generation(), audio.keeping_up());
         let changed = self.state.mixer_running != snap.running
             || self.state.pad_status != snap.pad_status
             || self.state.actions != snap.actions
             || self.state.recorder != snap.recorder
-            || self.state.check != snap.check;
+            || self.state.check != snap.check
+            || self.state.keeping_up != keeping_up;
         if let Some(error) = audio.take_error() {
             self.request_error = Some(error);
         }
@@ -290,6 +291,7 @@ impl Service {
             self.state.actions = snap.actions;
             self.state.recorder = snap.recorder;
             self.state.check = snap.check;
+            self.state.keeping_up = keeping_up;
             self.state.error = error;
             self.broadcast(&Event::State(self.state.clone()), |_| true);
         }

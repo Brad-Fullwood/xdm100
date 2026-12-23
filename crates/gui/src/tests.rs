@@ -19,7 +19,7 @@ use std::{
 use xdm100_core::{
     calls::{Call, CallSettings, PastCall, Talk},
     compare::{CompareState, Comparing, Heard, Take},
-    ipc::{AppStream, CheckPhase, CheckState, Event, Hears, Listener, MicState, Request, State},
+    ipc::{AppStream, CheckPhase, CheckState, Event, Hears, KeepingUp, Listener, Meters, MicState, Request, State},
     mixer::{Mix, Mixer, MixerAction, PadAction, Send, Source, Virtual},
     protocol::{Effect, Firmware},
     recording::RecordingEntry,
@@ -354,6 +354,33 @@ fn channels_can_be_removed_and_added_back(cx: &mut TestAppContext) {
     let mixer = last_mixer(&sent);
     assert_eq!(mixer.channels.len(), count);
     assert_eq!(mixer.channels.last().unwrap().source, Source::Virtual(Virtual::System));
+}
+
+#[gpui::test]
+fn breaks_in_the_voice_are_told_on_settings(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Firmware);
+    assert!(on_screen(cx, "kept-info"), "nothing was counted yet");
+    let mut state = app.read_with(cx, |app, _| app.state.clone());
+    state.keeping_up = KeepingUp { minutes: 90, ..Default::default() };
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(on_screen(cx, "kept-check"));
+    state.keeping_up = KeepingUp { minutes: 90, breaks: 1, noisy: 0, last: Some(1_798_000_000) };
+    tell(&app, cx, Event::State(state));
+    assert!(on_screen(cx, "kept-triangle-alert"));
+}
+
+#[gpui::test]
+fn the_mixer_keeps_the_last_minute_of_every_channel(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Mixer);
+    let (key, count) = app.read_with(cx, |app, _| (app.mixer.channels[0].source.key(), app.mixer.channels.len()));
+    let from = std::time::Instant::now();
+    for (ms, peak) in [(0, 0.1), (100, 1.0), (600, 0.1)] {
+        let meters = Meters { channels: [(key.clone(), [peak, 0.0])].into(), ..Meters::default() };
+        app.update(cx, |app, cx| app.receive(Update::Meters(meters.into(), from + std::time::Duration::from_millis(ms)), cx));
+    }
+    app.read_with(cx, |app, _| assert_eq!(app.lanes.borrow()[&key].levels(), [0.0, -20.0]));
+    cx.run_until_parked();
+    assert!(on_screen(cx, "lane-0") && count > 1);
 }
 
 #[gpui::test]

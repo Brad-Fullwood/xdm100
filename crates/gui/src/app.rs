@@ -4,7 +4,7 @@ use crate::{
     controls::{Control, Grab},
     dictation_view, find_view, firmware_view, header,
     hero::{self, Shared},
-    history::History,
+    history::{History, Minute},
     lab::{Lab, Land},
     lab_view,
     light::{Screen, Trail},
@@ -324,6 +324,8 @@ pub struct MicApp {
     pub(crate) gate: [Peak; 2],
     pub(crate) compressor: [Peak; 2],
     pub(crate) channel_meters: BTreeMap<String, [Peak; 2]>,
+    /// The last minute of every channel of the mixer.
+    pub(crate) lanes: Shared<BTreeMap<String, Minute>>,
     pub(crate) mix_meters: BTreeMap<Mix, [Peak; 2]>,
     pub(crate) presets: BTreeMap<String, Preset>,
     pub(crate) naming: Option<String>,
@@ -471,6 +473,7 @@ impl MicApp {
             gate: [Peak::new(); 2],
             compressor: [Peak::new(); 2],
             channel_meters: BTreeMap::new(),
+            lanes: Rc::default(),
             mix_meters: BTreeMap::new(),
             presets,
             naming: None,
@@ -599,6 +602,13 @@ impl MicApp {
                 self.follow_solo();
                 self.compare_played = meters.compare;
                 self.studio_meters = meters.studio;
+                {
+                    let mut lanes = self.lanes.borrow_mut();
+                    lanes.retain(|key, _| meters.channels.contains_key(key));
+                    for (key, [left, right]) in &meters.channels {
+                        lanes.entry(key.clone()).or_default().hear(crate::controls::decibels(left.max(*right)), at);
+                    }
+                }
                 update_all(&mut self.channel_meters, meters.channels);
                 update_all(&mut self.mix_meters, meters.mixes);
             }
@@ -1646,7 +1656,13 @@ impl Render for MicApp {
             Page::Firmware => firmware_view::render(self, window, cx),
         };
         let whole = self.page == Page::Mic;
-        let columns = !header::narrow(window) && matches!(self.page, Page::Calls | Page::Recordings | Page::Voice | Page::Dictation) && (self.page != Page::Dictation || self.state.words.model == xdm100_core::words::Model::Ready);
+        let columns = !header::narrow(window)
+            && match self.page {
+                Page::Mic => false,
+                Page::Dictation => self.state.words.model == xdm100_core::words::Model::Ready,
+                Page::Mixer => self.mixer.enabled,
+                Page::Calls | Page::Recordings | Page::Voice | Page::Pads | Page::Firmware => true,
+            };
         let gap = px(if header::narrow(window) { 10. } else { 16. });
         let body = div()
             .id(self.page.name())

@@ -3,7 +3,7 @@
 //! WirePlumber puts this smart filter between the XDM-100 and every program that uses it, see
 //! `docs/audio.md`. Both streams run in the same cycle of the mic, so it adds [`crate::studio::DELAY`]
 //! and nothing else.
-use crate::{dsp::SAMPLE_RATE, pipewire_backend::audio_format_pod, studio::StudioChain, voice_fx::VoiceFxProcessor};
+use crate::{dsp::SAMPLE_RATE, keeping::{Kept, Watch}, pipewire_backend::audio_format_pod, studio::StudioChain, voice_fx::VoiceFxProcessor};
 use anyhow::{Context, Result};
 use pipewire::{
     self as pw,
@@ -13,7 +13,10 @@ use pipewire::{
 };
 use std::{
     collections::{HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 use xdm100_core::{apps::STUDIO_NODE, mixer::Voice, studio::Studio};
@@ -48,7 +51,7 @@ pub struct StudioFilter {
 const MOST: usize = 8192;
 
 impl StudioFilter {
-    pub fn open(core: &pw::core::CoreRc, target: &str, sound: Arc<Mutex<FilterSound>>) -> Result<Self> {
+    pub fn open(core: &pw::core::CoreRc, target: &str, sound: Arc<Mutex<FilterSound>>, kept: Arc<Kept>) -> Result<Self> {
         let ready = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(MOST)));
         let source = StreamRc::new(
             core.clone(),
@@ -92,6 +95,7 @@ impl StudioFilter {
             .register()
             .context("register the studio source")?;
 
+        let paused = Arc::new(AtomicBool::new(true));
         let capture = StreamRc::new(
             core.clone(),
             "XDM-100 plain",
@@ -112,11 +116,16 @@ impl StudioFilter {
         .context("create the studio input")?;
         let hears = capture
             .add_local_listener_with_user_data(())
+            .state_changed({
+                let paused = paused.clone();
+                move |_, _, _, _| paused.store(true, Relaxed)
+            })
             .process({
                 let source = source.clone();
                 let mut chain = StudioChain::prepared();
                 let mut pedals = VoiceFxProcessor::new(SAMPLE_RATE);
                 let mut now = FilterSound::default();
+                let mut watch = Watch::default();
                 let mut mono = Vec::with_capacity(MOST);
                 let mut both = Vec::with_capacity(MOST);
                 move |stream, _| {
@@ -126,6 +135,7 @@ impl StudioFilter {
                     {
                         now.clone_from(&sound);
                     }
+                    let (late, mut heard) = (chain.late, 0);
                     while let Some(mut buf) = stream.dequeue_buffer() {
                         let Some(data) = buf.datas_mut().first_mut() else { break };
                         let size = data.chunk().size() as usize;
@@ -133,6 +143,7 @@ impl StudioFilter {
                         mono.clear();
                         let samples = slice[..size.min(slice.len())].as_chunks::<4>().0;
                         mono.extend(samples.iter().map(|b| f32::from_le_bytes(*b)));
+                        heard += mono.len() as u64;
                         chain.process(&mut mono, &now.studio);
                         if now.voice.is_active() {
                             both.clear();
@@ -148,6 +159,14 @@ impl StudioFilter {
                         ready.drain(..extra);
                     }
                     let _ = source.trigger_process();
+                    if paused.swap(false, Relaxed) {
+                        watch.pause();
+                    }
+                    if let Ok(time) = stream.time() {
+                        let rate = time.rate();
+                        let clock = time.ticks() as u128 * SAMPLE_RATE as u128 * rate.num as u128 / rate.denom.max(1) as u128;
+                        watch.cycle(clock as u64, heard, chain.late > late, Instant::now(), &kept);
+                    }
                 }
             })
             .register()

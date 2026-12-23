@@ -2,7 +2,7 @@
 //! sinks and sources ONLY while the mixer is enabled, leaving the raw XDM-100 untouched.
 //! With the mixer off, the mic captures and the Monitor playback stream open only while something
 //! needs them, and close after `DEMAND_HOLD` of quiet.
-use crate::{check::MicCheck, compare::{Player, Playing, TakeRecorder}, dsp::SAMPLE_RATE, engine::MixEngine, filter::{FilterSound, Introductions, LINK_GROUP, Linked, PULSE_STARTED, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring, study::Part, taste::Taster, tune::{Heard, Listener}};
+use crate::{check::MicCheck, compare::{Player, Playing, TakeRecorder}, dsp::SAMPLE_RATE, engine::MixEngine, keeping::Kept, filter::{FilterSound, Introductions, LINK_GROUP, Linked, PULSE_STARTED, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring, study::Part, taste::Taster, tune::{Heard, Listener}};
 use anyhow::{Context, Result};
 use pipewire::{
     self as pw,
@@ -28,7 +28,7 @@ use std::{
 };
 use xdm100_core::{
     apps::STUDIO_NODE,
-    ipc::{AudioDevice, AudioDevices, CheckState, Meters},
+    ipc::{AudioDevice, AudioDevices, CheckState, KeepingUp, Meters},
     mixer::{ActiveActions, Mix, Mixer, PadSound, PadStatus, Pads, Source, Tracks},
     protocol::Firmware,
     recording::RecorderState,
@@ -114,6 +114,7 @@ pub struct AudioHandle {
     tx: PwSender<EngineCmd>,
     snapshot: Arc<Mutex<AudioSnapshot>>,
     sounds: Sounds,
+    kept: Arc<Kept>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -124,12 +125,14 @@ impl AudioHandle {
         let snap_bg = snapshot.clone();
         let sounds = Sounds::default();
         let (loading, for_engine) = (pads.clone(), sounds.clone());
+        let kept = Arc::<Kept>::default();
+        let keeping = kept.clone();
 
         let thread = thread::Builder::new()
             .name("xdm100-pipewire".into())
             .spawn(move || {
                 crate::priority::first();
-                if let Err(e) = run_pipewire_loop(rx, snap_bg.clone(), mixer, pads, studio, for_engine) {
+                if let Err(e) = run_pipewire_loop(rx, snap_bg.clone(), mixer, pads, studio, for_engine, keeping) {
                     let mut s = snap_bg.lock().unwrap();
                     s.running = false;
                     s.failed = Some(format!("audio engine: {e:#}"));
@@ -141,6 +144,7 @@ impl AudioHandle {
             tx,
             snapshot,
             sounds,
+            kept,
             thread: Some(thread),
         };
         handle.load_sounds(loading);
@@ -236,6 +240,11 @@ impl AudioHandle {
         (self.sounds.generation(), self.sounds.about())
     }
 
+    /// How the computer has kept up with the studio sound since the service started.
+    pub fn keeping_up(&self) -> KeepingUp {
+        self.kept.read()
+    }
+
     pub fn pad_sounds_generation(&self) -> u64 {
         self.sounds.generation()
     }
@@ -321,6 +330,7 @@ struct GraphState {
     /// What programs that use the mic hear.
     filter: Option<StudioFilter>,
     filter_sound: Arc<Mutex<FilterSound>>,
+    kept: Arc<Kept>,
     filter_wanted: Demand,
     introductions: Introductions,
     /// The part of the last study.
@@ -622,7 +632,7 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
     } else if state.filter.is_none()
         && let Some((target, _)) = &xdm_in
     {
-        match StudioFilter::open(core, target, state.filter_sound.clone()) {
+        match StudioFilter::open(core, target, state.filter_sound.clone(), state.kept.clone()) {
             Ok(filter) => state.filter = Some(filter),
             Err(e) => eprintln!("failed to start studio sound: {e:#}"),
         }
@@ -778,6 +788,7 @@ fn run_pipewire_loop(
     pads: Pads,
     studio: Studio,
     sounds: Sounds,
+    kept: Arc<Kept>,
 ) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).context("create PipeWire MainLoop")?;
@@ -799,6 +810,7 @@ fn run_pipewire_loop(
         speakers: Demand::default(),
         filter: None,
         filter_sound: Arc::default(),
+        kept,
         filter_wanted: Demand::default(),
         introductions: Introductions::default(),
         taste_part: None,

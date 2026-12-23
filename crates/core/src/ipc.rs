@@ -171,6 +171,20 @@ pub enum Event {
     PadSounds(BTreeMap<PathBuf, PadSound>),
 }
 
+/// How well this computer kept up with the steps that it does itself, since the service started.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeepingUp {
+    /// Sound that went through them.
+    pub minutes: u32,
+    /// Moments when sound went missing.
+    pub breaks: u32,
+    /// Moments when the noise remover was late, so that some noise could be heard.
+    pub noisy: u32,
+    /// The last of both, in seconds since 1970.
+    pub last: Option<u64>,
+}
+
 /// Peaks from 0.0 to 1.0. A stage that is off has no `[before, after]`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -273,6 +287,7 @@ pub struct State {
     pub recorder: RecorderState,
     pub devices: AudioDevices,
     pub apps: Vec<AppStream>,
+    pub keeping_up: KeepingUp,
     pub listeners: Vec<Listener>,
     /// `None` while the mic check is off.
     pub check: Option<CheckState>,
