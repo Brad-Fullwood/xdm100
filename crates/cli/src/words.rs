@@ -21,7 +21,7 @@ use xdm100_core::{
     ipc::{Event, Request},
     recording::{RecordingEntry, checked_recording_dir, recordings_dir},
     transcript::{leave_out, spell},
-    words::{Model, TextFormat, Transcript, WordsSettings, WordsState},
+    words::{Dictation, Model, TextFormat, Transcript, WordsSettings, WordsState},
 };
 
 const NO_MODEL: &str = "Download the speech model first, on the Dictation page.";
@@ -155,6 +155,14 @@ impl Words {
             Request::DownloadModel => self.download(),
             Request::RemoveModel => self.remove(),
             Request::Dictate(on) => self.dictate(on),
+            Request::ClearWords => {
+                let mut state = self.shared.state();
+                state.earlier.clear();
+                // Words that are still coming in would bring the old ones back.
+                if state.dictation == Dictation::Off {
+                    state.last_words.clear();
+                }
+            }
             Request::Transcribe(dir) => {
                 let mut state = self.shared.state();
                 if state.model != Model::Ready {

@@ -7,6 +7,7 @@ use crate::{
         panel, plate, tip, title,
     },
     lab::{Land, Origin, heard_by_all, presets},
+    page::{self, Width},
     recordings_view,
     studio_view::Module,
     theme, tune_view,
@@ -19,7 +20,7 @@ use std::{cell::Cell, rc::Rc};
 use xdm100_core::{
     ipc::Request,
     mixer::Tracks,
-    studio::{SPECTRUM, spectrum_freq},
+    studio::{EQ_FREQ, SPECTRUM, spectrum_freq},
     study::{ENOUGH, PART, Study, Through},
     words::Model,
 };
@@ -38,16 +39,22 @@ fn after() -> Hsla {
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let study = app.lab.study.as_deref().filter(|s| s.error.is_none() && !app.lab.live);
     let records = app.state.recorder.recording;
-    div()
-        .flex()
-        .flex_col()
-        .gap_5()
+    let width = Width::of(window);
+    let lab = page::stack()
+        .gap(px(16.))
+        .child(recordings_view::head(app, app.recording().filter(|_| !app.lab.live), window, cx))
         .child(stage(app, cx))
         .when(records, |s| s.child(script(app, cx)))
         .when(app.lab.live && !records, |s| s.child(invite(app, cx)))
         .children(study.map(|study| transport(app, study, cx)))
         .children(study.map(|_| sounds(app, window, cx)))
-        .children(study.map(|study| readings(app, study, cx)))
+        .children(study.map(|study| readings(app, study, cx)));
+    if width == Width::Small {
+        return lab;
+    }
+    page::columns()
+        .child(recordings_view::library_column(app, window, cx))
+        .child(page::column("voice-main", None).child(lab.flex_none()))
 }
 
 /// The landscape with its switches on top.
@@ -354,7 +361,8 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from
         let [x, y] = camera.point(time, note, height);
         [x + left, y + top]
     };
-    for (note, name) in [(0.06, "Low notes"), (0.52, "Vowels"), (0.97, "S sounds")] {
+    for (freq, name) in [(100.0, "Low notes, 100 Hz"), (1000.0, "Vowels, 1 kHz"), (7000.0, "S sounds, 7 kHz")] {
+        let note = EQ_FREQ.position(freq) as f32;
         // All at one distance, clear of the hills in front, with a line to the edge.
         let [x, y] = on(1.0, note, 0.0);
         let clear = on(1.0, 0.97, 0.0)[0].max(x) + 12.0;

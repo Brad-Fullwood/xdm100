@@ -54,7 +54,8 @@ fn along(db: f32) -> f32 {
     ((db - LOWEST) / -LOWEST).clamp(0.0, 1.0)
 }
 
-/// The level now as a bar of light, the loudest moment as a line, and the part where it should be.
+/// The level now as a bar of light, the loudest moment as a line, and the part where it should be. Without sound there
+/// is nothing to aim for.
 fn bar(app: &MicApp, live: bool, tall: f32) -> Div {
     let [level, held] = if live { [app.output.level, app.output.held] } else { [crate::app::SILENT; 2] };
     div().w_full().h(px(tall)).child(
@@ -67,7 +68,9 @@ fn bar(app: &MicApp, live: bool, tall: f32) -> Div {
                     size(px(wide * (to - from)), area.size.height),
                 )
             };
-            window.paint_quad(fill(part(along(GOOD[0]), along(GOOD[1])), theme::live().opacity(0.13)).corner_radii(px(2.)));
+            if live {
+                window.paint_quad(fill(part(along(GOOD[0]), along(GOOD[1])), theme::live().opacity(0.13)).corner_radii(px(2.)));
+            }
             let count = (wide / PITCH) as usize;
             for i in 0..count {
                 let at = i as f32 / count as f32;
@@ -105,7 +108,6 @@ fn meter(app: &MicApp, live: bool) -> impl IntoElement {
         .aria_label("Your level")
         .flex_1()
         .min_w(px(160.))
-        .max_w(px(760.))
         .h(px(46.))
         .px(px(12.))
         .pt(px(8.))
@@ -124,21 +126,23 @@ fn meter(app: &MicApp, live: bool) -> impl IntoElement {
                 .children([-48.0, -36.0, -24.0, -12.0, -6.0].map(|db| mark(db, format!("{db:.0}"))))
                 .child(div().absolute().left_0().child("-60"))
                 .child(div().absolute().right_0().child("0 dB"))
-                .child(
-                    div()
-                        .absolute()
-                        .left(relative(along(-18.0)))
-                        .ml(px(-22.))
-                        .w(px(44.))
-                        .text_center()
-                        .text_color(theme::live())
-                        .child("good"),
-                ),
+                .when(live, |s| {
+                    s.child(
+                        div()
+                            .absolute()
+                            .left(relative(along(-18.0)))
+                            .ml(px(-22.))
+                            .w(px(44.))
+                            .text_center()
+                            .text_color(theme::live())
+                            .child("good"),
+                    )
+                }),
         )
 }
 
-/// How the mic is connected, for when something is wrong.
-fn device(app: &MicApp) -> Option<Div> {
+/// Which mic this is, and with room also how it is connected.
+fn device(app: &MicApp, wide: bool) -> Option<Div> {
     let firmware = app.firmware()?;
     Some(
         div()
@@ -156,14 +160,14 @@ fn device(app: &MicApp) -> Option<Div> {
                             .line_height(px(15.))
                             .whitespace_nowrap()
                             .text_color(theme::dim())
-                            .child(format!("USB, 48 kHz, firmware {firmware}")),
+                            .child(if wide { format!("USB, 48 kHz, firmware {firmware}") } else { "connected".into() }),
                     ),
             ),
     )
 }
 
 /// Places, not pages: Recordings and Voice are both looked at in the Library.
-fn places(app: &MicApp) -> [(Page, &'static str, &'static str, bool, Option<Hsla>); 6] {
+fn places(app: &MicApp) -> [(Page, &'static str, &'static str, bool, Option<Hsla>); 7] {
     let on = |pages: &[Page]| pages.contains(&app.page);
     let recording = app.state.recorder.recording.then(theme::red);
     let call = app.call.as_ref().map(|_| theme::live());
@@ -172,8 +176,9 @@ fn places(app: &MicApp) -> [(Page, &'static str, &'static str, bool, Option<Hsla
         (Page::Calls, "phone", "Calls", on(&[Page::Calls]), call),
         (Page::Recordings, "audio-lines", "Library", on(&[Page::Recordings, Page::Voice]), recording),
         (Page::Dictation, "keyboard", "Dictate", on(&[Page::Dictation]), None),
-        (Page::Mixer, "sliders-vertical", "Mixer", on(&[Page::Mixer, Page::Pads]), None),
-        (Page::Firmware, "gauge", "Settings", on(&[Page::Firmware]), None),
+        (Page::Mixer, "sliders-vertical", "Mixer", on(&[Page::Mixer]), None),
+        (Page::Pads, "layout-grid", "Pads", on(&[Page::Pads]), None),
+        (Page::Firmware, "settings", "Settings", on(&[Page::Firmware]), None),
     ]
 }
 
@@ -278,11 +283,9 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             } else {
                 meter(app, live).into_any_element()
             })
-            .when(!muted, |s| s.child(level(app, live)))
-            // Takes the room that the meter leaves.
-            .when(!muted, |s| s.child(div().flex_1().max_w(px(400.))))
+            .when(live, |s| s.child(level(app)))
+            .children(device(app, wide))
         })
-        .when(wide, |s| s.children(device(app)))
         .children(effects(app, small, cx))
         .child(who(app, small, cx))
         .child(sound(app, small, cx))
@@ -301,7 +304,7 @@ fn state(app: &MicApp, there: bool, small: bool, cx: &mut Context<MicApp>) -> St
         .flex()
         .items_center()
         .gap_3()
-        .map(|s| if small { s.flex_1().min_w(px(140.)) } else { s.flex_none().w(px(176.)) })
+        .map(|s| if small { s.flex_1().min_w(px(150.)) } else { s.flex_none().w(px(176.)) })
         .h(px(46.))
         .px_3()
         .rounded_md()
@@ -346,14 +349,13 @@ fn state(app: &MicApp, there: bool, small: bool, cx: &mut Context<MicApp>) -> St
                     .bg(theme::well())
                     .child(bar(app, true, 12.)),
             )
-            .child(div().flex_none().w(px(40.)).text_size(px(13.5)).child(peak(app, true).0))
+            .child(div().flex_none().w(px(40.)).text_size(px(13.5)).child(peak(app).0))
         })
 }
 
 /// The loudest moment just now, in words and with its colour.
-fn peak(app: &MicApp, live: bool) -> (String, Hsla) {
+fn peak(app: &MicApp) -> (String, Hsla) {
     match app.output.held {
-        _ if !live => ("off".to_owned(), theme::dim()),
         db if db <= history::FLOOR => ("silent".to_owned(), theme::dim()),
         db if db > -1.0 => ("Clips".to_owned(), theme::red()),
         db if db > -3.0 => (format!("{db:.0} dB"), theme::red()),
@@ -361,8 +363,8 @@ fn peak(app: &MicApp, live: bool) -> (String, Hsla) {
     }
 }
 
-fn level(app: &MicApp, live: bool) -> Div {
-    let (words, colour) = peak(app, live);
+fn level(app: &MicApp) -> Div {
+    let (words, colour) = peak(app);
     div()
         .flex_none()
         .w(px(66.))
@@ -396,24 +398,32 @@ fn effects(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<Statef
 fn who(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let names = app.hearing();
     let call = app.call.as_ref();
-    let muted = app.muted();
+    let (muted, there) = (app.muted(), app.state.mic.is_some());
     let (glyph, head, detail, colour) = match (call, names.as_slice()) {
         (Some(call), _) => {
-            let who = match (call.you_talking, call.them_talking) {
-                (_, true) if muted => "They are talking",
-                _ if muted => "You are muted",
-                (true, true) => "Both talking",
-                (true, false) => "You are talking",
-                (false, true) => "They are talking",
-                _ => "Nobody is talking",
+            let (long, short) = match (call.you_talking && !muted && there, call.them_talking) {
+                (true, true) => ("both talking", "Both talk"),
+                (true, false) => ("you are talking", "You talk"),
+                (false, true) => ("they are talking", "They talk"),
+                _ if muted => ("you are muted", "Muted"),
+                _ => ("nobody is talking", "Nobody talks"),
             };
-            let head = if small { duration(call.secs) } else { format!("{} call {}", call.app, duration(call.secs)) };
-            ("phone", head, who, Some(if muted { theme::text() } else { theme::live() }))
+            let time = duration(call.secs);
+            let (head, detail) =
+                if small { (time, short.to_owned()) } else { (format!("{} call", call.app), format!("{time}, {long}")) };
+            ("phone", head, detail, Some(if muted || !there { theme::text() } else { theme::live() }))
         }
-        (None, []) => ("users", "No app listens".to_owned(), "It shows here when one does", None),
-        (None, more) if muted => ("users", format!("{} silent", more.join(", ")), "until you unmute", Some(theme::text())),
-        (None, [one]) => ("users", (*one).to_owned(), "hears you now", Some(theme::text())),
-        (None, more) => ("users", format!("{} apps", more.len()), "hear you now", Some(theme::text())),
+        (None, []) => ("users", "No app listens".to_owned(), "It shows here when one does".to_owned(), None),
+        (None, more) => {
+            let head = if let [one] = more { (*one).to_owned() } else { format!("{} apps", more.len()) };
+            let hear = if more.len() == 1 { "hears" } else { "hear" };
+            let detail = match () {
+                () if !there => format!("{hear} nothing without a mic"),
+                () if muted => format!("{hear} nothing, you are muted"),
+                () => format!("{hear} you now"),
+            };
+            ("users", head, detail, Some(theme::text()))
+        }
     };
     let ink = colour.unwrap_or(theme::dim());
     let to = if call.is_some() { Page::Calls } else { Page::Mic };
@@ -448,20 +458,17 @@ fn who(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
         .when(!small || call.is_some(), |s| {
             s.child(
                 div()
+                    // The words change while people talk, and the strip must not move with them.
+                    .when(!small && call.is_some(), |s| s.min_w(px(148.)))
+                    .when(small, |s| s.min_w(px(64.)))
                     .child(title(head, 18.).text_color(ink))
                     .child(
                         div()
                             .text_size(px(12.5))
                             .line_height(px(15.))
                             .text_color(if muted { theme::text() } else { theme::dim() })
-                            .child(match detail {
-                                detail if !small => detail,
-                                _ if muted => "Muted",
-                                "Both talking" => "Both",
-                                "You are talking" => "You",
-                                "They are talking" => "Them",
-                                _ => "Quiet",
-                            }),
+                            .whitespace_nowrap()
+                            .child(detail),
                     ),
             )
         })
@@ -518,13 +525,17 @@ fn record(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> 
         button("record", Some("square"), shown, Look::Lit(theme::red()), cx, |app, _, _| app.send(Request::RecordStop))
             .tooltip(tip("Stops and saves the recording."))
     } else {
-        button("record", Some("circle"), if small { "" } else { "Record" }, Look::Quiet, cx, |app, _, _| {
+        button("record", None, "", Look::Quiet, cx, |app, _, _| {
             app.send(Request::RecordStart { tracks: app.tracks, name: None })
         })
+        .aria_label("Record")
+        .gap_2()
+        .child(div().size(px(13.)).rounded_full().bg(theme::red()))
+        .child(if small { "Rec" } else { "Record" })
         .tooltip(tip("Records you, and anything else in the Recording mix. Find it in the Library."))
     }
     .min_h(px(46.))
-    .px(px(if small { 13. } else { 16. }))
+    .px(px(if small { 11. } else { 16. }))
 }
 
 /// Anything that went wrong.

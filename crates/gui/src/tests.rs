@@ -22,7 +22,7 @@ use xdm100_core::{
     mixer::{Mix, Mixer, MixerAction, PadAction, Send, Source, Virtual},
     protocol::{Effect, Firmware},
     recording::RecordingEntry,
-    settings::{Param, Settings},
+    settings::{Param, Preset, Settings},
     studio::{Finding, Grade, SPECTRUM, Studio, Tune, TuneReport, TuneStep},
     study::{Change, Portrait, Study, StudyRequest, Taste, Through},
     words::{Dictation, Model, Said, Transcript, Who, Word, WordsSettings, WordsState},
@@ -423,6 +423,7 @@ fn recordings_play_seek_rename_and_delete(cx: &mut TestAppContext) {
     };
     assert!((at - 30.0).abs() < 1.0, "{at}");
     click(cx, "rename");
+    cx.simulate_keystrokes("end");
     cx.simulate_input("!");
     cx.simulate_keystrokes("enter");
     let name = "one!".to_owned();
@@ -494,7 +495,17 @@ fn the_voice_set_up_listens_reports_and_goes_back(cx: &mut TestAppContext) {
     let finding = Finding { grade: Grade::Poor, what: "Echo".into(), heard: "A lot.".into(), advice: "Closer.".into() };
     show(cx, Some(Tune::Done(TuneReport { findings: vec![finding], can_undo: true })));
     click(cx, "tune-undo");
-    click(cx, "tune-keep");
+    // A built-in sound cannot take the new one, and one of your own can.
+    assert!(!on_screen(cx, "tune-keep"));
+    app.update(cx, |app, cx| {
+        app.presets.insert("Mine".into(), Preset::default());
+        app.base = Some("Mine".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(on_screen(cx, "tune-keep"));
+    click(cx, "tune-keep-new");
+    app.read_with(cx, |app, _| assert!(app.naming.is_some()));
     assert_eq!(steps(&sent), [TuneStep::Undo, TuneStep::Close]);
     show(cx, Some(Tune::Failed("No voice heard.".into())));
     click(cx, "tune-again");
@@ -551,9 +562,7 @@ fn an_app_is_given_the_voice_effects(cx: &mut TestAppContext) {
         });
         cx.run_until_parked();
         for item in ["listener-155-1", "listener-155-0"] {
-            if page == Page::Mic {
-                click(cx, "listener-155");
-            }
+            click(cx, "listener-155");
             click(cx, item);
         }
         assert_eq!(
@@ -690,9 +699,22 @@ fn switching_one_studio_module_on_is_heard_and_brings_no_other(cx: &mut TestAppC
     click(cx, "clean");
     let studio = last_studio(&sent);
     assert!(studio.deess.on && studio.clean.on);
+    assert!(!on_screen(cx, "studio"), "the main switch is only in the way while it is on");
+    app.update(cx, |app, cx| {
+        app.page = Page::Firmware;
+        cx.notify();
+    });
+    cx.run_until_parked();
     click(cx, "studio");
     let studio = last_studio(&sent);
     assert!(!studio.on && studio.deess.on && studio.clean.on, "the modules wait for the main switch");
+    app.update(cx, |app, cx| {
+        app.page = Page::Mic;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "studio");
+    assert!(last_studio(&sent).on, "off, it stands on the page of the sound too");
 }
 
 #[gpui::test]
@@ -1035,10 +1057,16 @@ fn past_calls_open_and_are_forgotten_after_a_yes(cx: &mut TestAppContext) {
     let folder = std::env::temp_dir();
     let kept = past(5, folder.to_str());
     tell(&app, cx, Event::PastCalls(vec![kept.clone(), past(4, Some("/not/there"))]));
-    // The call that just ended is open, so only the other one is a row.
-    assert!(!on_screen(cx, "call-0"));
+    // The call that just ended is open.
+    assert!(on_screen(cx, "call-recording"));
     click(cx, "call-1");
-    assert!(on_screen(cx, "call-0") && !on_screen(cx, "call-recording"));
+    assert!(!on_screen(cx, "call-recording"));
+    click(cx, "call-forget");
+    click(cx, "call-forget-no");
+    assert_eq!(requests(&sent), []);
+    click(cx, "call-forget");
+    click(cx, "call-forget-yes");
+    assert_eq!(requests(&sent), [Request::ForgetCall(4)]);
     click(cx, "call-0");
     click(cx, "calls-clear");
     click(cx, "calls-clear-no");
@@ -1059,11 +1087,77 @@ fn past_calls_open_and_are_forgotten_after_a_yes(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_long_history_starts_short(cx: &mut TestAppContext) {
     let (app, _, cx) = open(cx, OLD, Page::Calls);
-    let calls = (0..9).rev().map(|started_unix| PastCall { started_unix, ..PastCall::default() });
+    cx.simulate_resize(size(px(1280.), px(6000.)));
+    let calls = (0..50).rev().map(|started_unix| PastCall { started_unix, ..PastCall::default() });
     tell(&app, cx, Event::PastCalls(calls.collect()));
-    assert!(on_screen(cx, "call-6") && !on_screen(cx, "call-7"));
+    assert!(on_screen(cx, "call-39") && !on_screen(cx, "call-40"));
     click(cx, "calls-all");
-    assert!(on_screen(cx, "call-8") && !on_screen(cx, "calls-all"));
+    app.read_with(cx, |app, _| assert!(app.all_calls));
+    assert!(on_screen(cx, "call-49") && !on_screen(cx, "calls-all"));
+}
+
+#[gpui::test]
+fn a_past_call_is_read_while_another_goes_on(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Calls);
+    tell(&app, cx, Event::PastCalls(vec![PastCall { started_unix: 4, ..PastCall::default() }]));
+    tell(&app, cx, Event::Call(Some(Call::default())));
+    assert!(!on_screen(cx, "call-forget"), "the call going on comes first");
+    click(cx, "call-0");
+    assert!(on_screen(cx, "call-forget"));
+    click(cx, "call-now");
+    assert!(!on_screen(cx, "call-forget"));
+}
+
+#[gpui::test]
+fn a_sound_gets_another_name_and_keeps_its_place(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Mic);
+    app.update(cx, |app, cx| {
+        app.presets.insert("Mine".into(), Preset::default());
+        app.presets.insert("Other".into(), Preset::default());
+        app.base = Some("Mine".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let rename = |cx: &mut VisualTestContext, from: &str, to: &str| {
+        click(cx, &format!("rename-{from}"));
+        // The old name is marked, so the first letter replaces it.
+        cx.simulate_input(to);
+        click(cx, "rename-yes");
+    };
+    rename(cx, "Mine", "Evening");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.presets.keys().collect::<Vec<_>>(), ["Evening", "Other"]);
+        assert_eq!(app.base.as_deref(), Some("Evening"));
+        assert_eq!(app.problem, None);
+    });
+    rename(cx, "Evening", "Other");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.presets.len(), 2, "no sound is written over");
+        assert!(app.problem.is_some());
+    });
+}
+
+#[gpui::test]
+fn undo_says_what_it_takes_back(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Mic);
+    app.read_with(cx, |app, _| assert_eq!(app.going_back(false), None));
+    app.update(cx, |app, cx| app.edit_studio(cx, |s| {
+        s.on = true;
+        s.clean.on = !s.clean.on;
+    }));
+    let words = app.read_with(cx, |app, _| app.going_back(false)).expect("something to take back");
+    assert_ne!(words, "the last change");
+    // Not while a name is typed.
+    click(cx, "save-preset");
+    cx.simulate_input("Two words");
+    cx.simulate_keystrokes("ctrl-z ctrl-backspace");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.naming.as_deref(), Some("Two "));
+        assert!(app.going_back(false).is_some());
+    });
+    cx.simulate_keystrokes("ctrl-a x escape");
+    app.update(cx, |app, cx| app.go_back(false, cx));
+    app.read_with(cx, |app, _| assert!(app.going_back(false).is_none() && app.going_back(true).is_some()));
 }
 
 /// Three paragraphs: "Um, first point here", "second point" after a long pause, and an answer.

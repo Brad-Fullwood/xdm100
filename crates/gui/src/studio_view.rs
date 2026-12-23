@@ -3,8 +3,9 @@ use crate::{
     app::MicApp,
     chart::{Frame, PITCHES, Row, pitches},
     controls::{
-        Control, Look, about, button, dial, format, lamp, on_plate, tip, title, toggle,
+        Control, about, dial, format, lamp, on_plate, tip, title, toggle,
     },
+    editors::Choice,
     hero::Shared,
     light::{self, Screen},
     theme,
@@ -49,7 +50,7 @@ const CURVES: [(&str, &str, [f64; 5]); 4] = [
     ("Flat", "Changes nothing.", [0.0; 5]),
     (
         "Clear on calls",
-        "Less boom and mud, more of the edges of words. Easy to follow on small speakers.",
+        "Less boom, and every word easy to follow.",
         [-3.0, -3.0, -1.0, 3.0, 1.0],
     ),
     ("Warm", "Fuller and closer, for a thin voice.", [3.0, -2.0, 0.0, 1.0, -1.0]),
@@ -86,25 +87,33 @@ fn band_colour(band: usize) -> Hsla {
     theme::paint([6, 2, 5, 8, 1][band])
 }
 
-/// The picture, the dials of the chosen point, and curves to start from. In a small window the dials come first.
-pub fn equaliser(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
+/// The curves to start from.
+pub fn curves(app: &MicApp) -> Vec<Choice> {
+    CURVES
+        .into_iter()
+        .map(|(name, words, gains)| {
+            let bands = curve(gains);
+            Choice {
+                id: format!("curve-{name}"),
+                name,
+                words,
+                chosen: app.studio.eq.bands == bands,
+                pick: Box::new(move |app, cx| {
+                    app.edit_studio(cx, |s| {
+                        s.eq.bands = bands;
+                        switch(s, |s| s.eq.on = true);
+                    })
+                }),
+            }
+        })
+        .collect()
+}
+
+/// The picture and the dials of the chosen point, with the curves to start from beside them. In a small window the
+/// dials come first.
+pub fn equaliser(app: &MicApp, starts: Option<Div>, small: bool, cx: &mut Context<MicApp>) -> Div {
     let eq = &app.studio.eq;
     let on = eq.on && app.studio.on;
-    let mut starts = div().flex().flex_wrap().gap_2();
-    for (name, words, gains) in CURVES {
-        let bands = curve(gains);
-        let look = if eq.bands == bands { Look::InkChosen } else { Look::Ink };
-        starts = starts.child(
-            button(format!("curve-{name}"), None, name, look, cx, move |app, _, cx| {
-                app.edit_studio(cx, |s| {
-                    s.eq.bands = bands;
-                    switch(s, |s| s.eq.on = true);
-                })
-            })
-            .tooltip(tip(words)),
-        );
-    }
-    let starts = div().flex().flex_col().gap_1().child(about("Start from")).child(starts);
     let i = app.band;
     let band = eq.bands[i];
     let (name, words) = BANDS[i];
@@ -119,7 +128,7 @@ pub fn equaliser(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     let chosen = div()
         .flex()
         .flex_1()
-        .min_w(px(if small { 150. } else { 230. }))
+        .min_w(px(if small { 150. } else { 210. }))
         .items_center()
         .gap_3()
         .child(lamp(band.on, band_colour(i), 18.))
@@ -134,9 +143,9 @@ pub fn equaliser(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     let page = div().flex().flex_col().map(|s| if small { s.gap(px(6.)) } else { s.gap_3() });
     let screen = screen(app, on, small, cx);
     if small {
-        return page.child(row.child(dials).child(chosen)).child(screen.flex_none().h(px(178.))).child(starts);
+        return page.child(row.child(dials).child(chosen)).child(screen.flex_none().h(px(140.)));
     }
-    page.child(screen.flex_1().min_h(px(190.))).child(row.child(dials).child(chosen).child(starts.flex_none()))
+    page.child(screen.flex_1().min_h(px(190.))).child(row.child(dials).child(chosen).children(starts.map(|s| s.flex_none().max_w(relative(0.52)))))
 }
 
 /// Change which modules run. When studio sound as a whole was off, only the changed one comes on, so
@@ -181,19 +190,26 @@ fn screen(app: &MicApp, on: bool, small: bool, cx: &mut Context<MicApp>) -> Div 
     for (i, band) in bands.iter().enumerate() {
         plot = plot.child(handle(i, band, i == selected, on, cx));
     }
+    // Something is only taken out while one of these works.
+    let takes = app.studio.on
+        && (app.studio.clean.on || app.studio.deess.on || (on && bands.iter().any(|b| b.on && b.gain < 0.0)));
+    let levels = [-20.0, -40.0, -60.0].map(|db: f32| (spectrum_height(db), SharedString::from(format!("{db:.0} dB"))));
     let gains: &[f64] = if small { &[12.0, 0.0, -12.0] } else { &[12.0, 6.0, 0.0, -6.0, -12.0] };
     Frame {
         keys: match (small, app.studio.on) {
             (true, _) => vec![],
-            (_, true) => vec![(theme::live(), "What apps hear".into()), (theme::exciter(), "Taken out on this computer".into())],
+            (_, true) => std::iter::once((theme::live(), "What apps hear".into()))
+                .chain(takes.then(|| (theme::exciter(), "Taken out on this computer".into())))
+                .collect(),
             _ => vec![(theme::live(), "The plain mic".into())],
         },
         corner: (!small).then(|| if on { "The line is what the equaliser adds or takes away" } else { "Off: the tone stays as it is" }.into()),
         rows: vec![Row {
             left: gains.iter().map(|g| (EQ_GAIN.position(*g) as f32, format!("{g:+.0}").replace("+0", "0 dB").into())).collect(),
-            right: vec![],
+            right: if small { vec![] } else { levels.into() },
+            tints: [None, Some(theme::live())],
             height: None,
-            plot: plot.into_any_element(),
+            plot: Some(plot.into_any_element()),
         }],
         below: pitches(),
     }

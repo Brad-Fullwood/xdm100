@@ -1,7 +1,7 @@
 //! The Firmware page: what the mic runs, and updating it in three steps.
 use crate::{
     app::{Confirm, MicApp},
-    controls::{Look, blocked, button, icon, lamp, note, panel, plate, title},
+    controls::{Look, blocked, button, icon, lamp, note, on_rack, panel, plate, title, toggle},
     hero, theme,
     workers::{FirmwareRequest, FirmwareTask, Progress},
 };
@@ -39,6 +39,18 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         Some(Ok(_)) => page.child(steps(app, &latest, up_to_date, cx)),
     }
     .child(crate::mic_view::knob_press(app, cx))
+    .child(
+        panel()
+            .child(toggle(
+                "studio",
+                "The steps on this computer: De-noise, De-esser, Equaliser and Steady",
+                app.studio.on,
+                on_rack(theme::live()),
+                cx,
+                crate::studio_view::flip_all,
+            ))
+            .child(note("They run for every app and delay your voice by 0.02 seconds, which nobody notices on a call.")),
+    )
 }
 
 fn again(cx: &mut Context<MicApp>) -> Div {

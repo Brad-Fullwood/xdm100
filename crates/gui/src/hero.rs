@@ -67,6 +67,14 @@ pub fn shown(kind: Layer, colour: Hsla, width: f32, window: &Window) -> Img {
 }
 
 /// Plays back what was said, again and again, while the dials are being turned.
+/// What the mic check plays.
+#[derive(Clone, Copy, PartialEq)]
+enum Heard {
+    Yours,
+    Call,
+    Other,
+}
+
 pub fn mic_check(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<Div> {
     let check = app.state.check.as_ref()?;
     let muted = app.muted();
@@ -120,7 +128,18 @@ pub fn mic_check(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<
             let levels: Vec<f32> = app.history.borrow().latest(90).into_iter().map(|v| if talking { v } else { v * 0.35 }).collect();
             waveform(levels, None, colour.opacity(if talking { 1.0 } else { 0.5 }), vec![], vec![]).into_any_element()
         });
-    let ways = [(false, "Straight".into()), (true, if small { "As a call" } else { "As a call sends it" }.into())];
+    // One choice of what is played, so that nothing else has to be compared while it runs.
+    let other = app.against.clone().filter(|name| app.saved(name).is_some()).unwrap_or_else(|| "Plain mic".into());
+    let ways = [
+        (Heard::Yours, "Your sound".into()),
+        (Heard::Call, if small { "As a call" } else { "As a call sends it" }.into()),
+        (Heard::Other, other.into()),
+    ];
+    let way = match (app.kept.is_some(), check.as_call) {
+        (true, _) => Heard::Other,
+        (_, true) => Heard::Call,
+        _ => Heard::Yours,
+    };
     let row = div()
         .flex()
         .items_center()
@@ -158,17 +177,22 @@ pub fn mic_check(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<
             )
         })
         .child(
-            choices("check-call", ways, &check.as_call, theme::cream(), cx, |app, to, cx| {
+            choices("check-call", ways, &way, theme::cream(), cx, |app, to, cx| {
+                app.hear_plain(to == Heard::Other, cx);
                 let Some(check) = &mut app.state.check else { return };
-                check.as_call = to;
-                app.send(Request::MicCheckAsCall(to));
+                let as_call = to == Heard::Call;
+                if check.as_call != as_call {
+                    check.as_call = as_call;
+                    app.send(Request::MicCheckAsCall(as_call));
+                }
                 cx.notify();
             })
             .flex_none()
             .id("check-as")
             .tooltip(tip(
-                "Straight is what leaves this computer. A call squeezes that to 32 kbit/s with Opus, where calls in \
-                 a browser start. Teams also cleans the sound in its own way, and that is not copied here.",
+                "Your sound is what leaves this computer. A call squeezes that to 32 kbit/s with Opus, where calls in \
+                 a browser start. Teams also cleans the sound in its own way, and that is not copied here. The steps \
+                 inside the mic change when you talk again.",
             )),
         );
     let bar = panel()

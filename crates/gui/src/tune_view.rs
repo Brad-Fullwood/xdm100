@@ -1,8 +1,8 @@
 //! Voice set-up: it listens to the room and to the voice, and says what it heard and changed.
 use crate::{
-    app::MicApp,
+    app::{InputField, MicApp},
     chart::{Frame, Row},
-    controls::{Look, about, button, icon, lamp, plate, title},
+    controls::{Look, about, button, choices, icon, lamp, plate, tip, title},
     editors::level_marks,
     history::{self, View},
     theme,
@@ -21,16 +21,17 @@ from me. Thanks for listening.";
 
 const LIGHTS: usize = 40;
 
-pub fn render(app: &MicApp, tune: &Tune, small: bool, cx: &mut Context<MicApp>) -> Div {
+pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, cx: &mut Context<MicApp>) -> Div {
     match tune {
         Tune::Quiet { left } => {
             let part = 1.0 - left / 3.0;
-            sheet(0, small, cx)
+            sheet(0, small, wide, cx)
                 .child(says("Stay quiet for a moment", "It hears your room first: fans, the computer, the street.", small))
-                .child(lights("Listening to the room", part))
+                .children(overheard(app))
+                .child(lights("Listening to the room", part, format!("{:.0} s left", left.ceil())))
                 .child(levels(app, "The room, live", small))
         }
-        Tune::Speak { heard } if *heard < 1.0 => sheet(1, small, cx)
+        Tune::Speak { heard } if *heard < 1.0 => sheet(1, small, wide, cx)
             .child(says("Read this aloud", "Sit where you sit on calls, and talk as loudly as you do there.", small))
             .child(
                 div()
@@ -44,14 +45,18 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, cx: &mut Context<MicApp>) 
                     .map(|s| if small { s.p_3().text_size(px(17.)).line_height(px(25.)) } else { s.px_8().py_6().text_size(px(27.)).line_height(px(41.)) })
                     .child(div().flex_1().min_w_0().max_w(px(1080.)).child(TEXT)),
             )
-            .child(lights("How much of your voice it has", *heard))
+            .children(overheard(app))
+            .child(lights("How much of your voice it has", *heard, match (*heard * 100.0).round() {
+                0.0 => "Waiting for your voice".into(),
+                part => format!("{part:.0}% of what it needs"),
+            }))
             .child(levels(app, "Your voice, live", small)),
-        Tune::Speak { .. } => sheet(2, small, cx)
+        Tune::Speak { .. } => sheet(2, small, wide, cx)
             .child(says("Working out your sound", "This takes a second.", small))
-            .child(lights("Working out your sound", 1.0))
+            .child(lights("Working out your sound", 1.0, "Nearly done".into()))
             .child(levels(app, "Your voice, live", small)),
-        Tune::Done(report) => done(app, report, small, cx),
-        Tune::Failed(why) => sheet(0, small, cx)
+        Tune::Done(report) => done(app, report, small, wide, cx),
+        Tune::Failed(why) => sheet(0, small, wide, cx)
             .child(says("That did not work", why.clone(), small))
             .child(
                 div()
@@ -90,12 +95,13 @@ fn step(step: TuneStep) -> impl Fn(&mut MicApp, &mut gpui::Window, &mut Context<
 }
 
 pub fn start(app: &mut MicApp, _: &mut gpui::Window, _: &mut Context<MicApp>) {
+    app.before_tune = Some(app.kept.clone().unwrap_or_else(|| app.whole()));
     app.send(Request::MicCheck(false));
     app.send(Request::Tune(TuneStep::Start));
 }
 
 /// The plate, with how far along it is and a way out.
-fn sheet(at: usize, small: bool, cx: &mut Context<MicApp>) -> Div {
+fn sheet(at: usize, small: bool, wide: bool, cx: &mut Context<MicApp>) -> Div {
     let mark = |i: usize, name: &'static str| {
         let (now, past) = (i == at, i < at);
         div()
@@ -117,7 +123,7 @@ fn sheet(at: usize, small: bool, cx: &mut Context<MicApp>) -> Div {
                     .font_weight(FontWeight::MEDIUM)
                     .child(if past { icon("check", 14., theme::ink()).into_any_element() } else { (i + 1).to_string().into_any_element() }),
             )
-            .when(!small || now, |s| s.child(title(name, 18.)))
+            .when(wide || now, |s| s.child(title(name, 18.)))
     };
     let mut row = div().flex().flex_none().items_center().gap_3();
     for (i, name) in ["The room", "Your voice", "Your sound"].into_iter().enumerate() {
@@ -136,8 +142,33 @@ fn says(head: impl Into<SharedString>, words: impl Into<SharedString>, small: bo
         .child(about(words).text_size(px(if small { 15. } else { 18. })).line_height(px(if small { 20. } else { 25. })))
 }
 
+/// The plain mic goes to every app while it listens, so whoever is in a call should know.
+fn overheard(app: &MicApp) -> Option<Div> {
+    let apps = app.hearing();
+    let who = match apps.as_slice() {
+        [] => return None,
+        [one] => format!("{one} hears this too."),
+        more => format!("{} hear this too.", more.join(" and ")),
+    };
+    Some(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_2()
+            .rounded_md()
+            .bg(theme::well())
+            .text_color(theme::amber())
+            .child(icon("triangle-alert", 20., theme::amber()))
+            .child(title(who, 19.))
+            .child(div().flex_1().min_w_0().text_color(theme::text()).child("In a call? Mute yourself in that app first, not here.")),
+    )
+}
+
 /// How much it has heard of what it needs.
-fn lights(name: &'static str, part: f32) -> AnyElement {
+fn lights(name: &'static str, part: f32, left: String) -> AnyElement {
     let lit = (part.clamp(0.0, 1.0) * LIGHTS as f32).round() as usize;
     div()
         .id("tune-progress")
@@ -145,13 +176,17 @@ fn lights(name: &'static str, part: f32) -> AnyElement {
         .aria_label(name)
         .flex()
         .flex_none()
+        .items_center()
         .gap(px(4.))
         .p(px(5.))
+        .pr_3()
         .rounded_md()
         .bg(theme::well())
+        .text_color(theme::text())
         .children((0..LIGHTS).map(|i| {
             div().flex_1().h(px(12.)).rounded_sm().bg(if i < lit { theme::live() } else { theme::panel() })
         }))
+        .child(div().flex_none().w(px(168.)).text_right().child(left))
         .into_any_element()
 }
 
@@ -171,14 +206,14 @@ fn levels(app: &MicApp, name: &'static str, small: bool) -> Div {
     Frame {
         keys: vec![(theme::live(), name.into())],
         corner: None,
-        rows: vec![Row { left: level_marks(small), right: vec![], height: None, plot }],
+        rows: vec![Row { left: level_marks(small), plot: Some(plot), ..Row::default() }],
         below: vec![(0.0, "8 seconds ago".into()), (1.0, "Now".into())],
     }
     .build()
     .map(|s| if small { s.flex_none().h(px(150.)) } else { s.flex_1().min_h(px(130.)) })
 }
 
-fn done(app: &MicApp, report: &TuneReport, small: bool, cx: &mut Context<MicApp>) -> Div {
+fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, cx: &mut Context<MicApp>) -> Div {
     let poor = report.findings.iter().filter(|f| f.grade == Grade::Poor).count();
     let (head, words) = match poor {
         0 => ("Your mic is set up for your voice", "The new sound is on now, for every app. This is what it heard and what it did."),
@@ -191,29 +226,68 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, cx: &mut Context<MicApp>
             .flex_shrink_0()
             .gap_3()
             .children(pair.iter().map(|f| card(f)))
-            .when(pair.len() == 1 && report.findings.len() > 1, |s| s.child(div().flex_1()))
     };
-    let across = if small { 1 } else { 2 };
-    sheet(2, small, cx)
+    let across = if small { 1 } else if wide { 3 } else { 2 };
+    let next = div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap_3()
+        .children(keep(app, cx))
+        .when(app.state.check.is_none(), |s| {
+            s.child(button("tune-hear", Some("play"), "Hear yourself back", Look::Ink, cx, |app, _, _| {
+                app.send(Request::MicCheck(true))
+            }))
+        })
+        .when(app.before_tune.is_some(), |s| {
+            s.child(
+                choices(
+                    "tune-compare",
+                    [(true, "Before".into()), (false, "After".into())],
+                    &app.kept.is_some(),
+                    theme::amber(),
+                    cx,
+                    |app, before, cx| app.hear_before(before, cx),
+                )
+                .id("tune-compare")
+                .tooltip(tip("Switches between your old sound and the new one, at the new gain. Everyone hears the one that is lit.")),
+            )
+        })
+        .when(report.can_undo, |s| {
+            s.child(button("tune-undo", Some("undo-2"), "Put my old sound back", Look::Ink, cx, |app, _, cx| {
+                app.hear_before(false, cx);
+                app.send(Request::Tune(TuneStep::Undo));
+            }))
+        });
+    // What to do next stands above the findings, so that no window cuts it off.
+    sheet(2, small, wide, cx)
         .child(says(head, words, small))
+        .child(next)
         .child(div().flex().flex_col().flex_grow_1().flex_shrink_0().gap_3().children(report.findings.chunks(across).map(row)))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .flex_wrap()
-                .items_center()
-                .gap_3()
-                .child(button("tune-keep", Some("check"), "Keep this sound", Look::InkChosen, cx, step(TuneStep::Close)))
-                .when(app.state.check.is_none(), |s| {
-                    s.child(button("tune-hear", Some("play"), "Hear yourself back", Look::Ink, cx, |app, _, _| {
-                        app.send(Request::MicCheck(true))
-                    }))
-                })
-                .when(report.can_undo, |s| {
-                    s.child(button("tune-undo", Some("undo-2"), "Put my old sound back", Look::Ink, cx, step(TuneStep::Undo)))
-                }),
-        )
+}
+
+/// The new sound goes into the one that was in use, or gets a name of its own. A built-in sound cannot be changed.
+fn keep(app: &MicApp, cx: &mut Context<MicApp>) -> Vec<gpui::Stateful<Div>> {
+    fn close(app: &mut MicApp, cx: &mut Context<MicApp>) {
+        app.hear_before(false, cx);
+        app.before_tune = None;
+        app.send(Request::Tune(TuneStep::Close));
+    }
+    let own = app.base.clone().filter(|name| app.presets.contains_key(name));
+    let look = if own.is_some() { Look::Ink } else { Look::InkChosen };
+    let new = button("tune-keep-new", Some("plus"), "Keep it as a new sound", look, cx, |app, window, cx| {
+        close(app, cx);
+        app.naming = Some(String::new());
+        app.type_into(InputField::PresetName, window, cx);
+    });
+    let into = own.map(|name| {
+        button("tune-keep", Some("check"), format!("Keep it in \"{name}\""), Look::InkChosen, cx, move |app, _, cx| {
+            close(app, cx);
+            app.save_sound(name.clone(), cx);
+        })
+    });
+    into.into_iter().chain([new]).collect()
 }
 
 fn card(found: &Finding) -> Div {

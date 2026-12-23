@@ -117,6 +117,41 @@ pub struct Whole {
     pub(crate) studio: Studio,
 }
 
+impl Whole {
+    /// What is not the same in another sound, in words.
+    fn differences(&self, other: &Self) -> Vec<String> {
+        let mut found = vec![];
+        if self.sound.high_pass != other.sound.high_pass {
+            found.push("the rumble cut".to_owned());
+        }
+        for step in crate::sound_view::Step::ALL {
+            let Some(effect) = step.effect() else { continue };
+            if self.sound.enabled.contains(&effect) != other.sound.enabled.contains(&effect) {
+                found.push(format!("the switch of the {}", step.name()));
+            }
+            found.extend(
+                settings::Param::ALL
+                    .into_iter()
+                    .filter(|p| p.effect() == effect && self.sound.get(*p) != other.sound.get(*p))
+                    .map(|p| format!("{} of the {}", p.spec().label, step.name())),
+            );
+        }
+        let (a, b) = (&self.studio, &other.studio);
+        for (name, same) in [
+            ("the switch of all steps on this computer", a.on == b.on),
+            ("the De-noise step", a.clean == b.clean),
+            ("the De-esser", a.deess == b.deess),
+            ("the Equaliser", a.eq == b.eq),
+            ("the Steady step", a.steady == b.steady),
+        ] {
+            if !same {
+                found.push(name.to_owned());
+            }
+        }
+        found
+    }
+}
+
 /// Changes closer together than this are undone in one step, such as the turn of a dial.
 const ONE_CHANGE: Duration = Duration::from_millis(900);
 const UNDO_STEPS: usize = 60;
@@ -124,11 +159,15 @@ const UNDO_STEPS: usize = 60;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputField {
     PresetName,
+    /// Another name for a saved sound.
+    SoundName,
     PadName,
     MarkerLabel,
     RecordingName,
     CallApp,
     Search,
+    /// The name of a recording to find.
+    Library,
     Term,
 }
 
@@ -140,6 +179,8 @@ pub enum Confirm {
     ClearPad(u8),
     ResetMixer,
     ClearCalls,
+    /// The past call that started then.
+    ForgetCall(u64),
     ForgetSound(String),
     /// Stop taking notes and throw them away.
     DropNotes,
@@ -227,6 +268,8 @@ pub struct MicApp {
     pub(crate) held_pad: Option<u8>,
     pub(crate) recordings: Vec<RecordingEntry>,
     pub(crate) selected_recording: Option<PathBuf>,
+    pub(crate) library_search: String,
+    pub(crate) library_kind: recordings_view::Kind,
     pub(crate) lab: Lab,
     pub(crate) tracks: Tracks,
     pub(crate) export_preset: ExportPreset,
@@ -239,7 +282,7 @@ pub struct MicApp {
     /// A name or term being typed for the vocabulary.
     term: String,
     /// The copy button that was just pressed.
-    pub(crate) copied: Option<&'static str>,
+    pub(crate) copied: Option<SharedString>,
     pub(crate) firmware_check: Option<Result<FirmwareCheck, String>>,
     /// The firmware step running now, or the last one.
     pub(crate) firmware_task: Option<(FirmwareTask, Progress)>,
@@ -255,7 +298,13 @@ pub struct MicApp {
     pub(crate) mix_meters: BTreeMap<Mix, [Peak; 2]>,
     pub(crate) presets: BTreeMap<String, Preset>,
     pub(crate) naming: Option<String>,
+    /// A sound that gets another name, and what is typed so far.
+    pub(crate) renaming_sound: Option<(String, String)>,
+    /// The sound from before the set-up, to compare the new one with.
+    pub(crate) before_tune: Option<Whole>,
     active_input: Option<InputField>,
+    /// The whole text of that field is marked, and the next key replaces it.
+    all_marked: bool,
     input_focus: FocusHandle,
     pub(crate) problem: Option<String>,
     pub(crate) grab: Option<Grab>,
@@ -351,6 +400,8 @@ impl MicApp {
             held_pad: None,
             recordings: Vec::new(),
             selected_recording: None,
+            library_search: String::new(),
+            library_kind: recordings_view::Kind::All,
             lab: Lab::new(),
             tracks: Tracks::Stereo,
             export_preset: ExportPreset::Spotify,
@@ -375,7 +426,10 @@ impl MicApp {
             mix_meters: BTreeMap::new(),
             presets,
             naming: None,
+            renaming_sound: None,
+            before_tune: None,
             active_input: None,
+            all_marked: false,
             input_focus: cx.focus_handle(),
             problem,
             grab: None,
@@ -479,6 +533,7 @@ impl MicApp {
                 }
                 self.recordings = list;
                 self.look_at_voice();
+                self.follow_call(cx);
             }
             Update::Service(Event::ExportResult { output, error }) => {
                 let text = self.reading.saving.take_if(|path| !self.exporting || Some(&*path) == output.as_ref());
@@ -497,15 +552,20 @@ impl MicApp {
                 if call.is_none() && self.confirm == Some(Confirm::DropNotes) {
                     self.confirm = None;
                 }
+                // A call that starts is the one to look at.
+                if self.call.is_none() && call.is_some() {
+                    self.selected_call = None;
+                }
                 self.call = call;
             }
             Update::Service(Event::PastCalls(calls)) => {
                 let newest = |calls: &[PastCall]| calls.first().map(|c| c.started_unix);
                 // A call that just ended is the one to look at.
                 if newest(&calls) != newest(&self.past_calls) {
-                    self.selected_call = newest(&calls);
+                    self.selected_call = None;
                 }
                 self.past_calls = calls;
+                self.follow_call(cx);
             }
             Update::Service(Event::Transcript { dir, transcript }) => {
                 self.receive_transcript(dir, transcript);
@@ -549,7 +609,7 @@ impl MicApp {
         cx.notify();
     }
 
-    fn whole(&self) -> Whole {
+    pub(crate) fn whole(&self) -> Whole {
         Whole { sound: self.settings.sound.clone(), studio: self.studio.clone() }
     }
 
@@ -583,8 +643,20 @@ impl MicApp {
         cx.notify();
     }
 
-    pub(crate) fn can_undo(&self) -> [bool; 2] {
-        [!self.undo.is_empty(), !self.redo.is_empty()]
+    /// What an undo or a redo would change, for its tooltip.
+    pub(crate) fn going_back(&self, forward: bool) -> Option<String> {
+        let (to, base) = if forward { self.redo.last() } else { self.undo.last() }?;
+        if *base != self.base
+            && let Some(name) = base
+        {
+            return Some(format!("back to the sound \"{name}\""));
+        }
+        let now = self.kept.clone().unwrap_or_else(|| self.whole());
+        Some(match now.differences(to).as_slice() {
+            [] => "the last change".into(),
+            [one] => one.clone(),
+            [one, more @ ..] => format!("{one} and {} more", more.len()),
+        })
     }
 
     pub(crate) fn go_back(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -612,6 +684,18 @@ impl MicApp {
             }
             (false, Some(whole)) => self.put(whole, cx),
             (_, kept) => self.kept = kept,
+        }
+    }
+
+    /// Hear the sound from before the set-up, or the new one again.
+    pub(crate) fn hear_before(&mut self, before: bool, cx: &mut Context<Self>) {
+        match (before, self.kept.take(), self.before_tune.clone()) {
+            (true, None, Some(old)) => {
+                self.kept = Some(self.whole());
+                self.put(old, cx);
+            }
+            (false, Some(new), _) => self.put(new, cx),
+            (_, kept, _) => self.kept = kept,
         }
     }
 
@@ -815,12 +899,17 @@ impl MicApp {
             Page::Mixer => self.send(Request::ListDevices),
             Page::Recordings => {
                 self.send(Request::ListRecordings);
+                self.send(Request::ListCalls);
                 self.open_transcript();
             }
             Page::Firmware => {
                 let _ = self.workers.firmware.send(FirmwareRequest::Check);
             }
-            Page::Calls => self.send(Request::ListCalls),
+            Page::Calls => {
+                self.send(Request::ListCalls);
+                self.send(Request::ListRecordings);
+                self.follow_call(cx);
+            }
             Page::Voice => {
                 self.send(Request::ListRecordings);
                 self.open_transcript();
@@ -1101,10 +1190,33 @@ impl MicApp {
     }
 
     pub(crate) fn store_presets(&mut self, cx: &mut Context<Self>) {
+        // A test must not write over the sounds of whoever runs it.
+        if cfg!(test) {
+            return cx.notify();
+        }
         self.problem = settings::save_presets(&self.presets)
             .err()
             .map(|e| format!("{e:#}"));
         cx.notify();
+    }
+
+    fn rename_sound(&mut self, from: String, to: String, cx: &mut Context<Self>) {
+        if to.is_empty() || to == from {
+            return;
+        }
+        if self.sound_names().contains(&to) {
+            self.problem = Some(format!("There is a sound called \"{to}\" already."));
+            return;
+        }
+        let Some(preset) = self.presets.remove(&from) else { return };
+        self.presets.insert(to.clone(), preset);
+        let bases = self.undo.iter_mut().chain(&mut self.redo).map(|(_, base)| base);
+        for name in bases.chain([&mut self.base, &mut self.against]) {
+            if name.as_ref() == Some(&from) {
+                *name = Some(to.clone());
+            }
+        }
+        self.store_presets(cx);
     }
 
     pub(crate) fn firmware(&self) -> Option<Firmware> {
@@ -1114,6 +1226,7 @@ impl MicApp {
     fn field_value(&self, field: InputField) -> String {
         match field {
             InputField::PresetName => self.naming.clone().unwrap_or_default(),
+            InputField::SoundName => self.renaming_sound.as_ref().map(|(_, to)| to.clone()).unwrap_or_default(),
             InputField::PadName => self
                 .pads
                 .get(&self.selected_pad)
@@ -1123,6 +1236,7 @@ impl MicApp {
             InputField::RecordingName => self.renaming.clone().unwrap_or_default(),
             InputField::CallApp => self.call_app.clone(),
             InputField::Search => self.reading.search.clone(),
+            InputField::Library => self.library_search.clone(),
             InputField::Term => self.term.clone(),
         }
     }
@@ -1130,6 +1244,11 @@ impl MicApp {
     fn set_field_value(&mut self, field: InputField, value: String, cx: &mut Context<Self>) {
         match field {
             InputField::PresetName => self.naming = Some(value),
+            InputField::SoundName => {
+                if let Some((_, to)) = &mut self.renaming_sound {
+                    *to = value;
+                }
+            }
             InputField::PadName => self.edit_pad(cx, |pad| pad.name = value),
             InputField::MarkerLabel => self.marker_label = value,
             InputField::RecordingName => self.renaming = Some(value),
@@ -1138,14 +1257,29 @@ impl MicApp {
                 self.reading.search = value;
                 self.reading.find();
             }
+            InputField::Library => self.library_search = value,
             InputField::Term => self.term = value,
         }
     }
 
     pub(crate) fn type_into(&mut self, field: InputField, window: &mut Window, cx: &mut Context<Self>) {
         self.active_input = Some(field);
+        self.all_marked = false;
         window.focus(&self.input_focus, cx);
         cx.notify();
+    }
+
+    /// For a name that is there already: it is marked, so typing replaces it.
+    pub(crate) fn type_over(&mut self, field: InputField, window: &mut Window, cx: &mut Context<Self>) {
+        self.type_into(field, window, cx);
+        self.all_marked = true;
+    }
+
+    fn undo_key(&mut self, forward: bool, window: &Window, cx: &mut Context<Self>) {
+        // While a name is typed the sound stays as it is.
+        if self.active_input.is_none() || !self.input_focus.is_focused(window) {
+            self.go_back(forward, cx);
+        }
     }
 
     /// Finish typing: Enter, or the button beside the field.
@@ -1162,6 +1296,12 @@ impl MicApp {
                         self.presets.insert(text, Preset { sound: self.sound().clone(), studio: None });
                         self.store_presets(cx);
                     }
+                }
+            }
+            InputField::SoundName => {
+                self.active_input = None;
+                if let Some((from, _)) = self.renaming_sound.take() {
+                    self.rename_sound(from, text, cx);
                 }
             }
             InputField::MarkerLabel => {
@@ -1187,6 +1327,7 @@ impl MicApp {
                 }
             }
             InputField::Search => self.reading.next_hit(false),
+            InputField::Library => self.active_input = None,
             InputField::Term => {
                 self.term.clear();
                 self.edit_words(cx, |s| {
@@ -1202,16 +1343,35 @@ impl MicApp {
 
     fn handle_input_key(&mut self, field: InputField, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let max_len: usize = match field {
-            InputField::RecordingName | InputField::Search | InputField::Term => 80,
+            InputField::RecordingName | InputField::Search | InputField::Library | InputField::Term => 80,
             _ => 30,
         };
         let mut val = self.field_value(field);
+        let held = event.keystroke.modifiers;
+        let control = held.control || held.platform;
+        let types = event.keystroke.key_char.as_ref().is_some_and(|c| !c.chars().any(char::is_control));
+        if self.all_marked && (types || matches!(event.keystroke.key.as_str(), "backspace" | "delete" | "v")) {
+            val.clear();
+        }
+        // Shift alone comes here too, and leaves the mark for the letter after it.
+        let marked = self.all_marked;
+        self.all_marked = marked && !types && val == self.field_value(field) && !control;
         match event.keystroke.key.as_str() {
+            "a" if control => self.all_marked = !val.is_empty(),
+            "c" if control && marked => cx.write_to_clipboard(gpui::ClipboardItem::new_string(val)),
+            "backspace" if control => {
+                let word = val.trim_end().rfind(' ').map_or(0, |at| at + 1);
+                val.truncate(word);
+                self.set_field_value(field, val, cx);
+            }
+            "left" | "right" | "home" | "end" => self.all_marked = false,
+            "delete" if marked => self.set_field_value(field, val, cx),
             "escape" => {
                 self.naming = None;
+                self.renaming_sound = None;
                 self.renaming = None;
                 self.active_input = None;
-                if field == InputField::Search {
+                if matches!(field, InputField::Search | InputField::Library) {
                     self.set_field_value(field, String::new(), cx);
                 }
             }
@@ -1220,7 +1380,7 @@ impl MicApp {
                 self.set_field_value(field, val, cx);
             }
             "enter" => self.accept(field, cx),
-            "v" if event.keystroke.modifiers.control || event.keystroke.modifiers.platform => {
+            "v" if control => {
                 if let Some(item) = cx.read_from_clipboard()
                     && let Some(text) = item.text()
                 {
@@ -1285,7 +1445,12 @@ impl MicApp {
             .text_size(px(14.5))
             .text_color(if empty { theme::dim() } else { theme::text() })
             .when(!empty || !focused, |s| {
-                s.child(if empty { placeholder.to_owned() } else { value })
+                let marked = focused && self.all_marked && !empty;
+                s.child(
+                    div()
+                        .when(marked, |s| s.rounded_sm().bg(theme::amber().opacity(0.4)))
+                        .child(if empty { placeholder.to_owned() } else { value }),
+                )
             })
             .when(focused, |s| {
                 s.child(div().flex_none().ml(px(1.)).w(px(2.)).h(px(17.)).bg(theme::amber()))
@@ -1327,22 +1492,24 @@ impl Render for MicApp {
             Page::Firmware => firmware_view::render(self, window, cx),
         };
         let whole = self.page == Page::Mic;
+        let columns = !header::narrow(window) && matches!(self.page, Page::Calls | Page::Recordings | Page::Voice | Page::Dictation) && (self.page != Page::Dictation || self.state.words.model == xdm100_core::words::Model::Ready);
         let gap = px(if header::narrow(window) { 10. } else { 16. });
         let body = div()
             .id(self.page.name())
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            // Columns scroll by themselves.
+            .when(!columns, |s| s.overflow_y_scroll())
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .min_h_full()
+                    .map(|s| if columns { s.h_full() } else { s.min_h_full() })
                     .gap(gap)
                     .p(gap)
                     .children(header::notices(self, cx))
                     // The Sound page fills the window, the others are as long as they need.
-                    .child(page.flex_none().when(whole, |s| s.flex_grow_1())),
+                    .child(if columns { page.flex_1().min_h_0() } else { page.flex_none().when(whole, |s| s.flex_grow_1()) }),
             );
         div()
             .size_full()
@@ -1355,8 +1522,8 @@ impl Render for MicApp {
             .on_action(cx.listener(|_, _: &Tab, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &TabBack, window, cx| window.focus_prev(cx)))
             .capture_any_mouse_down(cx.listener(|app, _, _, _| app.changed_at = None))
-            .on_action(cx.listener(|app, _: &Undo, _, cx| app.go_back(false, cx)))
-            .on_action(cx.listener(|app, _: &Redo, _, cx| app.go_back(true, cx)))
+            .on_action(cx.listener(|app, _: &Undo, window, cx| app.undo_key(false, window, cx)))
+            .on_action(cx.listener(|app, _: &Redo, window, cx| app.undo_key(true, window, cx)))
             .on_action(cx.listener(|app, _: &FlipMute, _, _| {
                 if let Some(mic) = &app.state.mic {
                     app.send(Request::Mute(!mic.muted));

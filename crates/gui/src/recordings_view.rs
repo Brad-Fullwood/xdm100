@@ -1,49 +1,75 @@
-//! The Recordings page: record, listen back, and save a copy to share.
+//! The Library: record, find a recording, listen, read, and save a copy to share.
 use crate::{
-    app::{Confirm, InputField, MicApp, SILENT},
+    app::{Confirm, InputField, MicApp, Page, SILENT},
     controls::{
-        Control, Look, blocked, button, choices, dial, duration, icon, lamp, led_row, note, on_rack,
-        panel, tip, title,
+        Control, Look, blocked, button, choices, dial, duration, icon, lamp, led_row, menu, note, on_rack, panel, tip,
+        title,
     },
-    theme, transcript_view,
+    page::{self, Width, filled},
+    theme, transcript_view, when,
 };
 use gpui::{
-    Bounds, Context, Div, FontWeight, Hsla, MouseButton, MouseDownEvent, Role, SharedString,
-    Window, canvas, div, fill, point, prelude::*, px, size,
+    Bounds, Context, Div, FontWeight, Hsla, MouseButton, MouseDownEvent, Role, Stateful, Window, canvas,
+    div, fill, point, prelude::*, px, relative, size,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
 use xdm100_core::{
     ipc::Request,
     mixer::{Mix, Tracks},
     recording::{ExportFormat, ExportPreset, RecordingEntry},
 };
 
-pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_5()
-        .child(recorder(app, window, cx))
-        .child(match app.recording() {
-            Some(entry) => player(app, entry, window, cx),
-            None if app.state.recorder.recording => div(),
-            None => panel()
-                .items_center()
-                .py_8()
-                .child(icon("audio-lines", 44., theme::dim()))
-                .child(title("Nothing recorded yet", 24.))
-                .child(note("Press the red button, say something, and press it again. It shows up here.")),
-        })
-        .child(library(app, cx))
+/// Which recordings the list shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    All,
+    Calls,
+    Yours,
 }
 
-fn recorder(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
+pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
+    let width = Width::of(window);
+    let entry = app.recording();
+    let main = match entry {
+        _ if app.state.recorder.recording => now(app, window, cx),
+        Some(entry) => panel()
+            .gap_4()
+            .child(head(app, Some(entry), window, cx))
+            .child(listen(app, entry, if width == Width::Small { 100. } else { 150. }, cx))
+            .child(transcript_view::render(app, entry, window, cx)),
+        None => panel()
+            .items_center()
+            .justify_center()
+            .py_8()
+            .child(icon("audio-lines", 44., theme::dim()))
+            .child(title("Nothing recorded yet", 28.))
+            .child(note("Press the red button, say something, and press it again. It shows up here.")),
+    };
+    // A copy of what is still being recorded cannot be made.
+    let share = entry.filter(|_| !app.state.recorder.recording).map(|entry| share(app, entry, cx));
+    match width {
+        Width::Small => page::stack().child(recorder(app, cx)).child(main).children(share).child(shelf(app, true, window, cx)),
+        Width::Middle => page::columns()
+            .child(library_column(app, window, cx))
+            .child(page::column("library-main", None).child(filled(main)).children(share.map(Styled::flex_none))),
+        Width::Large => page::columns()
+            .child(library_column(app, window, cx))
+            .child(page::column("library-main", None).child(filled(main)))
+            .children(share.map(|share| page::column("library-share", Some(330.)).child(filled(share)))),
+    }
+}
+
+/// Recording and all recordings, beside what is open.
+pub fn library_column(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Stateful<Div> {
+    page::column("library-list", Some(340.))
+        .child(recorder(app, cx).flex_none())
+        .child(filled(shelf(app, false, window, cx)))
+}
+
+fn recorder(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     let state = &app.state.recorder;
     let on = state.recording;
-    let kinds = [
-        (Tracks::Stereo, "One file".into()),
-        (Tracks::Multi, "One file for each channel too".into()),
-    ];
+    let kinds = [(Tracks::Stereo, "One file".into()), (Tracks::Multi, "Each channel too".into())];
     let level = app
         .mix_meters
         .get(&Mix::Recording)
@@ -58,13 +84,13 @@ fn recorder(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .aria_label(if on { "Stop recording" } else { "Start recording" })
         .tab_index(0)
         .flex_none()
-        .size(px(96.))
+        .size(px(68.))
         .rounded_full()
         .flex()
         .items_center()
         .justify_center()
         .bg(theme::well())
-        .border_4()
+        .border_3()
         .border_color(theme::raised())
         .cursor_pointer()
         .hover(|s| s.border_color(theme::line()))
@@ -81,80 +107,97 @@ fn recorder(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         }))
         .relative()
         // Dark glass that lights up while it records.
-        .child(lamp(on, theme::red(), 74.))
+        .child(lamp(on, theme::red(), 52.))
         .child(
             div().absolute().inset_0().flex().items_center().justify_center().child(if on {
-                div().size(px(24.)).rounded_sm().bg(theme::well())
+                div().size(px(18.)).rounded_sm().bg(theme::well())
             } else {
-                div().size(px(26.)).rounded_full().bg(theme::red())
+                div().size(px(20.)).rounded_full().bg(theme::red())
             }),
         );
-    let right = if on {
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .gap_3()
-                    .child(title(duration(state.elapsed_secs), 52.).text_color(theme::red()))
-                    .child(div().pb_2().text_color(theme::dim()).child(match state.markers.len() {
-                        0 => "Recording".to_owned(),
-                        1 => "Recording, 1 marker".to_owned(),
-                        n => format!("Recording, {n} markers"),
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(app.text_field(
-                        "marker",
-                        InputField::MarkerLabel,
-                        "Marker name (optional)",
-                        px(230.),
-                        window,
-                        cx,
-                    ))
-                    .child(
-                        button("add-marker", Some("flag"), "Mark this moment", Look::Quiet, cx, |app, _, cx| {
-                            app.accept(InputField::MarkerLabel, cx)
-                        })
-                        .tooltip(tip("Puts a flag on the recording, so you can find this place later.")),
-                    ),
-            )
+    let (head, words) = if on {
+        (duration(state.elapsed_secs), "Recording. Press to stop.")
+    } else if app.mixer.enabled {
+        ("Record".into(), "The mixer's Recording mix.")
     } else {
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(title("Record", 26.))
-            .child(note(if app.mixer.enabled {
-                "Records the mixer's Recording mix: your mic, and whatever else you put in it. \
-                 When you stop, the volume is set to a normal listening level for you."
-            } else {
-                "Records your mic. When you stop, the volume is set to a normal listening level \
-                 for you. Turn on the mixer to record music or a call with it."
-            }))
-            .child(choices("tracks", kinds, &app.tracks, theme::compressor(), cx, |app, to, cx| {
+        ("Record".into(), "Your mic. Turn on the mixer to add music or a call.")
+    };
+    panel()
+        .child(
+            div().flex().items_center().gap_4().child(big).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(title(head, 26.).when(on, |s| s.text_color(theme::red())))
+                    .child(note(words).text_size(px(13.5)).line_height(px(18.))),
+            ),
+        )
+        .child(led_row(level[0], level[1]))
+        .when(!on, |s| {
+            s.child(choices("tracks", kinds, &app.tracks, theme::compressor(), cx, |app, to, cx| {
                 app.tracks = to;
                 cx.notify();
             }))
-    };
-    panel()
-        .gap_4()
-        .child(div().flex().items_center().gap_5().child(big).child(right.flex_1().min_w_0()))
-        .child(led_row(level[0], level[1]))
-        .when(app.state.mic.as_ref().is_some_and(|m| m.muted), |s| {
-            s.child(muted_warning("Your mic is muted, so your voice is not recorded.", cx))
         })
+        .when(app.muted(), |s| s.child(muted_warning("You are muted, so your voice is not recorded.", cx)))
         .when(!app.connected, |s| {
             s.child("The mic is not connected, so your voice is not recorded.")
         })
+}
+
+/// The recording that is being made.
+fn now(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
+    let state = &app.state.recorder;
+    let levels = app.history.borrow().latest(160);
+    let mut flags = div().flex().flex_wrap().gap_2();
+    for marker in &state.markers {
+        let label = if marker.label.is_empty() { "Marker" } else { &marker.label };
+        flags = flags.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .bg(theme::raised())
+                .child(icon("flag", 15., theme::exciter()))
+                .child(format!("{label} {}", duration(marker.time_secs))),
+        );
+    }
+    panel()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_4()
+                .child(lamp(true, theme::red(), 20.))
+                .child(div().flex_1().child(title("Recording", 28.)).child(note("It is saved as you go, and opens here when you stop.")))
+                .child(title(duration(state.elapsed_secs), 56.).text_color(theme::red())),
+        )
+        .child(filled(div()).min_h(px(150.)).max_h(px(420.)).p_3().rounded_md().bg(theme::well()).child(
+            // Against full scale, so that a quiet voice looks quiet.
+            waveform_to(1.0, levels, None, theme::compressor(), vec![], vec![]),
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(app.text_field("marker", InputField::MarkerLabel, "Marker name (optional)", px(260.), window, cx))
+                .child(
+                    button("add-marker", Some("flag"), "Mark this moment", Look::Lit(theme::amber()), cx, |app, _, cx| {
+                        app.accept(InputField::MarkerLabel, cx)
+                    })
+                    .tooltip(tip("Puts a flag on the recording, so you can find this place later.")),
+                ),
+        )
+        .when(!state.markers.is_empty(), |s| s.child(flags.flex_none()))
+        .child(div().flex_1())
 }
 
 /// Says what a muted mic means here, with the way out next to it.
@@ -187,23 +230,15 @@ fn describe_loudness(entry: &RecordingEntry) -> Option<String> {
     })
 }
 
-pub(crate) fn age(created: u64) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let (minutes, plural) = (now.saturating_sub(created) / 60, |n: u64| if n == 1 { "" } else { "s" });
-    match minutes {
-        0 => "just now".into(),
-        m @ 1..60 => format!("{m} minute{} ago", plural(m)),
-        m if m < 60 * 24 => format!("{} hour{} ago", m / 60, plural(m / 60)),
-        m => format!("{} day{} ago", m / 1440, plural(m / 1440)),
-    }
-}
-
 /// The shape of the sound. `played` is how far through it is, from 0 to 1.
 pub fn waveform(peaks: Vec<f32>, played: Option<f32>, colour: Hsla, markers: Vec<f32>, cuts: Vec<[f32; 2]>) -> impl IntoElement {
     // Drawn relative to its own loudest part, so a quiet recording is still visible.
     let top = peaks.iter().copied().fold(0.0f32, f32::max).max(0.02);
+    waveform_to(top, peaks, played, colour, markers, cuts)
+}
+
+/// The same, with `top` as the peak that fills the height.
+fn waveform_to(top: f32, peaks: Vec<f32>, played: Option<f32>, colour: Hsla, markers: Vec<f32>, cuts: Vec<[f32; 2]>) -> impl IntoElement {
     canvas(|_, _, _| (), move |area, (), window, _| {
         let count = (f32::from(area.size.width) / 4.0) as usize;
         if count == 0 {
@@ -250,42 +285,117 @@ fn progress(app: &MicApp, entry: &RecordingEntry) -> Option<f32> {
     })
 }
 
-fn player(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Context<MicApp>) -> Div {
+/// The name of what is open, what it is looked at as, and what can be done with it.
+pub fn head(app: &MicApp, entry: Option<&RecordingEntry>, window: &Window, cx: &mut Context<MicApp>) -> Div {
+    let views = [(Page::Recordings, "Listen and read".into()), (Page::Voice, "Voice".into())];
+    let view = choices("library-view", views, &app.page, theme::cream(), cx, |app, page, cx| app.open_page(page, cx));
+    let row = div().flex().flex_none().flex_wrap().items_center().justify_between().gap_3();
+    let Some(entry) = entry else {
+        return row.child(title("Your voice", 26.)).child(view);
+    };
+    let sure = app.confirm == Some(Confirm::DeleteRecording(entry.dir.clone()));
+    let (folder, doomed) = (entry.dir.clone(), entry.dir.clone());
+    let name = if app.renaming.is_some() {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(app.text_field("recording-name", InputField::RecordingName, "Name", px(280.), window, cx))
+            .child(button("rename-save", Some("check"), "Save", Look::Lit(theme::amber()), cx, |app, _, cx| {
+                app.accept(InputField::RecordingName, cx)
+            }))
+    } else {
+        let current = entry.name.clone();
+        div().flex().items_center().gap_2().min_w_0().child(title(entry.name.clone(), 26.).min_w_0().truncate()).child(
+            button("rename", Some("pencil"), "", Look::Quiet, cx, move |app, window, cx| {
+                app.renaming = Some(current.clone());
+                app.type_over(InputField::RecordingName, window, cx);
+            })
+            .tooltip(tip("Rename")),
+        )
+    };
+    let mut facts = vec![format!("{}, {}", when::day(entry.created_unix), when::clock(entry.created_unix)), duration(entry.duration_secs)];
+    if is_call(app, entry) {
+        facts.push("from a call".into());
+    }
+    if entry.tracks == Tracks::Multi {
+        facts.push(format!("{} channel files", entry.track_files.len()));
+    }
+    let actions = if sure {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child("Delete it for good?")
+            .child(button("delete-yes", None, "Delete", Look::Lit(theme::red()), cx, move |app, _, cx| {
+                app.confirm = None;
+                app.send(Request::DeleteRecording(doomed.clone()));
+                cx.notify();
+            }))
+            .child(button("delete-no", None, "Keep it", Look::Quiet, cx, |app, _, cx| {
+                app.confirm = None;
+                cx.notify();
+            }))
+    } else {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(view)
+            .child(
+                button("show-folder", Some("folder-open"), "", Look::Quiet, cx, move |_, _, cx| cx.reveal_path(&folder))
+                    .tooltip(tip("Show the files")),
+            )
+            .child(
+                button("delete", Some("trash-2"), "", Look::Quiet, cx, move |app, _, cx| {
+                    app.confirm = Some(Confirm::DeleteRecording(doomed.clone()));
+                    cx.notify();
+                })
+                .tooltip(tip("Delete this recording")),
+            )
+    };
+    row.child(div().min_w_0().child(name).child(note(facts.join(", ")))).child(actions)
+}
+
+/// Whether it holds the notes of a call.
+fn is_call(app: &MicApp, entry: &RecordingEntry) -> bool {
+    app.past_calls.iter().any(|call| call.recording.as_ref() == Some(&entry.dir))
+}
+
+/// Seconds between the numbers along a recording of this length.
+fn step(length: f64) -> f64 {
+    const STEPS: [f64; 13] = [1., 2., 5., 10., 15., 30., 60., 120., 300., 600., 900., 1800., 3600.];
+    STEPS.into_iter().find(|step| length / step <= 9.0).unwrap_or(7200.)
+}
+
+/// The recording to click in, with times under it, and what plays it.
+pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, cx: &mut Context<MicApp>) -> Div {
     let played = progress(app, entry);
     let length = entry.duration_secs.max(0.01);
-    let markers = entry
-        .markers
-        .iter()
-        .map(|m| (m.time_secs / length).clamp(0.0, 1.0) as f32)
-        .collect();
+    let markers = entry.markers.iter().map(|m| (m.time_secs / length).clamp(0.0, 1.0) as f32).collect();
     let cuts = app.reading.cuts().iter().map(|cut| cut.map(|t| (t / length) as f32)).collect();
     let sound = entry.mix_file.clone();
-    let folder = entry.dir.clone();
-    let doomed = entry.dir.clone();
-    let sure = app.confirm == Some(Confirm::DeleteRecording(entry.dir.clone()));
     let area = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
+    let seen = area.clone();
     let wave = div()
         .id("wave")
         .debug_selector(|| "wave".into())
         .relative()
-        .h(px(130.))
+        .h(px(height))
         .w_full()
         .p_3()
         .rounded_md()
         .bg(theme::well())
-        .when(played.is_some(), |s| {
-            let area = area.clone();
-            s.cursor_pointer()
-                .tooltip(tip("Click to jump to this place"))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |app, event: &MouseDownEvent, _, _| {
-                        let area: Bounds<gpui::Pixels> = area.get();
-                        let at = (event.position.x - area.left()) / area.size.width.max(px(1.));
-                        app.send(Request::SeekRecording(at.clamp(0.0, 1.0) as f64 * length));
-                    }),
-                )
-        })
+        .cursor_pointer()
+        .tooltip(tip(if played.is_some() { "Click to jump to this place" } else { "Click to play from this place" }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |app, event: &MouseDownEvent, _, _| {
+                let area: Bounds<gpui::Pixels> = area.get();
+                let at = (event.position.x - area.left()) / area.size.width.max(px(1.));
+                app.play_from(at.clamp(0.0, 1.0) as f64 * length);
+            }),
+        )
         .child(if entry.peaks.is_empty() {
             div()
                 .size_full()
@@ -299,46 +409,23 @@ fn player(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Contex
             div()
                 .size_full()
                 .relative()
-                .child(
-                    canvas(move |bounds, _, _| area.set(bounds), |_, (), _, _| {})
-                        .absolute()
-                        .inset_0(),
-                )
+                .child(canvas(move |bounds, _, _| seen.set(bounds), |_, (), _, _| {}).absolute().inset_0())
                 .child(waveform(entry.peaks.clone(), played, theme::compressor(), markers, cuts))
                 .into_any_element()
         });
-    let name = if app.renaming.is_some() {
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(app.text_field(
-                "recording-name",
-                InputField::RecordingName,
-                "Name",
-                px(320.),
-                window,
-                cx,
-            ))
-            .child(button("rename-save", Some("check"), "Save", Look::Lit(theme::amber()), cx, |app, _, cx| {
-                app.accept(InputField::RecordingName, cx)
-            }))
-    } else {
-        let current = entry.name.clone();
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .min_w_0()
-            .child(title(entry.name.clone(), 26.).min_w_0().truncate())
-            .child(
-                button("rename", Some("pencil"), "", Look::Quiet, cx, move |app, window, cx| {
-                    app.renaming = Some(current.clone());
-                    app.type_into(InputField::RecordingName, window, cx);
-                })
-                .tooltip(tip("Rename")),
-            )
-    };
+    let by = step(length);
+    let ruler = div().relative().mx_3().h(px(16.)).children((0..=(length / by) as usize).map(|i| i as f64 * by).filter(|at| at / length < 0.97).map(
+        |at| {
+            let mark = div()
+                .absolute()
+                .left(relative((at / length) as f32))
+                .text_size(px(12.))
+                .line_height(px(14.))
+                .text_color(theme::dim())
+                .child(duration(at));
+            if at > 0.0 { mark.ml(px(-20.)).w(px(40.)).text_center() } else { mark }
+        },
+    ));
     let play = if played.is_some() {
         button("play", Some("square"), "Stop", Look::Lit(theme::amber()), cx, |app, _, _| {
             app.send(Request::PlayRecording(None))
@@ -348,81 +435,26 @@ fn player(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Contex
             app.send(Request::PlayRecording(Some(sound.clone())))
         })
     };
-    let time = match played {
-        Some(p) => format!("{} / {}", duration(p as f64 * length), duration(length)),
-        None => duration(length),
-    };
-    let mut flags = div().flex().flex_wrap().gap_2();
+    let time = format!("{} / {}", duration(played.map_or(0.0, |p| p as f64 * length)), duration(length));
+    let mut row = div().flex().flex_wrap().items_center().gap_2().child(play.min_h(px(36.)).px(px(16.))).child(title(time, 21.).mx_2());
     for (i, marker) in entry.markers.iter().enumerate() {
         let at = marker.time_secs;
         let label = if marker.label.is_empty() { "Marker" } else { &marker.label };
-        flags = flags.child(
-            button(
-                format!("marker-{i}"),
-                Some("flag"),
-                format!("{label} {}", duration(at)),
-                Look::Quiet,
-                cx,
-                move |app, _, _| app.send(Request::SeekRecording(at)),
-            )
-            .tooltip(tip("Jump here while it plays")),
+        row = row.child(
+            button(format!("marker-{i}"), Some("flag"), format!("{label} {}", duration(at)), Look::Quiet, cx, move |app, _, _| {
+                app.play_from(at)
+            })
+            .tooltip(tip("Play from here")),
         );
     }
-    panel()
-        .gap_3()
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(name)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(button("show-folder", Some("folder-open"), "Show the files", Look::Quiet, cx, move |_, _, cx| {
-                            cx.reveal_path(&folder)
-                        }))
-                        .child(if sure {
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child("Delete it for good?")
-                                .child(button("delete-yes", None, "Delete", Look::Lit(theme::red()), cx, move |app, _, cx| {
-                                    app.confirm = None;
-                                    app.send(Request::DeleteRecording(doomed.clone()));
-                                    cx.notify();
-                                }))
-                                .child(button("delete-no", None, "Keep it", Look::Quiet, cx, |app, _, cx| {
-                                    app.confirm = None;
-                                    cx.notify();
-                                }))
-                        } else {
-                            div().child(button("delete", Some("trash-2"), "Delete", Look::Quiet, cx, move |app, _, cx| {
-                                app.confirm = Some(Confirm::DeleteRecording(doomed.clone()));
-                                cx.notify();
-                            }))
-                        }),
-                ),
-        )
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_2()
         .child(wave)
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_3()
-                .child(play)
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(time))
-                .child(div().text_color(theme::dim()).children(describe_loudness(entry))),
-        )
-        .when(!entry.markers.is_empty(), |s| s.child(flags))
-        .child(transcript_view::render(app, entry, window, cx))
-        .child(share(app, cx))
+        .child(ruler)
+        .child(row.child(div().flex_1()).child(div().text_color(theme::dim()).children(describe_loudness(entry))))
 }
 
 fn service(preset: ExportPreset) -> &'static str {
@@ -447,38 +479,31 @@ fn file_kind(format: ExportFormat) -> &'static str {
 }
 
 /// Save a copy at the loudness a service expects.
-fn share(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+fn share(app: &MicApp, entry: &RecordingEntry, cx: &mut Context<MicApp>) -> Div {
     let (loudness, peak) = app.export_preset.loudness();
     let custom = ExportPreset::Custom {
         target_lufs: loudness,
         true_peak_db: peak,
     };
     let is_custom = matches!(app.export_preset, ExportPreset::Custom { .. });
-    let presets = ExportPreset::BUILTIN
-        .into_iter()
-        .chain([custom])
-        .map(|p| (p, SharedString::from(service(p))));
-    let formats = [
-        ExportFormat::Mp3 { kbps: 320 },
-        ExportFormat::Flac,
-        ExportFormat::Wav16,
-        ExportFormat::Wav24,
-    ]
-    .map(|f| (f, SharedString::from(file_kind(f))));
+    let presets: Vec<ExportPreset> = ExportPreset::BUILTIN.into_iter().chain([custom]).collect();
+    let formats = [ExportFormat::Mp3 { kbps: 320 }, ExportFormat::Flac, ExportFormat::Wav16, ExportFormat::Wav24];
+    let for_items = presets.iter().map(|p| (service(*p).into(), *p == app.export_preset)).collect();
+    let as_items = formats.iter().map(|f| (file_kind(*f).into(), *f == app.export_format)).collect();
     let skin = on_rack(theme::compressor());
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .pt_3()
-        .border_t_1()
-        .border_color(theme::line())
-        .child(title("Save a copy to share", 21.))
-        .child(note("Each service wants a certain loudness. Pick where it is going and the copy is set to match."))
-        .child(choices("export-for", presets, &app.export_preset, theme::compressor(), cx, |app, to, cx| {
-            app.export_preset = to;
-            cx.notify();
-        }))
+    let field = |name: &'static str| div().flex().flex_col().gap_1().child(div().text_size(px(13.5)).text_color(theme::dim()).child(name));
+    let length = duration(crate::transcript_view::left_over(app.reading.cuts(), entry.duration_secs));
+    panel()
+        .gap_4()
+        .child(title("Save a copy to share", 22.))
+        .child(
+            field("Where it goes")
+                .child(menu(app, "export-for", service(app.export_preset), for_items, cx, move |app, i, cx| {
+                    app.export_preset = presets[i];
+                    cx.notify();
+                }))
+                .child(note(format!("Set to {loudness:.0} LUFS, the loudness it wants.")).text_size(px(13.5))),
+        )
         .when(is_custom, |s| {
             s.child(
                 div()
@@ -488,40 +513,50 @@ fn share(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                     .child(dial(Control::ExportPeak, Some(peak), 64., skin, cx)),
             )
         })
-        .child(choices("export-as", formats, &app.export_format, theme::compressor(), cx, |app, to, cx| {
-            app.export_format = to;
+        .child(field("Kind of file").child(menu(app, "export-as", file_kind(app.export_format), as_items, cx, move |app, i, cx| {
+            app.export_format = formats[i];
             cx.notify();
+        })))
+        .child(field("Length").child(title(length, 21.)).when(!app.reading.cuts().is_empty(), |s| {
+            s.child(note("Without the parts you left out of the text.").text_size(px(13.5)))
         }))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_3()
-                .child(if app.exporting {
-                    blocked("export", "Saving", "This takes a few seconds").into_any_element()
-                } else {
-                    button("export", Some("upload"), "Save a copy", Look::Lit(theme::compressor()), cx, |app, _, cx| {
-                        app.export(cx)
-                    })
-                    .into_any_element()
-                })
-                .when(!app.reading.cuts().is_empty(), |s| {
-                    s.child(note("Without the parts you left out of the text above."))
-                })
-                .children(app.export_result.as_ref().map(transcript_view::result_line)),
-        )
+        .child(if app.exporting {
+            blocked("export", "Saving", "This takes a few seconds").into_any_element()
+        } else {
+            button("export", Some("upload"), "Save a copy", Look::Lit(theme::compressor()), cx, |app, _, cx| app.export(cx))
+                .min_h(px(38.))
+                .into_any_element()
+        })
+        .children(app.export_result.as_ref().map(transcript_view::result_line))
 }
 
-fn library(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+/// Every recording, by day, with a way to find one.
+fn shelf(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
+    let wanted = app.library_search.trim().to_lowercase();
+    let fits = |entry: &RecordingEntry| {
+        let kind = match app.library_kind {
+            Kind::All => true,
+            Kind::Calls => is_call(app, entry),
+            Kind::Yours => !is_call(app, entry),
+        };
+        kind && (wanted.is_empty() || entry.name.to_lowercase().contains(&wanted))
+    };
+    let found: Vec<(usize, &RecordingEntry)> = app.recordings.iter().enumerate().filter(|(_, r)| fits(r)).collect();
+    let kinds = [(Kind::All, "All".into()), (Kind::Yours, "Yours".into()), (Kind::Calls, "Calls".into())];
     let mut list = div().flex().flex_col().gap_1();
-    for (i, entry) in app.recordings.iter().enumerate() {
-        let chosen = app.selected_recording.as_ref() == Some(&entry.dir);
-        let dir = entry.dir.clone();
-        let mut facts = vec![duration(entry.duration_secs), age(entry.created_unix)];
-        if entry.tracks == Tracks::Multi {
-            facts.push(format!("{} channel files", entry.track_files.len()));
+    let mut day = String::new();
+    for (i, entry) in &found {
+        let i = *i;
+        let this = when::day(entry.created_unix);
+        if this != day {
+            list = list.child(
+                div().px_2().pt_2().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::dim()).child(this.clone()),
+            );
+            day = this;
         }
+        let open = app.selected_recording.as_ref() == Some(&entry.dir) && !(app.page == Page::Voice && app.lab.live);
+        let dir = entry.dir.clone();
+        let soft = if open { theme::ink() } else { theme::dim() };
         list = list.child(
             div()
                 .id(("recording", i))
@@ -529,39 +564,58 @@ fn library(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                 .role(Role::ListItem)
                 .tab_index(0)
                 .flex()
-                .items_center()
-                .gap_4()
-                .px_3()
-                .py_2()
+                .flex_col()
+                .flex_none()
+                .gap_1()
+                .px_2()
+                .py(px(6.))
                 .rounded_md()
                 .cursor_pointer()
-                .bg(if chosen { theme::raised() } else { gpui::transparent_black() })
-                .hover(|s| s.bg(theme::raised()))
-                .focus_visible(|s| s.bg(theme::line()))
-                .on_click(cx.listener(move |app, _, _, cx| app.select_recording(Some(dir.clone()), cx)))
+                .when(open, |s| s.bg(theme::cream()).text_color(theme::ink()))
+                .when(!open, |s| s.hover(|s| s.bg(theme::raised())))
+                .focus_visible(|s| s.border_2().border_color(theme::text()))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.select_recording(Some(dir.clone()), cx);
+                    if app.lab.live {
+                        app.go_live(false, cx);
+                    }
+                }))
                 .child(
                     div()
-                        .w(px(300.))
-                        .min_w_0()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(entry.name.clone()))
-                        .child(div().text_size(px(13.)).text_color(theme::dim()).child(facts.join(", "))),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(is_call(app, entry), |s| s.child(icon("phone", 14., soft)))
+                        .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(entry.name.clone()))
+                        .child(div().text_size(px(13.)).text_color(soft).child(format!("{}, {}", when::clock(entry.created_unix), duration(entry.duration_secs)))),
                 )
-                .child(div().flex_1().h(px(34.)).child(waveform(
-                    entry.peaks.clone(),
-                    None,
-                    if chosen { theme::compressor() } else { theme::dim() },
-                    Vec::new(),
-                    Vec::new(),
-                ))),
+                .child(div().w_full().h(px(22.)).child(waveform(entry.peaks.clone(), None, soft, vec![], vec![]))),
         );
     }
-    div()
-        .when(app.recordings.len() > 1, |s| {
-            s.flex()
-                .flex_col()
-                .gap_2()
-                .child(title(format!("All {} recordings", app.recordings.len()), 22.))
-                .child(list)
+    let some = app.recordings.len() > 1;
+    panel()
+        .when(some, |s| {
+            s.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(title("Recordings", 22.))
+                    .child(choices("library-kind", kinds, &app.library_kind, theme::cream(), cx, |app, to, cx| {
+                        app.library_kind = to;
+                        cx.notify();
+                    })),
+            )
+            .child(app.text_field("library-search", InputField::Library, "Find by name", if small { px(260.) } else { px(308.) }, window, cx))
+        })
+        .when(!some, |s| s.child(title("Recordings", 22.)))
+        .child(match found.len() {
+            0 if app.recordings.is_empty() => note("Each recording is listed here."),
+            0 => note("Nothing fits this search."),
+            _ => list,
         })
 }
 
@@ -570,11 +624,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ages_read_naturally() {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        assert_eq!(age(now), "just now");
-        assert_eq!(age(now - 60), "1 minute ago");
-        assert_eq!(age(now - 7200), "2 hours ago");
-        assert_eq!(age(now - 86400 * 3), "3 days ago");
+    fn a_ruler_has_few_numbers() {
+        for length in [0.5, 7.0, 61.0, 648.0, 3700.0, 40_000.0] {
+            let count = length / step(length);
+            assert!((0.4..=9.0).contains(&count) || length < 1.0, "{count} numbers in {length} s");
+        }
     }
 }

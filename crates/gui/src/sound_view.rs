@@ -6,6 +6,7 @@ use crate::{
     editors,
     header,
     hero::{self, Layer},
+    history::{self, Reading},
     light::{self, Stop, Way},
     mic_view, studio_view, theme, tune_view,
     voice::Pedal,
@@ -89,7 +90,7 @@ impl Step {
             Self::Clean => theme::paint(9),
             Self::Deess => theme::paint(5),
             Self::Equaliser => theme::paint(7),
-            Self::Steady => theme::paint(3),
+            Self::Steady => theme::steady(),
             Self::Effects => theme::phones(),
             Self::Out => theme::cream(),
         }
@@ -113,7 +114,7 @@ impl Step {
             Self::Equaliser => s.on && s.eq.on,
             Self::Steady => s.on && s.steady.on,
             Self::Effects => Pedal::ALL.into_iter().any(|p| p.is_on(&app.mixer.voice)),
-            Self::Out => !app.hearing().is_empty() && !app.muted(),
+            Self::Out => !app.hearing().is_empty() && !app.muted() && app.state.mic.is_some(),
             _ => self.effect().is_some_and(|e| app.sound().enabled.contains(&e)),
         }
     }
@@ -138,6 +139,10 @@ impl Step {
     /// What it does to the voice at this moment, and the same as a bar from 0 to 1.
     fn now(self, app: &MicApp) -> (String, f32) {
         let n = &app.needles;
+        let past = app.history.borrow();
+        let ours = app.sound_of == Source::Xdm100;
+        // The same numbers as the picture of the step. Another mic has no picture of its own.
+        let most = |of: fn(&Reading) -> f32, needle: f32| if ours { past.most(of) } else { needle };
         let cut = |db: f32| match db {
             db if db < 0.5 => ("Cuts nothing".into(), 0.0),
             db => (format!("Cuts {db:.0} dB"), db / 24.0),
@@ -146,16 +151,16 @@ impl Step {
         match self {
             Self::Effects | Self::Out => {}
             _ if !self.is_on(app) => return ("Off".into(), 0.0),
-            _ if app.muted() => return ("Waits".into(), 0.0),
+            _ if ours && (app.muted() || app.state.mic.is_none()) => return ("Waits".into(), 0.0),
             _ => {}
         }
         match self {
-            Self::Gate => cut(n.gate),
-            Self::Compressor => cut(n.compressor),
+            Self::Gate => cut(most(|r| r.gate.map_or(0.0, history::taken), n.gate)),
+            Self::Compressor => cut(most(|r| r.compressor.map_or(0.0, history::taken), n.compressor)),
             Self::Exciter => adds(app.sound().get(Param::ExciterMix)),
             Self::BigBottom => adds(app.sound().get(Param::BigBottomDrive)),
-            Self::Clean => cut(n.clean),
-            Self::Deess => cut(n.deess),
+            Self::Clean => cut(most(|r| r.clean, n.clean)),
+            Self::Deess => cut(most(|r| r.deess, n.deess)),
             Self::Equaliser => {
                 let bands = app.studio.eq.bands.iter().filter(|b| b.on);
                 let most = bands.map(|b| b.gain).max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
@@ -164,7 +169,7 @@ impl Step {
                     m => (format!("{} {:.0} dB", if m > 0.0 { "Lifts" } else { "Dips" }, m.abs()), m.abs() as f32 / 12.0),
                 }
             }
-            Self::Steady => match n.steady {
+            Self::Steady => match most(|r| r.steady, n.steady) {
                 db if db.abs() < 0.5 => ("Level".into(), 0.0),
                 db => (format!("{} {:.0} dB", if db > 0.0 { "Lifts" } else { "Lowers" }, db.abs()), db.abs() / 12.0),
             },
@@ -177,7 +182,7 @@ impl Step {
                 let after = if self.is_on(app) { app.trail.borrow().now() } else { 0.0 };
                 (match app.hearing().as_slice() {
                     [] => "None listens".into(),
-                    _ if app.muted() => "Hear nothing".into(),
+                    _ if app.muted() || app.state.mic.is_none() => "Hear nothing".into(),
                     [one] => format!("{one} hears"),
                     more => format!("{} hear you", more.len()),
                 }, after)
@@ -190,7 +195,7 @@ impl Step {
 const TALL: f32 = 1240.0;
 const VOICE: f32 = 300.0;
 /// The lists and dials beside the editor need no more than this, so the live voice takes the rest.
-const EDITOR: f32 = 800.0;
+const EDITOR: f32 = 690.0;
 
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let size = window.viewport_size();
@@ -200,25 +205,24 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let below = tall && !small && app.step != Step::Out;
     let tune = app.state.tune.as_ref().filter(|_| xdm);
     let editor = match tune {
-        Some(tune) => tune_view::render(app, tune, small, cx),
+        Some(tune) => tune_view::render(app, tune, small, f32::from(size.width) > 1700.0, cx),
         None => editors::render(app, window, cx),
     };
-    let mic = mic_view::input(app, xdm, small, cx);
-    let phones = xdm.then(|| mic_view::headphones(app, !small && header::low(window), cx));
-    let side = panel()
-        .gap_4()
-        .child(sounds(app, window, cx))
-        .child(div().flex_none().h(px(1.)).bg(theme::line()))
-        .child(mic_view::hearers(app, cx));
+    let low = !small && header::low(window);
+    let waits = setting_up(app) && xdm;
+    let mic = mic_view::input(app, xdm, small, low, cx);
+    let phones = xdm.then(|| mic_view::headphones(app, low || small, cx));
     let columns = if small {
         div()
             .flex()
             .flex_col()
             .gap(gap)
             .child(editor)
-            .child(div().flex().gap(gap).child(mic.flex_1().min_w_0()).children(phones.map(|p| p.flex_none().w(px(236.)))))
-            .child(side)
+            .child(asleep(div().flex().gap(gap).child(mic.flex_1().min_w_0()).children(phones.map(|p| p.flex_1().min_w_0().justify_center())), waits))
+            .child(asleep(panel().child(sounds(app, true, window, cx)), waits))
+            .child(panel().child(mic_view::hearers(app, true, cx)))
     } else {
+        let left = asleep(div().flex().flex_col().flex_none().gap(gap).child(mic.flex_none()).children(phones.map(Styled::flex_none)), waits);
         div()
             .flex()
             .gap(gap)
@@ -226,13 +230,20 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .flex_shrink_0()
             .min_h(px(540.))
             .child(
-                div().flex().flex_col().flex_none().gap(gap).w(px(304.)).child(mic.flex_1()).children(phones.map(Styled::flex_none)),
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap(gap)
+                    .w(px(304.))
+                    .child(left)
+                    .child(panel().flex_1().min_h(px(120.)).child(mic_view::hearers(app, false, cx))),
             )
             .child(editor.flex_1().min_w_0())
-            .child(side.flex_none().w(px(320.)))
+            .child(asleep(panel().flex_none().w(px(320.)).child(sounds(app, false, window, cx)), waits))
     };
     let mut page = div().flex().flex_col().gap(gap);
-    if small && listening(app) {
+    if small && !setting_up(app) {
         page = page.children(hero::mic_check(app, true, cx));
     }
     div()
@@ -248,9 +259,14 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .when(below, |s| s.child(editors::voice(app).flex_1().min_h(px(VOICE))))
 }
 
-/// Whether a mic check may show: the voice set up runs one of its own while it listens.
-fn listening(app: &MicApp) -> bool {
-    !matches!(app.state.tune, Some(Tune::Quiet { .. } | Tune::Speak { .. }))
+/// Whether the voice set-up listens now. It runs a mic check of its own, so no other may show.
+pub fn setting_up(app: &MicApp) -> bool {
+    matches!(app.state.tune, Some(Tune::Quiet { .. } | Tune::Speak { .. }))
+}
+
+/// A part that cannot be used while the set-up listens, so that nothing is changed under it.
+fn asleep(part: Div, asleep: bool) -> Div {
+    part.when(asleep, |s| s.relative().opacity(0.45).child(div().id("asleep").absolute().inset_0().occlude()))
 }
 
 /// Which of the three places a step runs in: the mic, this computer, or on the way to the apps.
@@ -273,7 +289,7 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
     let (close, apart) = if small { (4.0, 10.0) } else { (6.0, 18.0) };
     let wide = (whole - left - right - 2.0 * apart - 7.0 * close) / 10.0;
     let light_at = if small { 60.0 } else if low { 63.0 } else { 80.0 };
-    let tall = if small { 150.0 } else if low { 196.0 } else { 240.0 };
+    let tall = if small { 164.0 } else if low { 196.0 } else { 240.0 };
     let there = app.state.mic.is_some();
     let muted = app.muted();
     let start = if small { 0.0 } else { (mic * 0.915 - aside) / whole };
@@ -284,7 +300,7 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
     let stops = Step::ALL
         .into_iter()
         .enumerate()
-        .map(|(i, step)| Stop { at: place(i), colour: step.is_on(app).then(|| light::rgb(step.colour())) })
+        .map(|(i, step)| Stop { at: place(i), colour: (there && step.is_on(app)).then(|| light::rgb(step.colour())) })
         .collect();
     let way = Way {
         start,
@@ -305,7 +321,7 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
     let mut master = || {
         toggle(
             "studio",
-            if app.studio.on { "On this computer" } else { "On this computer: off" },
+            "On this computer: all off",
             app.studio.on,
             on_rack(theme::live()),
             cx,
@@ -313,8 +329,7 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
         )
         .py_0()
         .tooltip(tip(
-            "Switches the four steps under this line. They run on the computer, for every app, and delay your \
-             voice by 0.02 seconds, which nobody notices on a call.",
+            "Switches the steps under this line on again.",
         ))
         .into_any_element()
     };
@@ -323,13 +338,17 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
             .text_size(px(if small { 12. } else { 13.5 }))
             .line_height(px(16.))
             .whitespace_nowrap()
-            .text_color(theme::text().opacity(0.85))
+            // Over the light, which is bright just here on a laptop.
+            .px(px(5.))
+            .rounded_sm()
+            .bg(theme::well().opacity(0.72))
+            .text_color(theme::text().opacity(0.9))
             .child(name)
             .into_any_element()
     };
     let heads = [
         words("Inside the mic"),
-        if xdm && !small { master() } else { words("On this computer") },
+        if xdm && !small && !app.studio.on { master() } else { words("On this computer") },
         words(if small { "Then" } else { "Before the apps" }),
     ];
     // A bracket over the steps that run in one place.
@@ -360,7 +379,7 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
                         .child(head)
                         .child(line().mt(px(6.)).flex_1().border_r_1()),
                 )
-                .child(div().flex().gap(px(close)).when(muted, |s| s.opacity(0.62)).children(mine)),
+                .child(div().flex().gap(px(close)).when(muted || !there || setting_up(app), |s| s.opacity(0.62)).children(mine)),
         );
     }
     div()
@@ -414,14 +433,15 @@ fn tools(app: &MicApp, xdm: bool, small: bool, cx: &mut Context<MicApp>) -> Div 
     let there = app.connected && app.state.mic.is_some();
     let checking = app.state.check.is_some();
     let busy = checking || app.state.tune.is_some();
-    let [undo, redo] = app.can_undo();
     let row = div().flex().items_start().gap_2().children(mic_view::which_mic(app, cx));
     if !xdm {
         return row.child(note("This mic has no steps of its own, so the first four run in the mixer."));
     }
     let row = if !there {
         row.child(blocked("mic-check", "Hear yourself back", "The mic is not connected"))
-    } else if !small && checking && listening(app) {
+    } else if app.muted() && !checking {
+        row.child(blocked("mic-check", "Unmute to hear yourself back", "You are muted, so there is nothing to play back"))
+    } else if !small && checking && !setting_up(app) {
         // Over the light, so that nothing under it moves when a check starts.
         row.children(hero::mic_check(app, false, cx).map(|c| c.flex_1().min_w_0()))
     } else if busy {
@@ -439,9 +459,9 @@ fn tools(app: &MicApp, xdm: bool, small: bool, cx: &mut Context<MicApp>) -> Div 
         )))
     };
     row.when(small || !checking, |s| s.child(div().flex_1()))
-        .when(there, |s| s.child(compare(app, small, cx)))
-        .child(turn_back("undo", "undo-2", false, undo, cx))
-        .child(turn_back("redo", "redo-2", true, redo, cx))
+        .when(there && !busy, |s| s.child(compare(app, small, cx)))
+        .child(turn_back("undo", false, app.going_back(false), cx))
+        .child(turn_back("redo", true, app.going_back(true), cx))
 }
 
 /// Your sound against the plain mic, or against another saved sound.
@@ -470,22 +490,40 @@ fn compare(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
             .id("compare")
             .tooltip(tip("Compare. Everyone in a call hears the one that is lit, so switch back when you are done.")),
         )
-        .child(menu(app, "against", if small { "" } else { "Compare with" }, items, cx, move |app, i, cx| {
+        .child(menu(app, "against", if small { "A/B" } else { "Compare with" }, items, cx, move |app, i, cx| {
             app.compare_with(i.checked_sub(1).and_then(|i| names.get(i)).cloned(), cx)
         }))
 }
 
-fn turn_back(id: &'static str, glyph: &'static str, forward: bool, able: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
-    let words = if forward { "Do it again, Ctrl+Shift+Z" } else { "Take back the last change to your sound, Ctrl+Z" };
+fn turn_back(id: &'static str, forward: bool, what: Option<String>, cx: &mut Context<MicApp>) -> Stateful<Div> {
+    let (glyph, does, keys) =
+        if forward { ("redo-2", "Do again", "Ctrl+Shift+Z") } else { ("undo-2", "Take back", "Ctrl+Z") };
+    let able = what.is_some();
+    let words = match what {
+        Some(what) => format!("{does}: {what} ({keys})"),
+        None if forward => "Nothing to do again".into(),
+        None => "Nothing to take back yet".into(),
+    };
     button(id, Some(glyph), "", Look::Quiet, cx, move |app, _, cx| app.go_back(forward, cx))
-        .when(!able, |s| s.opacity(0.4))
+        .when(able, |s| s.border_color(theme::dim()))
+        .when(!able, |s| s.opacity(0.55))
         .tooltip(tip(words))
+}
+
+fn is_open(app: &MicApp, step: Step) -> bool {
+    app.step == step && app.state.tune.is_none()
+}
+
+/// Whether it is painted: open and on. One that is open and off has only its outline.
+fn is_lit(app: &MicApp, step: Step) -> bool {
+    is_open(app, step) && (step.is_on(app) || matches!(step, Step::Effects | Step::Out))
 }
 
 /// What a tile and a chip have in common: it opens its step.
 fn opens(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let i = Step::ALL.into_iter().position(|s| s == step).unwrap_or(0);
-    let (open, on, colour) = (app.step == step, step.is_on(app), step.colour());
+    // While the set-up listens no step is open.
+    let (open, on, colour) = (is_open(app, step), step.is_on(app), step.colour());
     let id = format!("step-{i}");
     // Another mic has only the first four steps.
     let able = xdm || step.effect().is_some();
@@ -503,18 +541,18 @@ fn opens(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> State
         .justify_between()
         .rounded_md()
         .overflow_hidden()
-        .border_1()
+        .map(|s| if open { s.border_2() } else { s.border_1() })
         .border_color(if open { colour } else if on { colour.opacity(0.7) } else { theme::line() })
-        .text_color(if open { theme::ink() } else { theme::text() })
+        .text_color(if is_lit(app, step) { theme::ink() } else { theme::text() })
         .map(|s| {
-            if open {
+            if is_lit(app, step) {
                 s.bg(linear_gradient(
                     180.,
                     linear_color_stop(theme::mix(colour, gpui::white(), 0.12), 0.),
                     linear_color_stop(colour, 1.),
                 ))
             } else {
-                s.bg(theme::panel().opacity(0.92))
+                s.bg(if open { theme::raised() } else { theme::panel().opacity(0.92) })
             }
         })
         .when(!able, |s| s.opacity(0.35))
@@ -537,21 +575,22 @@ fn gauge(app: &MicApp, step: Step, part: f32) -> Div {
             .h_full()
             .rounded_full()
             .w(relative(part.clamp(0.0, 1.0)))
-            .bg(if app.step == step { theme::text() } else { step.colour() }),
+            .bg(if is_lit(app, step) { theme::text() } else { step.colour() }),
     )
 }
 
 /// One step: its name, what it does now, and its switch.
 fn tile(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
-    let (open, on) = (app.step == step, step.is_on(app));
+    let (open, on) = (is_open(app, step), step.is_on(app));
     let (now, bar) = step.now(app);
     let quiet = !on && !open;
     let flips = !matches!(step, Step::Effects | Step::Out) && (xdm || step.effect().is_some());
     opens(app, step, xdm, cx)
         .h(px(86.))
-        .px(px(9.))
-        .pt(px(7.))
-        .pb(px(6.))
+        // The frame of the open one is a pixel wider, and its words stay where they were.
+        .px(px(if open { 8. } else { 9. }))
+        .pt(px(if open { 6. } else { 7. }))
+        .pb(px(if open { 5. } else { 6. }))
         .child(
             div()
                 .child(title(step.name(), 18.).truncate().when(quiet, |s| s.text_color(theme::dim())))
@@ -577,26 +616,37 @@ fn tile(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Statef
 /// The same in a small window. Its switch is in the editor.
 fn chip(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let (now, bar) = step.now(app);
-    let quiet = !step.is_on(app) && app.step != step;
+    let quiet = !step.is_on(app) && !is_open(app, step);
     opens(app, step, xdm, cx)
-        .h(px(38.))
-        .px(px(4.))
-        .pt(px(4.))
-        .pb(px(6.))
+        .h(px(52.))
+        .px(px(if is_open(app, step) { 2. } else { 3. }))
+        .pt(px(if is_open(app, step) { 3. } else { 4. }))
+        .pb(px(if is_open(app, step) { 5. } else { 6. }))
         .tooltip(tip(format!("{}: {}", step.name(), now.to_lowercase())))
-        .child(title(if step == Step::Compressor { "Compress" } else { step.name() }, if step.name().len() > 9 { 13. } else { 14. }).text_center().truncate().when(quiet, |s| s.text_color(theme::dim())))
+        .child(title(if step == Step::Compressor { "Compress" } else { step.name() }, if step.name().len() > 9 { 12.5 } else { 14. }).text_center().truncate().when(quiet, |s| s.text_color(theme::dim())))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(13.))
+                .text_center()
+                .truncate()
+                .when(quiet, |s| s.text_color(theme::dim()))
+                // An app's name alone, as there is no room for more.
+                .child(now.trim_end_matches(" hears").to_owned()),
+        )
         .child(gauge(app, step, bar))
 }
 
 /// The saved sounds, as a list to click.
-fn sounds(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
+fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let xdm = app.sound_of == Source::Xdm100;
     let (base, changed) = app.sound_name();
-    let mut list = div().id("sounds").flex().flex_col().gap(px(4.)).min_h(px(110.)).overflow_y_scroll();
+    let list = div().id("sounds").flex().flex_col().gap(px(6.));
+    let mut list = if small { list } else { list.flex_1().min_h_0().overflow_y_scroll() };
     for name in app.sound_names() {
         let own = app.presets.contains_key(&name);
         let on = if xdm { base == name } else { app.presets.get(&name).is_some_and(|p| p.sound == *app.sound()) };
-        list = list.child(sound_row(app, name, own, on, changed && xdm, cx));
+        list = list.child(sound_row(app, name, own, on, changed && xdm, window, cx));
     }
     div()
         .flex()
@@ -636,20 +686,18 @@ fn sounds(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .child(list)
 }
 
-/// A saved sound in a few words.
-fn about_sound(whole: &crate::app::Whole) -> String {
+/// A saved sound in a few words. `own_studio` is false for one from before there were steps on this computer, which
+/// leaves those as they are.
+fn about_sound(whole: &crate::app::Whole, own_studio: bool) -> String {
     let (sound, studio) = (&whole.sound, &whole.studio);
     let on = |effect| sound.enabled.contains(&effect);
     let mut parts = vec![];
-    if on(Effect::Gate) {
-        parts.push("gate".to_owned());
-    }
     if on(Effect::Compressor) {
         parts.push(match sound.get(Param::CompressorRatio) {
-            r if r < 2.5 => "gently even",
-            r if r < 3.5 => "even",
-            _ => "dense",
-        }.to_owned());
+            r if r < 2.5 => "gently even".to_owned(),
+            r if r < 3.5 => "even".to_owned(),
+            _ => "dense".to_owned(),
+        });
     }
     if on(Effect::BigBottom) {
         parts.push("warm".to_owned());
@@ -657,8 +705,14 @@ fn about_sound(whole: &crate::app::Whole) -> String {
     if on(Effect::Exciter) {
         parts.push("crisp".to_owned());
     }
-    if studio.on && studio.clean.on {
-        parts.push(format!("{:.0}% less noise", studio.clean.amount));
+    if on(Effect::Gate) {
+        parts.push("silent between words".to_owned());
+    }
+    if own_studio && studio.on && studio.clean.on {
+        parts.push(format!("{:.0}% noise removal", studio.clean.amount));
+    }
+    if own_studio && studio.on && studio.steady.on {
+        parts.push("one loudness".to_owned());
     }
     if parts.is_empty() {
         return "The mic as it is, every step off".into();
@@ -668,7 +722,7 @@ fn about_sound(whole: &crate::app::Whole) -> String {
 }
 
 /// Which steps a sound has on, as lamps in the order of the chain.
-fn steps_of(whole: &crate::app::Whole, ink: Hsla) -> Div {
+fn steps_of(whole: &crate::app::Whole, ink: Hsla) -> Stateful<Div> {
     let studio = &whole.studio;
     let on = |step: Step| match step {
         Step::Clean => studio.on && studio.clean.on,
@@ -677,31 +731,110 @@ fn steps_of(whole: &crate::app::Whole, ink: Hsla) -> Div {
         Step::Steady => studio.on && studio.steady.on,
         _ => step.effect().is_some_and(|e| whole.sound.enabled.contains(&e)),
     };
-    div().flex().flex_none().gap(px(3.)).children(Step::ALL[..8].iter().map(|step| {
-        let lit = on(*step);
-        div()
-            .w(px(7.))
-            .h(px(13.))
-            .rounded(px(2.))
-            .border_1()
-            .border_color(ink.opacity(if lit { 0.6 } else { 0.28 }))
-            .when(lit, |s| s.bg(step.colour()))
-    }))
+    let lit: Vec<_> = Step::ALL[..8].iter().filter(|s| on(**s)).map(|s| s.name()).collect();
+    let words = if lit.is_empty() { "Every step is off".to_owned() } else { format!("On: {}", lit.join(", ")) };
+    div()
+        .id("steps-of")
+        .flex()
+        .flex_none()
+        .gap(px(3.))
+        .tooltip(tip(words))
+        .children(Step::ALL[..8].iter().map(|step| {
+            let lit = on(*step);
+            div()
+                .w(px(7.))
+                .h(px(13.))
+                .rounded(px(2.))
+                .border_1()
+                .border_color(ink.opacity(if lit { 0.6 } else { 0.28 }))
+                .when(lit, |s| s.bg(step.colour()))
+        }))
 }
 
-fn sound_row(app: &MicApp, name: String, own: bool, on: bool, changed: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+fn sound_row(
+    app: &MicApp,
+    name: String,
+    own: bool,
+    on: bool,
+    changed: bool,
+    window: &Window,
+    cx: &mut Context<MicApp>,
+) -> Stateful<Div> {
     let (id, group) = (format!("preset-{name}"), SharedString::from(format!("sound-{name}")));
-    let (pick, delete, keep, drop) = (name.clone(), name.clone(), name.clone(), name.clone());
+    let (pick, delete, keep, drop, rename) = (name.clone(), name.clone(), name.clone(), name.clone(), name.clone());
     let sure = app.confirm == Some(crate::app::Confirm::ForgetSound(name.clone()));
+    let typing = app.renaming_sound.as_ref().is_some_and(|(from, _)| *from == name);
     let whole = app.saved(&name);
+    // After a set-up its page asks what to do with the new sound, and one place is enough.
     let changed = on && changed;
+    let asks = changed && app.state.tune.is_none();
+    let own_studio = app.presets.get(&name).is_some_and(|p| p.studio.is_some());
     let what = match name.as_str() {
         _ if changed => "Changed, and not saved yet".into(),
         "RØDE factory" if !own => "As it left the factory".into(),
-        _ => whole.as_ref().map(about_sound).unwrap_or_default(),
+        _ => whole.as_ref().map(|w| about_sound(w, own_studio)).unwrap_or_default(),
     };
     let ink = if on { theme::ink() } else { theme::text() };
     let look = if on { Look::Ink } else { Look::Quiet };
+    // Shown for the chosen sound and the one under the mouse.
+    let small_button = |act: &str, glyph: &'static str, words: String| {
+        let id = format!("{act}-{name}");
+        let selector = id.clone();
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(move || selector)
+            .role(Role::Button)
+            .aria_label(words.clone())
+            .p(px(5.))
+            .rounded_md()
+            .when(!on, |s| s.opacity(0.0).group_hover(group.clone(), |s| s.opacity(1.0)))
+            .hover(move |s| s.bg(ink.opacity(0.18)))
+            .tooltip(tip(words))
+            .child(icon(glyph, 15., ink))
+    };
+    let tools = div().flex().flex_none().child(small_button("rename", "pencil", format!("Rename \"{name}\"")).on_click(cx.listener({
+            let rename = rename.clone();
+            move |app, _, window, cx| {
+                cx.stop_propagation();
+                app.renaming_sound = Some((rename.clone(), rename.clone()));
+                app.type_over(InputField::SoundName, window, cx);
+            }
+        })))
+        .child(small_button("forget", "trash-2", format!("Delete \"{name}\"")).on_click(cx.listener(move |app, _, _, cx| {
+            cx.stop_propagation();
+            app.confirm = Some(crate::app::Confirm::ForgetSound(delete.clone()));
+            cx.notify();
+        })));
+    let head = div().flex().flex_none().items_center().gap_2().min_h(px(26.));
+    let head = if typing {
+        head
+            .child(app.text_field("sound-name", InputField::SoundName, "Another name", px(190.), window, cx))
+            .child(button("rename-yes", Some("check"), "", look, cx, |app, _, cx| {
+                cx.stop_propagation();
+                app.accept(InputField::SoundName, cx)
+            }).tooltip(tip("Use this name")))
+    } else if sure {
+        head
+            .child(title("Delete it?", 18.).flex_1().min_w_0().truncate())
+            .child(button("forget-yes", None, "Delete", Look::Lit(theme::red()), cx, {
+                let name = name.clone();
+                move |app, _, cx| {
+                    cx.stop_propagation();
+                    app.confirm = None;
+                    app.presets.remove(&name);
+                    app.store_presets(cx);
+                }
+            }))
+            .child(button("forget-no", None, "Keep", look, cx, |app, _, cx| {
+                cx.stop_propagation();
+                app.confirm = None;
+                cx.notify();
+            }))
+    } else {
+        head.child(title(name.clone(), 19.).flex_1().min_w_0().truncate())
+            .when(own, |s| s.child(tools))
+            .children(whole.map(|w| steps_of(&w, ink)))
+    };
     div()
         .id(SharedString::from(id.clone()))
         .debug_selector(move || id)
@@ -713,10 +846,13 @@ fn sound_row(app: &MicApp, name: String, own: bool, on: bool, changed: bool, cx:
         .flex()
         .flex_col()
         .flex_none()
-        .gap_2()
-        .pl_3()
-        .pr_1()
-        .py(px(7.))
+        // The rows share the height of the window, up to where they would look empty.
+        .flex_grow_1()
+        .max_h(px(if asks { 132. } else { 96. }))
+        .justify_center()
+        .gap(px(3.))
+        .px_3()
+        .py(px(8.))
         .rounded_md()
         .cursor_pointer()
         .text_color(ink)
@@ -724,71 +860,26 @@ fn sound_row(app: &MicApp, name: String, own: bool, on: bool, changed: bool, cx:
         .when(!on, |s| s.hover(|s| s.bg(theme::raised())))
         .focus_visible(|s| s.border_2().border_color(theme::amber()))
         .on_click(cx.listener(move |app, _, _, cx| {
+            if app.renaming_sound.is_some() {
+                return;
+            }
             if app.sound_of == Source::Xdm100 {
                 app.use_sound(&pick, cx);
             } else if let Some(sound) = sound_called(app, &pick) {
                 app.edit_sound(cx, |s| *s = sound);
             }
         }))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(title(name.clone(), 18.).truncate())
-                        .child(div().text_size(px(13.)).line_height(px(16.)).opacity(0.85).truncate().child(what)),
-                )
-                .children(whole.filter(|_| !sure).map(|w| steps_of(&w, ink)))
-                .when(!sure, |s| {
-                    s.child(
-                        div()
-                            .id(SharedString::from(format!("forget-{name}")))
-                            .debug_selector({
-                                let id = format!("forget-{name}");
-                                move || id
-                            })
-                            .w(px(30.))
-                            .p(px(7.))
-                            .rounded_md()
-                            .when(own, |s| {
-                                s.role(Role::Button)
-                                    .aria_label(format!("Delete {name}"))
-                                    // Shown for the chosen sound and the one under the mouse.
-                                    .when(!on, |s| s.opacity(0.0).group_hover(group, |s| s.opacity(1.0)))
-                                    .hover(|s| s.bg(theme::red().opacity(0.4)))
-                                    .tooltip(tip(format!("Delete the sound \"{name}\"")))
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        cx.stop_propagation();
-                                        app.confirm = Some(crate::app::Confirm::ForgetSound(delete.clone()));
-                                        cx.notify();
-                                    }))
-                                    .child(icon("trash-2", 16., ink))
-                            }),
-                    )
-                })
-                .when(sure, |s| {
-                    s.child(button("forget-yes", None, "Delete", Look::Lit(theme::red()), cx, move |app, _, cx| {
-                        cx.stop_propagation();
-                        app.confirm = None;
-                        app.presets.remove(&name);
-                        app.store_presets(cx);
-                    }))
-                    .child(button("forget-no", None, "Keep", look, cx, |app, _, cx| {
-                        cx.stop_propagation();
-                        app.confirm = None;
-                        cx.notify();
-                    }))
-                }),
-        )
-        .when(changed && !sure, |s| {
+        .child(head)
+        .child(div().flex().flex_none().child(
+            div().flex_1().min_w_0().text_size(px(14.)).line_height(px(18.)).opacity(0.88).child(what),
+        ))
+        .when(asks && !sure && !typing, |s| {
             s.child(
                 div()
                     .flex()
+                    .flex_none()
                     .gap_2()
+                    .pt(px(4.))
                     .when(own, |s| {
                         s.child(button("update-preset", Some("check"), "Save", Look::InkChosen, cx, move |app, _, cx| {
                             cx.stop_propagation();

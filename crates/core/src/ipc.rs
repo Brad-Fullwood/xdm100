@@ -112,6 +112,8 @@ pub enum Request {
     RemoveModel,
     /// Start or stop dictation.
     Dictate(bool),
+    /// Forget what was dictated.
+    ClearWords,
     /// Make a transcript of the recording in this folder.
     Transcribe(PathBuf),
     /// Stop making that transcript, or take it out of the queue.

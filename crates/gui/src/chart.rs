@@ -7,12 +7,15 @@ use xdm100_core::studio::EQ_FREQ;
 pub type Marks = Vec<(f32, SharedString)>;
 
 /// One picture of the frame. Those over each other share the scale below.
+#[derive(Default)]
 pub struct Row {
     pub left: Marks,
     pub right: Marks,
+    /// The colours of the two scales, where each belongs to a line of its own.
+    pub tints: [Option<Hsla>; 2],
     /// `None` takes the room that is left.
     pub height: Option<f32>,
-    pub plot: AnyElement,
+    pub plot: Option<AnyElement>,
 }
 
 pub struct Frame {
@@ -54,9 +57,9 @@ impl Frame {
     pub fn build(self) -> Div {
         let right = if self.rows.iter().any(|r| !r.right.is_empty()) { LEFT } else { 16.0 };
         let head = !self.keys.is_empty() || self.corner.is_some();
-        let gutter = |marks: Marks, wide: f32, at_left: bool| {
+        let gutter = |marks: Marks, tint: Option<Hsla>, wide: f32, at_left: bool| {
             div().relative().flex_none().w(px(wide)).children(marks.into_iter().map(|(up, text)| {
-                words(text, theme::dim())
+                words(text, tint.unwrap_or(theme::dim()))
                     .absolute()
                     .top(relative(1.0 - up))
                     .mt(px(-7.))
@@ -77,7 +80,7 @@ impl Frame {
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap_4()
+                            .gap_3()
                             .h(px(30.))
                             .pl(px(LEFT))
                             .pr(px(16.))
@@ -97,9 +100,9 @@ impl Frame {
                         Some(height) => s.flex_none().h(px(height)),
                         None => s.flex_1().min_h_0(),
                     })
-                    .child(gutter(row.left, LEFT, true))
-                    .child(div().relative().flex_1().min_w_0().h_full().child(row.plot))
-                    .child(gutter(row.right, right, false))
+                    .child(gutter(row.left, row.tints[0], LEFT, true))
+                    .child(div().relative().flex_1().min_w_0().h_full().children(row.plot))
+                    .child(gutter(row.right, row.tints[1], right, false))
             }))
             .child(
                 div().relative().flex_none().h(px(24.)).ml(px(LEFT)).mr(px(right)).children(self.below.into_iter().map(|(at, text)| {

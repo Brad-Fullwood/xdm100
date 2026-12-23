@@ -12,7 +12,7 @@ use gpui::{
     CursorStyle, Div, DragMoveEvent, Empty, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
     PathBuilder, Pixels, Point, Render, Role, ScrollEvent, SharedString, Stateful, Svg, Toggled,
     Window, anchored, canvas, deferred, div, fill, linear_color_stop, linear_gradient, point,
-    prelude::*, px, quad, relative, size, svg,
+    prelude::*, px, quad, size, svg,
 };
 use std::f32::consts::PI;
 use xdm100_core::{
@@ -514,8 +514,9 @@ pub fn decibels(peak: f32) -> f32 {
 fn led(i: usize, count: usize, level: f32, held: f32) -> Hsla {
     let db = |i: usize| -60.0 + 60.0 * i as f32 / count as f32;
     let colour = match db(i + 1) {
-        d if d > -4.0 => theme::red(),
-        d if d > -16.0 => theme::amber(),
+        // The same limits as the level in the top strip.
+        d if d > -3.0 => theme::red(),
+        d if d > -6.0 => theme::amber(),
         _ => theme::live(),
     };
     let peak = held > db(i) && held <= db(i + 1);
@@ -566,21 +567,6 @@ pub fn led_row(level: f32, held: f32) -> Div {
         .w_full()
         .h(px(9.)),
     )
-}
-
-/// The numbers under [`led_row`].
-pub fn led_scale(colour: Hsla) -> Div {
-    div()
-        .relative()
-        .w_full()
-        .h(px(13.))
-        .text_size(px(11.5))
-        .line_height(px(13.))
-        .text_color(colour)
-        .children([-60, -48, -36, -24, -12].map(|db| {
-            div().absolute().left(relative((db + 60) as f32 / 60.)).child(format!("{db}"))
-        }))
-        .child(div().absolute().right_0().child("0 dB"))
 }
 
 /// How far a stage turns the sound down, in dB, on a needle meter. Dark without a reading.
@@ -816,6 +802,8 @@ pub fn button(
 pub fn blocked(id: &'static str, label: &'static str, why: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
+        .flex_none()
+        .whitespace_nowrap()
         .debug_selector(move || id.into())
         .flex()
         .items_center()
@@ -1155,16 +1143,6 @@ pub fn plate(colour: Hsla) -> Div {
             .absolute()
             .inset_0(),
         )
-}
-
-/// A module in the rack.
-pub fn face(colour: Hsla) -> Div {
-    plate(colour)
-        .flex_1()
-        .min_w_0()
-        .px(px(24.))
-        .py(px(18.))
-        .gap_3()
 }
 
 /// What a module does, on its plate.

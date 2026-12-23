@@ -7640,6 +7640,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "jiff",
  "serde",
  "serde_json",
  "xdm100-core",

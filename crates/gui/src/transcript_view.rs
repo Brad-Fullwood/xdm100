@@ -32,7 +32,7 @@ const TICK: Duration = Duration::from_millis(50);
 const JUMP: Duration = Duration::from_millis(600);
 /// After the user scrolls, the text stays put for this long.
 const HANDS_OFF: Duration = Duration::from_secs(5);
-const HEIGHT: f32 = 460.;
+const HEIGHT: f32 = 380.;
 
 /// A row of the text and a word in it.
 type Place = (usize, usize);
@@ -252,7 +252,7 @@ impl MicApp {
         self.send(Request::SeekRecording(seconds));
     }
 
-    fn play_from(&mut self, seconds: f64) {
+    pub(crate) fn play_from(&mut self, seconds: f64) {
         if self.play_position().is_none()
             && let Some(entry) = self.recording()
         {
@@ -331,9 +331,10 @@ impl MicApp {
         }
     }
 
-    pub(crate) fn copy(&mut self, id: &'static str, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn copy(&mut self, id: impl Into<SharedString>, text: String, cx: &mut Context<Self>) {
+        let id = id.into();
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.copied = Some(id);
+        self.copied = Some(id.clone());
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let _ = this.update(cx, |app, cx| {
@@ -372,7 +373,7 @@ pub fn copy_button(
     cx: &mut Context<MicApp>,
     text: impl Fn(&MicApp) -> String + 'static,
 ) -> gpui::Stateful<Div> {
-    let done = app.copied == Some(id);
+    let done = app.copied.as_deref() == Some(id);
     button(id, Some(if done { "check" } else { "copy" }), if done { "Copied" } else { label }, look, cx, move |app, _, cx| {
         let text = text(app);
         app.copy(id, text, cx);
@@ -392,6 +393,11 @@ pub fn result_line(result: &Result<PathBuf, String>) -> Div {
         Err(why) => ("triangle-alert", theme::amber(), format!("Not saved: {why}")),
     };
     div().flex().items_center().gap_2().min_w_0().child(icon(glyph, 18., colour)).child(div().min_w_0().child(text))
+}
+
+/// Seconds that a copy has without these parts.
+pub fn left_over(cuts: &[[f64; 2]], length: f64) -> f64 {
+    kept(cuts, length)
 }
 
 fn counted(n: usize, one: &str, many: &str) -> String {
@@ -537,7 +543,8 @@ fn pane(
     let height = 24. + reading.rows.iter().map(|r| 12. + 24. * r.text.len().div_ceil(95) as f32).sum::<f32>();
     let text = div()
         .debug_selector(|| "transcript".into())
-        .h(px(height.min(HEIGHT)))
+        // The rest of the page beside it needs about this much.
+        .h(px(height.min(HEIGHT.max(f32::from(window.viewport_size().height) - 640.))))
         // Without this the page scrolls along with the text.
         .when(scrolls, |s| s.occlude())
         .p_3()

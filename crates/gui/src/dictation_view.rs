@@ -1,13 +1,15 @@
-//! The Dictation page: speak and have it typed, the words to spell a certain way, and the speech
-//! model.
+//! The Dictate page: speak and have it typed, read back what was said, the words to spell a certain way, and
+//! the speech model.
 use crate::{
-    app::{Confirm, InputField, MicApp},
+    app::{Confirm, InputField, MicApp, SILENT},
     controls::{Look, button, choices, icon, lamp, led_row, note, panel, plate, tip, title},
+    page::{self, Width, filled},
     recordings_view::muted_warning,
     theme,
-    transcript_view::{always, copy_button, progress_bar},
+    transcript_view::{copy_button, progress_bar},
+    when,
 };
-use gpui::{Context, Div, FontWeight, Role, Window, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Role, Stateful, Window, div, prelude::*, px};
 use xdm100_core::{
     ipc::Request,
     words::{Dictation, Model},
@@ -18,22 +20,23 @@ const COMMAND: &str = "xdm100d dictate toggle";
 const HYPRLAND: &str = "bind = SUPER, D, exec, xdm100d dictate toggle";
 
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
-    let page = div().flex().flex_col().gap_5();
     if app.state.words.model != Model::Ready {
-        return page.child(get_model(app, cx)).child(what_for());
+        return page::stack().gap(px(20.)).child(get_model(app, cx)).child(what_for());
     }
-    page.child(dictate(app, cx))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_start()
-                .gap_5()
-                .child(typing(app, cx).flex_1().min_w(px(360.)))
-                .child(vocabulary(app, window, cx).flex_1().min_w(px(360.))),
-        )
-        .child(shortcut(app, cx))
-        .child(model(app, cx))
+    let settings = [typing(app, cx), vocabulary(app, window, cx), shortcut(app, cx), model(app, cx)];
+    match Width::of(window) {
+        Width::Small => page::stack().child(dictate(app, cx)).child(paper(app, true, cx)).children(settings),
+        width => page::columns()
+            .child(
+                page::column("dictate-main", None)
+                    .child(dictate(app, cx).flex_none())
+                    .child(filled(paper(app, false, cx))),
+            )
+            .child(
+                page::column("dictate-settings", Some(if width == Width::Large { 440. } else { 380. }))
+                    .children(settings.map(Styled::flex_none)),
+            ),
+    }
 }
 
 fn module(name: &'static str, story: &'static str) -> Div {
@@ -125,20 +128,19 @@ fn what_for() -> Div {
         .child(reason("globe", "25 languages", "English and most other European languages. It hears by itself which one you speak."))
 }
 
-/// Start, stop, and what was heard.
+/// Start and stop, and whether it hears anything.
 fn dictate(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     let words = &app.state.words;
     let on = matches!(words.dictation, Dictation::Starting | Dictation::Listening);
     let types = app.state.words_settings.type_text;
     let (heading, story) = match words.dictation {
-        Dictation::Off if types => ("Ready", "Press the button, click in the window where the words should go, and speak."),
-        Dictation::Off => ("Ready", "Press the button and speak. Your words go to the clipboard, ready to paste."),
+        Dictation::Off if types => ("Ready", "Press Start, click in the window where the words should go, and speak."),
+        Dictation::Off => ("Ready", "Press Start and speak. Your words go to the clipboard, ready to paste."),
         Dictation::Starting => ("Getting ready", "You can start speaking. Nothing you say is lost."),
         Dictation::Listening => ("Listening", "Words appear each time you pause. It stops by itself after a minute of silence."),
         Dictation::Finishing => ("Finishing", "Writing down your last words."),
     };
-    let level = if app.connected { [app.output.level, app.output.held] } else { [crate::app::SILENT; 2] };
-    let glyph = if on { "square" } else { "mic" };
+    let level = if app.connected { [app.output.level, app.output.held] } else { [SILENT; 2] };
     let big = div()
         .id("dictate")
         .debug_selector(|| "dictate".into())
@@ -146,94 +148,158 @@ fn dictate(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         .aria_label(if on { "Stop dictation" } else { "Start dictation" })
         .tab_index(0)
         .flex_none()
-        .size(px(112.))
-        .rounded_full()
+        .w(px(168.))
+        .h(px(60.))
+        .rounded_lg()
         .flex()
         .items_center()
         .justify_center()
-        .bg(theme::well())
-        .border_4()
-        .border_color(if on { theme::red() } else { theme::ink() })
+        .gap_3()
+        .bg(if on { theme::red() } else { theme::paint(7) })
+        .text_color(theme::ink())
+        .border_2()
+        .border_color(gpui::transparent_black())
         .cursor_pointer()
-        .hover(|s| s.bg(theme::raised()))
+        .hover(|s| s.border_color(theme::cream()))
         .focus_visible(|s| s.border_color(theme::text()))
         .on_click(cx.listener(move |app, _, window, cx| {
             // A dictated space would press the button again.
             window.blur(cx);
             app.send(Request::Dictate(!on));
         }))
-        .child(icon(glyph, 46., if on { theme::red() } else { theme::text() }));
+        .child(icon(if on { "square" } else { "mic" }, 26., theme::ink()))
+        .child(title(if on { "Stop" } else { "Start" }, 28.));
+    let warning = |id: &'static str, text: String| {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(icon("triangle-alert", 20., theme::amber()))
+            .child(div().debug_selector(move || id.into()).font_weight(FontWeight::SEMIBOLD).child(text))
+    };
+    panel()
+        .gap_4()
+        .child(
+            div().flex().items_center().gap_5().child(big).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .when(on, |s| s.child(lamp(true, theme::red(), 14.)))
+                            .child(title(heading, 26.)),
+                    )
+                    .child(note(story)),
+            ),
+        )
+        .child(led_row(level[0], level[1]))
+        .map(|s| match &words.notice {
+            _ if app.muted() => s.child(muted_warning("You are muted, so nothing you say is heard.", cx)),
+            _ if !app.connected => s.child(warning("no-mic", "The mic is not connected.".into())),
+            Some(notice) => s.child(warning("notice", notice.clone())),
+            None => s,
+        })
+}
+
+/// What was said, the newest first.
+fn paper(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
+    let words = &app.state.words;
     let heard = words.last_words.trim();
-    let paper = div()
+    let on = words.dictation != Dictation::Off;
+    let count = heard.split_whitespace().count();
+    let soft = theme::mix(theme::ink(), theme::cream(), 0.35);
+    let head = div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(title("What you said", 22.))
+        .when(!heard.is_empty() || !words.earlier.is_empty(), |s| {
+            s.child(
+                button("clear-words", Some("trash-2"), "Clear", Look::Ink, cx, |app, _, _| app.send(Request::ClearWords))
+                    .tooltip(tip("Forgets everything on this page. The text you already typed or pasted elsewhere stays.")),
+            )
+        });
+    let now = div()
         .flex()
         .flex_col()
-        .gap_3()
-        .p_4()
-        .rounded_md()
-        .bg(theme::cream())
+        .flex_none()
+        .gap_2()
         .child(
             div()
-                .id("last-words")
                 .debug_selector(|| "last-words".into())
-                .max_h(px(200.))
-                .overflow_y_scroll()
-                .text_size(px(18.))
-                .line_height(px(26.))
-                .child(if heard.is_empty() { "Your words show up here.".to_owned() } else { heard.to_owned() }),
+                .text_size(px(21.))
+                .line_height(px(31.))
+                .when(heard.is_empty(), |s| s.text_color(soft))
+                .child(match heard {
+                    "" if on => "Go ahead, I am listening.".to_owned(),
+                    "" => "Your words are written here as you speak.".to_owned(),
+                    heard => heard.to_owned(),
+                }),
         )
         .when(!heard.is_empty(), |s| {
-            s.child(div().flex().child(copy_button(app, "copy-last", "Copy", Look::Ink, cx, |app| app.state.words.last_words.trim().to_owned())))
+            s.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(copy_button(app, "copy-last", "Copy", Look::Ink, cx, |app| app.state.words.last_words.trim().to_owned()))
+                    .child(div().text_color(soft).child(format!("{count} {}", if count == 1 { "word" } else { "words" }))),
+            )
         });
-    let muted = app.state.mic.as_ref().is_some_and(|m| m.muted);
-    let mut warnings = div().flex().flex_col().gap_3();
-    if muted {
-        warnings = warnings.child(muted_warning("The mic is muted, so nothing you say is heard.", cx));
-    } else if let Some(notice) = &words.notice {
-        warnings = warnings.child(
-            div().flex().items_center().gap_2()
-                .child(icon("triangle-alert", 20., theme::amber()))
-                .child(div().debug_selector(|| "notice".into()).font_weight(FontWeight::SEMIBOLD).child(notice.clone())),
+    let mut earlier = div().flex().flex_col().flex_none();
+    let mut day = String::new();
+    for (i, passage) in words.earlier.iter().enumerate() {
+        let this = when::day(passage.at);
+        if this != day {
+            earlier = earlier.child(div().pt_3().font_weight(FontWeight::SEMIBOLD).text_color(soft).child(format!("Earlier, {}", this.to_lowercase())));
+            day = this;
+        }
+        let text = passage.text.clone();
+        let id = format!("copy-earlier-{i}");
+        let done = app.copied.as_deref() == Some(id.as_str());
+        earlier = earlier.child(
+            div()
+                .flex()
+                .items_start()
+                .gap_3()
+                .py_2()
+                .border_t_1()
+                .border_color(theme::mix(theme::cream(), theme::ink(), 0.2))
+                .child(div().flex_none().w(px(44.)).pt(px(5.)).text_color(soft).child(when::clock(passage.at)))
+                .child(div().flex_1().min_w_0().pt(px(3.)).line_height(px(24.)).child(text.clone()))
+                .child(
+                    button(id.clone(), Some(if done { "check" } else { "copy" }), "", Look::Ink, cx, move |app, _, cx| {
+                        app.copy(id.clone(), text.clone(), cx)
+                    })
+                    .tooltip(tip(if done { "Copied" } else { "Copy this" })),
+                ),
         );
     }
-    let warned = muted || words.notice.is_some();
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(
-            plate(theme::paint(7))
-                .px(px(34.))
-                .py(px(28.))
-                .gap_5()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_6()
-                        .child(big)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_2()
-                                .child(
-                                    div().flex().items_center().gap_3()
-                                        .child(lamp(on, theme::red(), 14.))
-                                        .child(title(heading, 34.)),
-                                )
-                                .child(story)
-                                .child(div().pt_1().child(led_row(level[0], level[1]))),
-                        ),
-                )
-                .child(paper),
-        )
-        .when(warned, |s| s.child(panel().child(warnings)))
+    let sheet = div().flex().flex_col().gap_3().p_5().rounded_lg().bg(theme::cream()).text_color(theme::ink()).child(head);
+    let hint = div().flex_none().text_color(soft).child("Kept in memory until you clear it or log out. Never written to disk.");
+    let words = div().id("words").flex().flex_col().gap_4().child(now).child(earlier);
+    sheet.child(if small { words.max_h(px(420.)) } else { words.flex_1().min_h(px(200.)) }.overflow_y_scroll()).child(hint)
 }
 
 fn typing(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     let settings = &app.state.words_settings;
+    let say = |words: &'static str, does: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(div().flex_none().px_2().rounded_sm().bg(theme::well()).font_weight(FontWeight::SEMIBOLD).child(words))
+            .child(div().text_color(theme::dim()).child(does))
+    };
     panel()
         .child(title("Where your words go", 22.))
         .child(choices(
@@ -245,14 +311,12 @@ fn typing(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             |app, to, cx| app.edit_words(cx, |s| s.type_text = to),
         ))
         .child(note(if settings.type_text {
-            "Works on desktops that let apps type, such as Hyprland and Sway. KDE Plasma and GNOME \
-             do not, so there your words go to the clipboard and you paste them."
+            "Works on Hyprland, Sway and others that let apps type. KDE Plasma and GNOME do not, so there the words go to the clipboard."
         } else {
             "Nothing is typed. When you stop, paste the words where you want them."
         }))
-        .child(note("Say \"new line\" or \"new paragraph\" to start one."))
-        .child(title("Transcripts", 22.).pt_2())
-        .child(div().flex().child(always(app, "always-transcribe", cx)))
+        .child(say("new line", "starts a new line"))
+        .child(say("new paragraph", "leaves an empty line first"))
 }
 
 fn vocabulary(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
@@ -282,40 +346,39 @@ fn vocabulary(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
 }
 
 fn shortcut(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
-    let line = |text: &'static str| {
+    let line = |text: &'static str, copy: Stateful<Div>| {
         div()
-            .flex_1()
-            .min_w(px(300.))
-            .px_3()
-            .py(px(6.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .pl_3()
             .rounded_md()
             .bg(theme::well())
-            .font_family("monospace")
-            .text_size(px(14.))
-            .child(text)
+            .child(div().flex_1().min_w_0().py(px(6.)).font_family("monospace").text_size(px(13.)).child(text))
+            .child(copy.tooltip(tip("Copy")))
     };
-    let row = || div().flex().flex_wrap().items_center().gap_3();
     panel()
         .child(title("Start it with a key", 22.))
-        .child(note(
-            "Give this command a key in your desktop's keyboard shortcut settings. Press the key to \
-             start, and again to stop.",
-        ))
-        .child(row().child(line(COMMAND)).child(copy_button(app, "copy-command", "Copy", Look::Quiet, cx, |_| COMMAND.into())))
-        .child(note("On Hyprland, add this line to hyprland.conf. It uses the Super key with D."))
-        .child(row().child(line(HYPRLAND)).child(copy_button(app, "copy-hyprland", "Copy", Look::Quiet, cx, |_| HYPRLAND.into())))
+        .child(note("Give this command a key in your desktop's shortcut settings. The key starts it, and stops it again."))
+        .child(line(COMMAND, copy_button(app, "copy-command", "", Look::Quiet, cx, |_| COMMAND.into())))
+        .child(note("On Hyprland, one line in hyprland.conf does it. This one uses Super and D."))
+        .child(line(HYPRLAND, copy_button(app, "copy-hyprland", "", Look::Quiet, cx, |_| HYPRLAND.into())))
 }
 
 fn model(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     let sure = app.confirm == Some(Confirm::DeleteModel);
-    let row = div().flex().flex_wrap().items_center().justify_between().gap_3().px_3();
+    let row = panel().child(
+        div().flex().items_center().gap_2().child(icon("check", 18., theme::live())).child(title("Speech model ready", 22.)),
+    );
     if !sure {
         return row
-            .child(note(format!("The speech model uses {SIZE} of your disk. Everything it hears stays on this computer.")))
-            .child(button("delete-model", Some("trash-2"), "Delete the model", Look::Quiet, cx, |app, _, cx| {
+            .child(note(format!(
+                "25 languages, and it hears which one you speak. It runs on this computer, so your voice goes nowhere. It uses {SIZE} of your disk."
+            )))
+            .child(div().flex().child(button("delete-model", Some("trash-2"), "Delete the model", Look::Quiet, cx, |app, _, cx| {
                 app.confirm = Some(Confirm::DeleteModel);
                 cx.notify();
-            }));
+            })));
     }
     row.child(note("Delete it? Your transcripts stay. To dictate again you have to download it again."))
         .child(

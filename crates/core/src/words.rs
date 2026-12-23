@@ -95,6 +95,14 @@ impl Default for WordsSettings {
     }
 }
 
+/// Something that was dictated.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Passage {
+    /// When it started, in seconds since 1970.
+    pub at: u64,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WordsState {
@@ -104,12 +112,31 @@ pub struct WordsState {
     pub dictation: Dictation,
     /// What was dictated last.
     pub last_words: String,
+    /// When that started, in seconds since 1970.
+    pub last_at: u64,
+    /// What was dictated before, the newest first. Only in memory, because it can hold anything.
+    pub earlier: Vec<Passage>,
     /// Recordings that get a transcript after the one being worked on.
     pub waiting: Vec<PathBuf>,
     /// Why the last transcript could not be made.
     pub failed: Option<(PathBuf, String)>,
     /// What the user should know about the last dictation.
     pub notice: Option<String>,
+}
+
+impl WordsState {
+    /// So many passages are kept.
+    pub const EARLIER: usize = 30;
+
+    /// Makes room for new words.
+    pub fn next_passage(&mut self, now: u64) {
+        let text = std::mem::take(&mut self.last_words).trim().to_owned();
+        let at = std::mem::replace(&mut self.last_at, now);
+        if !text.is_empty() {
+            self.earlier.insert(0, Passage { at, text });
+            self.earlier.truncate(Self::EARLIER);
+        }
+    }
 }
 
 /// What the service asks the speech program: this line, and after it as many mono samples as 32-bit
@@ -129,4 +156,23 @@ pub enum Heard {
     /// Times are from the start of the sound.
     Words(Vec<Word>),
     Failed(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn earlier_words_are_kept_newest_first() {
+        let mut state = WordsState::default();
+        state.next_passage(5);
+        assert!(state.earlier.is_empty(), "nothing was said yet");
+        for i in 0..40 {
+            state.last_words = format!(" words {i} ");
+            state.next_passage(10 + i);
+        }
+        assert_eq!(state.earlier.len(), WordsState::EARLIER);
+        assert_eq!(state.earlier[0], Passage { at: 48, text: "words 39".into() });
+        assert!(state.last_words.is_empty());
+    }
 }

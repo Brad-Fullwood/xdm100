@@ -35,6 +35,11 @@ pub struct History {
     readings: VecDeque<Reading>,
 }
 
+/// What a step took off between two levels, in dB. Nothing is taken off silence.
+pub fn taken([before, after]: [f32; 2]) -> f32 {
+    if before < FLOOR { 0.0 } else { (before - after).max(0.0) }
+}
+
 impl History {
     pub fn hear(&mut self, meters: &Meters) {
         let now = Instant::now();
@@ -77,6 +82,13 @@ impl History {
     pub fn latest(&self, count: usize) -> Vec<f32> {
         let from = self.readings.len().saturating_sub(count);
         self.readings.iter().skip(from).map(|r| 10f32.powf(r.input / 20.0)).collect()
+    }
+
+    /// The most that a step did in the last moment. It stands long enough to be read, and agrees with the picture.
+    pub fn most(&self, of: impl Fn(&Reading) -> f32) -> f32 {
+        let since = Duration::from_millis(1200);
+        let recent = self.readings.iter().rev().take_while(|r| r.at.elapsed() < since);
+        recent.map(of).fold(0.0, |most, now| if now.abs() > most.abs() { now } else { most })
     }
 
     /// The loudest moment of the last `secs` seconds, in dB, and the level most of the talking has.
@@ -174,7 +186,7 @@ pub fn paint(area: Bounds<Pixels>, history: &History, view: &View, window: &mut 
     window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
         let before = line(0);
         ribbon(&before, ground.clone(), theme::text().opacity(if view.on { 0.30 } else { 0.10 }), window);
-        stroke(&before, 1.4, theme::text().opacity(if view.on { 0.62 } else { 0.35 }), window);
+        stroke(&before, 1.6, theme::text().opacity(if view.on { 0.92 } else { 0.5 }), window);
         if view.on {
             let after = line(1);
             ribbon(&after, ground.clone(), theme::well().opacity(0.55), window);

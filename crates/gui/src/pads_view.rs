@@ -572,7 +572,7 @@ fn voice_pad(voice: &Voice, latch: bool, colour: Hsla, cx: &mut Context<MicApp>)
         .flex_col()
         .gap_4()
         .child(latch_choice(latch, colour, cx))
-        .child(pedal_row(voice, true, cx))
+        .child(pedal_row(voice, cx))
 }
 
 fn mixer_pad(

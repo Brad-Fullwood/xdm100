@@ -11,7 +11,7 @@ use std::{
         mpsc::{Receiver, Sender, channel},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use xdm100_audio::capture::{Capture, RATE, Talking};
 use xdm100_core::{
@@ -50,7 +50,8 @@ impl Session {
             let mut state = shared.state();
             state.dictation = Dictation::Starting;
             state.notice = None;
-            state.last_words.clear();
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs());
+            state.next_passage(now);
             shared.session.fetch_add(1, Ordering::Relaxed) + 1
         };
         let session = Work { shared: shared.clone(), stop: stop.clone(), number };

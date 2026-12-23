@@ -12,6 +12,8 @@ serde_json.workspace = true
 xdm100-core.workspace = true
 futures = "0.3"
 gpui = "0.3.0"
+# Local dates and times. gpui brings it already.
+jiff = "0.2"
 # The version gpui draws pictures with.
 image = { version = "0.25", default-features = false, features = ["png"] }
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }

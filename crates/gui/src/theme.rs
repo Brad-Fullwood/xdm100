@@ -35,6 +35,7 @@ colours! {
     exciter = 0xe8694a,
     big_bottom = 0x6b9bea,
     phones = 0xb493e6,
+    steady = 0xd79b6c,
 }
 
 /// Paint for mixer channels and pads.
@@ -96,7 +97,7 @@ mod tests {
 
     #[test]
     fn text_is_readable_on_every_surface() {
-        let plates = [cream(), gate(), compressor(), exciter(), big_bottom(), phones()]
+        let plates = [cream(), gate(), compressor(), exciter(), big_bottom(), phones(), steady()]
             .into_iter()
             .chain((0..PAINT.len() as u8).map(paint));
         for plate in plates {

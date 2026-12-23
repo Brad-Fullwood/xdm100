@@ -18,6 +18,7 @@ mod material;
 mod mic_view;
 mod mixer_view;
 mod pads_view;
+mod page;
 mod recordings_view;
 mod sound_view;
 mod studio_view;
@@ -25,6 +26,7 @@ mod theme;
 mod tune_view;
 mod transcript_view;
 mod voice;
+mod when;
 mod workers;
 
 use app::{MicApp, Page};

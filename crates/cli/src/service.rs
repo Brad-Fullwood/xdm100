@@ -842,6 +842,7 @@ impl Service {
             request @ (Request::DownloadModel
             | Request::RemoveModel
             | Request::Dictate(_)
+            | Request::ClearWords
             | Request::Transcribe(_)
             | Request::StopTranscript(_)
             | Request::GetTranscript(_)

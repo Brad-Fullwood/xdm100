@@ -408,17 +408,19 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
     } else {
         format!("The gain went from {gain_db:.0} to {gain_to:.0} dB.")
     };
+    // The page judges the level of the last seconds by the same number and the same limits.
+    let most = rank(&peaks, 0.8) + change;
     findings.push(if clipped {
         finding(Grade::Fair, "Level", "Your loudest words were distorted.".into(), set_gain)
     // A few dB short is made up on the computer, and the noise of the mic stays far below.
-    } else if needed > gain::MAX_DB + 9.0 {
+    } else if needed > gain::MAX_DB + 1.5 && most < -36.0 {
         finding(
             Grade::Poor,
             "Level",
             format!("Too quiet, even at the full {:.0} dB of gain.", gain::MAX_DB),
             "Move the mic to about a hand's width from your mouth. Half the distance is 6 dB louder.",
         )
-    } else if needed > gain::MAX_DB + 1.5 {
+    } else if needed > gain::MAX_DB + 1.5 && most < -28.0 {
         finding(
             Grade::Fair,
             "Level",
@@ -427,9 +429,9 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
         )
     } else if needed > gain::MAX_DB - 6.0 {
         finding(
-            Grade::Fair,
+            Grade::Good,
             "Level",
-            format!("Your voice needs {gain_to:.0} of the {:.0} dB of gain.", gain::MAX_DB),
+            format!("Loud enough, with {gain_to:.0} of the {:.0} dB of gain.", gain::MAX_DB),
             format!("{set_gain} Closer to the mic, your voice gets fuller and the room quieter."),
         )
     } else {
@@ -544,6 +546,12 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
         format!("Your loud and normal words are {swing:.0} dB apart."),
         "The compressor evens out words. Steady level keeps you as loud when you lean back.",
     ));
+    findings.push(finding(
+        Grade::Good,
+        "Steps",
+        format!("On: Compressor, De-noise, {}Equaliser and Steady.", if studio.deess.on { "De-esser, " } else { "" }),
+        "Off: Gate, Exciter and Big Bottom. They are a matter of taste, so add them yourself.",
+    ));
     Ok(Advice { gain_db: gain_to, sound: sound.complete(), studio: studio.complete(), findings })
 }
 
@@ -647,8 +655,11 @@ mod tests {
         let advice = advise(&heard(0.1, 0.2, 0.0001), 12.0).unwrap();
         assert!((advice.gain_db - 23.0).abs() <= 1.0, "{}", advice.gain_db);
         assert_eq!(found(&advice, "Level").grade, Grade::Good);
-        let far = advise(&heard(0.05, 0.2, 0.0001), 36.0).unwrap();
-        assert_eq!((far.gain_db, found(&far, "Level").grade), (36.0, Grade::Poor));
+        let far = |level| {
+            let advice = advise(&heard(level, 0.2, 0.0001), 36.0).unwrap();
+            (advice.gain_db, found(&advice, "Level").grade)
+        };
+        assert_eq!([far(0.05), far(0.02), far(0.008)], [(36.0, Grade::Good), (36.0, Grade::Fair), (36.0, Grade::Poor)]);
     }
 
     #[test]
