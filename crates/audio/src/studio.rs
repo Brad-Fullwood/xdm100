@@ -35,6 +35,10 @@ pub struct StudioChain {
     denoiser: Option<Denoiser>,
     /// Blocks that it has heard since it was switched on.
     warm: usize,
+    /// It has answered since it was switched on, so from now on a missing answer is a late one.
+    answered: bool,
+    /// Blocks that it was too late with.
+    pub late: u64,
     /// What it left of the last block, for a block that it is too late with.
     kept: f32,
     /// Part of the untouched sound in the result, from 0 to 1.
@@ -72,6 +76,8 @@ impl StudioChain {
             ear: DenoiseState::new(),
             denoiser: None,
             warm: 0,
+            answered: false,
+            late: 0,
             kept: 1.0,
             dry_part: 1.0,
             deesser: Deesser::default(),
@@ -121,10 +127,12 @@ impl StudioChain {
             self.warm += 1;
             self.denoiser.get_or_insert_with(Denoiser::live).process(sound)
         } else {
-            self.warm = 0;
+            (self.warm, self.answered) = (0, false);
             None
         };
         let to = if clean > 0.0 && self.warm > WARM { db_to_lin(-40.0 * clean) } else { 1.0 };
+        self.answered |= wet.is_some();
+        self.late += u64::from(self.answered && wet.is_none());
         let from = std::mem::replace(&mut self.dry_part, to);
         let (mut power, mut kept) = (1e-12, 1e-12);
         for (i, (s, dry)) in sound.iter_mut().zip(input).enumerate() {

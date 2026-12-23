@@ -30,11 +30,39 @@ pub struct Reading {
     pub steady: f32,
 }
 
+impl Reading {
+    /// The plain mic and what apps get, at the same moment of the voice. The mic's own level is ahead of what the
+    /// computer has done, so it stands in only while the computer does nothing.
+    pub fn ends(&self) -> [f32; 2] {
+        if self.studio[0] > -99.0 { self.studio } else { [self.input; 2] }
+    }
+}
+
 #[derive(Default)]
 pub struct History {
     readings: VecDeque<Reading>,
-    /// The loudest level in dB of each half second of the last minute, with when it began.
-    minute: VecDeque<(Instant, f32)>,
+    minute: Minute,
+}
+
+/// The loudest level in dB of each half second of the last minute, with when it began.
+#[derive(Default)]
+pub struct Minute(VecDeque<(Instant, f32)>);
+
+impl Minute {
+    pub fn hear(&mut self, level: f32, now: Instant) {
+        match self.0.back_mut() {
+            Some((began, loudest)) if now.saturating_duration_since(*began) < Duration::from_millis(500) => *loudest = loudest.max(level),
+            _ => self.0.push_back((now, level)),
+        }
+        if self.0.len() > HALVES {
+            self.0.pop_front();
+        }
+    }
+
+    /// The newest last.
+    pub fn levels(&self) -> Vec<f32> {
+        self.0.iter().map(|(_, level)| *level).collect()
+    }
 }
 
 /// How many half seconds are kept.
@@ -78,14 +106,7 @@ impl History {
             deess: studio.deess,
             steady: studio.steady,
         });
-        let level = decibels(meters.output);
-        match self.minute.back_mut() {
-            Some((began, loudest)) if now.saturating_duration_since(*began) < Duration::from_millis(500) => *loudest = loudest.max(level),
-            _ => self.minute.push_back((now, level)),
-        }
-        if self.minute.len() > HALVES {
-            self.minute.pop_front();
-        }
+        self.minute.hear(decibels(meters.output), now);
         while self.readings.front().is_some_and(|r| now.saturating_duration_since(r.at) > Duration::from_secs_f32(SPAN + 1.0)) {
             self.readings.pop_front();
         }
@@ -99,7 +120,7 @@ impl History {
 
     /// The loudest level of each half second of the last minute, the newest last.
     pub fn minute(&self) -> Vec<f32> {
-        self.minute.iter().map(|(_, level)| *level).collect()
+        self.minute.levels()
     }
 
     /// The most that a step did in the last moment. It stands long enough to be read, and agrees with the picture.
@@ -122,6 +143,15 @@ impl History {
         let mut words: Vec<f32> = self.readings.iter().filter(|r| r.input > loud - 24.0).map(of).collect();
         words.sort_by(f32::total_cmp);
         words.get(words.len() / 2).copied()
+    }
+
+    /// How far apart loud and soft words are, in dB, with the loudest and the softest tenth left out.
+    pub fn spread(&self, of: impl Fn(&Reading) -> f32) -> Option<f32> {
+        let [loud, _] = self.loudness(SPAN)?;
+        let mut words: Vec<f32> = self.readings.iter().filter(|r| r.input > loud - 24.0).map(of).collect();
+        words.sort_by(f32::total_cmp);
+        let at = |part: usize| words.get(words.len() * part / 10).copied();
+        Some(at(9)? - at(1)?)
     }
 
     /// How many times a step went over 1.5 dB in the seconds on screen, as many as there are dots in the picture.
@@ -350,6 +380,24 @@ mod tests {
             history.hear(&Meters { output: 10f32.powf(level / 20.0), ..Meters::default() }, Instant::now());
         }
         history
+    }
+
+    #[test]
+    fn what_goes_in_stands_in_for_what_comes_out_only_while_the_computer_does_nothing() {
+        let mut reading = Reading {
+            at: Instant::now(),
+            input: -20.0,
+            gate: None,
+            compressor: None,
+            studio: [-120.0; 2],
+            sharp: -90.0,
+            clean: 0.0,
+            deess: 0.0,
+            steady: 0.0,
+        };
+        assert_eq!(reading.ends(), [-20.0, -20.0]);
+        reading.studio = [-35.0, -30.0];
+        assert_eq!(reading.ends(), [-35.0, -30.0]);
     }
 
     #[test]

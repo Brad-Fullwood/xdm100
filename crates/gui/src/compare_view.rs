@@ -236,7 +236,7 @@ pub fn render(app: &MicApp, compare: &Comparison, window: &Window, cx: &mut Cont
     let there = app.state.compare.take.is_some();
     // Before there is a take, the cards say what each sound is set to.
     let card_height = if !there {
-        if small { 42.0 } else { ((height - 420.0) / rows as f32).clamp(96.0, 210.0) }
+        if small { 42.0 } else { ((height - 420.0) / rows as f32).clamp(96.0, 150.0) }
     } else if small { 128.0 } else { (height * 0.46 / rows as f32).clamp(150.0, 250.0) };
     let mut cards = div().flex().flex_col().flex_none().gap(px(if small { 8. } else { 12. }));
     for (row, part) in order.chunks(across).enumerate() {
@@ -327,36 +327,39 @@ fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicAp
             .child(prompt(small))
             .child(div().flex_1().min_h(px(44.)).child(waveform(levels, None, theme::red(), vec![], vec![])));
     }
-    if app.confirm == Some(Confirm::TakeInCall) {
+    // Over the words to read, which stay where they are.
+    let asks = (app.confirm == Some(Confirm::TakeInCall)).then(|| {
         let who = app.hearing().join(" and ");
-        return bed
-            .border_color(theme::amber())
-            .justify_center()
+        div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
             .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_2()
+            .border_color(theme::amber())
+            .bg(theme::panel())
+            .child(icon("triangle-alert", 24., theme::amber()))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(icon("triangle-alert", 26., theme::amber()))
-                    .child(title(format!("{who} will hear you say this"), if small { 20. } else { 26. })),
+                    .flex_1()
+                    .min_w(px(200.))
+                    .child(title(format!("{who} will hear you say this"), if small { 18. } else { 22. }))
+                    .child(note("In a call? Mute yourself in that app first, not here. This app needs to hear you.")),
             )
-            .child(note("In a call? Mute yourself in that app first, not here. This app needs to hear you."))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(button("take-yes", Some("circle"), "Start", Look::Lit(theme::amber()), cx, |app, window, cx| {
-                        window.focus(&app.ground, cx);
-                        app.begin_take(cx)
-                    }))
-                    .child(button("take-no", None, "Not now", Look::Quiet, cx, |app, window, cx| {
-                        window.focus(&app.ground, cx);
-                        app.confirm = None;
-                        cx.notify();
-                    })),
-            );
-    }
+            .child(button("take-yes", Some("circle"), "Start", Look::Lit(theme::amber()), cx, |app, window, cx| {
+                window.focus(&app.ground, cx);
+                app.begin_take(cx)
+            }))
+            .child(button("take-no", None, "Not now", Look::Quiet, cx, |app, window, cx| {
+                window.focus(&app.ground, cx);
+                app.confirm = None;
+                cx.notify();
+            }))
+    });
     let failed = state.failed.clone().map(|why| {
         div().flex().flex_none().items_center().gap_2().child(icon("triangle-alert", 18., theme::amber())).child(div().min_w_0().child(why))
     });
@@ -378,7 +381,7 @@ fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicAp
             .into_any_element(),
         };
         return bed
-            .child(div().flex().flex_none().items_center().gap_4().child(record).child(div().min_w_0().child(why_not.unwrap_or("Ten seconds is enough. Say anything, or this:"))))
+            .child(asks.unwrap_or_else(|| div().flex().flex_none().items_center().gap_4().child(record).child(div().min_w_0().child(why_not.unwrap_or("Ten seconds is enough. Say anything, or this:")))))
             .child(prompt(small))
             .children(failed)
             .when(!small && why_not.is_none(), |s| {
@@ -450,13 +453,16 @@ fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicAp
             .child(div().w(px(13.)).h(px(8.)).rounded_sm().bg(colour))
             .child(words)
     };
-    bed.child(
+    let clock = |secs: f32| crate::controls::duration(f64::from(secs));
+    let at = played.map_or(clock(take.secs), |at| format!("{} of {}", clock(at * take.secs), clock(take.secs)));
+    bed.children(asks).child(
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap_4()
-            .child(title(name, if small { 20. } else { 26. }).flex_1().min_w_0().truncate())
+            .child(title(name, if small { 20. } else { 26. }).min_w_0().truncate())
+            .child(div().flex_1().whitespace_nowrap().text_color(theme::dim()).child(at))
             .when(!small, |s| s.child(key(theme::text().opacity(0.34), "What you said")).child(key(colour(place), "What comes out")))
             .when(!small && ready.is_some_and(|h| !h.cuts.is_empty()), |s| s.child(key(theme::amber(), "Words cut away")))
             .child(again),
@@ -575,7 +581,7 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
                 .into_any_element(),
         });
     let foot = div().flex().flex_none().items_center().gap_3().h(px(30.)).child(
-        div().flex().flex_1().min_w_0().items_center().gap_3().text_size(px(13.)).children(heard.filter(|_| !hidden).map(|h| facts(h, small))),
+        div().flex().flex_1().min_w_0().items_center().gap_3().text_size(px(13.)).children(heard.filter(|_| !hidden).map(|h| facts(h, small, !compare.equal, quietest(app) == Some(name.as_str())))),
     );
     let pick = name.clone();
     let foot = if in_use && !hidden {
@@ -633,11 +639,11 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
         .when(!there && !small, |s| s.child(settings(whole, window)))
 }
 
-/// What each step is set to, for before there is something to hear.
+/// The steps that are on and what each is set to, for before there is something to hear.
 fn settings(whole: &Whole, window: &Window) -> Div {
     let tight = header::tight(window);
-    let row = |step: &sound_view::Step| {
-        let set = step.set_to(whole);
+    let on: Vec<_> = sound_view::Step::ALL[..8].iter().filter_map(|step| Some((*step, step.set_to(whole)?))).collect();
+    let row = |(step, set): &(sound_view::Step, String)| {
         let name = if tight { sound_view::briefly(*step, "").0 } else { step.name() };
         div()
             .flex()
@@ -645,23 +651,35 @@ fn settings(whole: &Whole, window: &Window) -> Div {
             .gap_2()
             .text_size(px(14.))
             .line_height(px(20.))
-            .child(div().flex_none().w(px(7.)).h(px(13.)).rounded(px(2.)).border_1().border_color(theme::text().opacity(0.4)).when(set.is_some(), |s| s.bg(step.colour())))
-            .child(div().flex_none().w(px(if tight { 58. } else { 84. })).when(set.is_none(), |s| s.text_color(theme::dim())).child(name))
-            .child(div().flex_1().min_w_0().truncate().when(set.is_none(), |s| s.text_color(theme::dim())).child(set.unwrap_or_else(|| "Off".into())))
+            .child(div().flex_none().w(px(7.)).h(px(13.)).rounded(px(2.)).bg(step.colour()))
+            .child(div().flex_none().w(px(if tight { 58. } else { 84. })).child(name))
+            .child(div().flex_1().min_w_0().truncate().child(set.clone()))
     };
-    div().flex().flex_1().min_h_0().overflow_hidden().gap_4().pt(px(4.)).children(
-        sound_view::Step::ALL[..8].chunks(4).map(|half| div().flex().flex_col().flex_1().min_w_0().children(half.iter().map(row))),
-    )
+    let list = div().flex().flex_1().min_h_0().overflow_hidden().gap_4().pt(px(4.));
+    if on.is_empty() {
+        return list.child(note("Nothing is switched on, so this is the plain mic."));
+    }
+    // Two columns even for a few, so that every card reads the same way.
+    let half = on.len().div_ceil(2);
+    list.children([&on[..half], &on[half..]].map(|half| div().flex().flex_col().flex_1().min_w_0().children(half.iter().map(row))))
 }
 
-/// What the ear should notice, in numbers.
-fn facts(heard: &Heard, small: bool) -> Stateful<Div> {
+/// The sound with the most between the voice and the room, when one is clearly ahead of the plain mic.
+fn quietest(app: &MicApp) -> Option<&str> {
+    let mut all: Vec<_> = app.state.compare.ready.iter().filter(|(_, h)| h.lost <= CUTS).map(|(name, h)| (h.lufs - h.room, name.as_str())).collect();
+    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (best, last) = (all.first()?, all.last()?);
+    (best.0 - last.0 > 3.0).then_some(best.1)
+}
+
+/// What the ear should notice, in numbers. How loud it is counts only while the sounds do not play equally loud.
+fn facts(heard: &Heard, small: bool, loudness: bool, best: bool) -> Stateful<Div> {
     let cuts = heard.lost > CUTS;
-    let one = |name: &'static str, db: f32| div().whitespace_nowrap().child(format!("{name} {db:.0} dB"));
+    let under = heard.lufs - heard.room;
     let words = if cuts {
         format!("{:.0}% of your words are turned down so far that they drop out.", heard.lost * 100.0)
     } else {
-        "How loud your voice is, and what is left of the room and the keys between your words. Lower is quieter.".into()
+        "How far the room and the keys between your words are under your voice. More is quieter.".into()
     };
     div()
         .id("facts")
@@ -670,8 +688,23 @@ fn facts(heard: &Heard, small: bool) -> Stateful<Div> {
         .gap_3()
         .min_w_0()
         .tooltip(tip(words))
-        .when(!cuts || !small, |s| s.child(one("Voice", heard.lufs)))
-        .when(!cuts || !small, |s| s.child(one("Room", heard.room)))
+        .when(loudness && (!cuts || !small), |s| s.child(div().whitespace_nowrap().child(format!("Voice {:.0} dB", heard.lufs))))
+        .when(!cuts || !small, |s| s.child(div().whitespace_nowrap().child(format!("Room {under:.0} dB {}", if small { "under" } else { "under your voice" }))))
+        .when(best && !small, |s| {
+            s.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(6.))
+                    .rounded_sm()
+                    .bg(theme::well())
+                    .text_color(theme::live())
+                    .whitespace_nowrap()
+                    .child(icon("check", 13., theme::live()))
+                    .child("Quietest room"),
+            )
+        })
         .when(cuts, |s| {
             s.child(
                 div()

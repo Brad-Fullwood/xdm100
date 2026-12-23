@@ -4,7 +4,7 @@ use crate::{
     controls::{Control, Grab},
     dictation_view, find_view, firmware_view, header,
     hero::{self, Shared},
-    history::History,
+    history::{History, Minute},
     lab::{Lab, Land},
     lab_view,
     light::{Screen, Trail},
@@ -20,12 +20,12 @@ use crate::{
 };
 use futures::StreamExt;
 use gpui::{
-    Context, FocusHandle, KeyDownEvent, PathPromptOptions, Pixels, Role, SharedString, Stateful, Task, Window,
+    Context, FocusHandle, KeyDownEvent, KeyUpEvent, PathPromptOptions, Pixels, Role, SharedString, Stateful, Task, Window,
     actions, div, prelude::*, px,
 };
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
@@ -33,7 +33,7 @@ use std::{
 use xdm100_core::{
     calls::{Call, CallSettings, PastCall},
     ipc::{Event, Hears, Request, State},
-    mixer::{FADER, Mix, Mixer, MixerAction, Pad, PadAction, Pads, Sample, Send, Source, Tracks, Voice},
+    mixer::{FADER, Mix, Mixer, MixerAction, Pad, PadAction, PadSound, Pads, Sample, Send, Source, Tracks, Voice},
     protocol::Firmware,
     recording::{ExportFormat, ExportPreset, RecordingEntry},
     settings::{self, Preset, Settings, Sound},
@@ -282,6 +282,10 @@ pub struct MicApp {
     pub(crate) selected_pad: u8,
     /// The pad under a pressed mouse button.
     pub(crate) held_pad: Option<u8>,
+    /// The pads that number keys hold down.
+    pub(crate) key_pads: BTreeSet<u8>,
+    /// What the pads' files hold, by file.
+    pub(crate) pad_sounds: BTreeMap<PathBuf, PadSound>,
     pub(crate) recordings: Vec<RecordingEntry>,
     pub(crate) selected_recording: Option<PathBuf>,
     pub(crate) library_search: String,
@@ -301,6 +305,11 @@ pub struct MicApp {
     pub(crate) reading: Reading,
     /// A name or term being typed for the vocabulary.
     term: String,
+    /// The dictated passage that is read, by when it began. `None` is the last one.
+    pub(crate) passage: Option<u64>,
+    /// The steps of a firmware update are shown although nothing is new.
+    pub(crate) update_tool: bool,
+    pub(crate) facts: firmware_view::Facts,
     /// The copy button that was just pressed.
     pub(crate) copied: Option<SharedString>,
     pub(crate) firmware_check: Option<Result<FirmwareCheck, String>>,
@@ -315,6 +324,8 @@ pub struct MicApp {
     pub(crate) gate: [Peak; 2],
     pub(crate) compressor: [Peak; 2],
     pub(crate) channel_meters: BTreeMap<String, [Peak; 2]>,
+    /// The last minute of every channel of the mixer.
+    pub(crate) lanes: Shared<BTreeMap<String, Minute>>,
     pub(crate) mix_meters: BTreeMap<Mix, [Peak; 2]>,
     pub(crate) presets: BTreeMap<String, Preset>,
     pub(crate) naming: Option<String>,
@@ -430,6 +441,8 @@ impl MicApp {
             bank: 0,
             selected_pad: 0,
             held_pad: None,
+            key_pads: BTreeSet::new(),
+            pad_sounds: BTreeMap::new(),
             recordings: Vec::new(),
             selected_recording: None,
             library_search: String::new(),
@@ -446,6 +459,9 @@ impl MicApp {
             renaming: None,
             reading: Reading::new(),
             term: String::new(),
+            passage: None,
+            update_tool: false,
+            facts: Default::default(),
             copied: None,
             firmware_check: None,
             firmware_task: None,
@@ -457,6 +473,7 @@ impl MicApp {
             gate: [Peak::new(); 2],
             compressor: [Peak::new(); 2],
             channel_meters: BTreeMap::new(),
+            lanes: Rc::default(),
             mix_meters: BTreeMap::new(),
             presets,
             naming: None,
@@ -585,6 +602,13 @@ impl MicApp {
                 self.follow_solo();
                 self.compare_played = meters.compare;
                 self.studio_meters = meters.studio;
+                {
+                    let mut lanes = self.lanes.borrow_mut();
+                    lanes.retain(|key, _| meters.channels.contains_key(key));
+                    for (key, [left, right]) in &meters.channels {
+                        lanes.entry(key.clone()).or_default().hear(crate::controls::decibels(left.max(*right)), at);
+                    }
+                }
                 update_all(&mut self.channel_meters, meters.channels);
                 update_all(&mut self.mix_meters, meters.mixes);
             }
@@ -644,6 +668,7 @@ impl MicApp {
                 self.find_hears(&found);
                 self.receive_said(found);
             }
+            Update::Service(Event::PadSounds(sounds)) => self.pad_sounds = sounds,
             Update::Service(Event::Study(study)) => self.receive_study(*study),
             Update::Gain(gain) => {
                 if !recent(self.gain_edited) {
@@ -999,6 +1024,20 @@ impl MicApp {
             }
             Page::Firmware => {
                 let _ = self.workers.firmware.send(FirmwareRequest::Check);
+                self.send(Request::ListRecordings);
+                self.update_tool = false;
+                // The tests know nothing of this computer.
+                if !cfg!(test) {
+                    let facts = cx.background_executor().spawn(async { firmware_view::Facts::read() });
+                    cx.spawn(async move |this, cx| {
+                        let facts = facts.await;
+                        let _ = this.update(cx, |app, cx| {
+                            app.facts = facts;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
             }
             Page::Calls => {
                 self.send(Request::ListCalls);
@@ -1138,7 +1177,7 @@ impl MicApp {
         });
     }
 
-    fn edit_sample(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Sample)) {
+    pub(crate) fn edit_sample(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Sample)) {
         self.edit_pad(cx, |pad| {
             if let PadAction::Sound(sample) = &mut pad.action {
                 change(sample);
@@ -1184,11 +1223,11 @@ impl MicApp {
     pub(crate) fn fader(&self, channel: usize) -> Option<f64> {
         let channel = self.mixer.channels.get(channel)?;
         let level = match (self.active_mix, channel.send(self.active_mix)) {
+            (_, Send::Off) => return None,
             (Mix::Stream, _) => channel.level,
             (_, Send::Linked(_)) if channel.level <= FADER.min => FADER.min,
             (_, Send::Linked(offset)) => channel.level + offset,
             (_, Send::Unlinked(level)) => level,
-            (_, Send::Off) => return None,
         };
         Some(level.clamp(FADER.min, FADER.max))
     }
@@ -1248,7 +1287,6 @@ impl MicApp {
                 m.outputs.entry(mix).or_default().level = value;
             }),
             Control::PadGain => self.edit_sample(cx, |s| s.gain = value),
-            Control::PadStart => self.edit_sample(cx, |s| s.start = value),
             Control::PadFadeIn => self.edit_sample(cx, |s| s.fade_in = value),
             Control::PadFadeOut => self.edit_sample(cx, |s| s.fade_out = value),
             Control::PadMixFadeIn | Control::PadMixFadeOut | Control::PadDuckDepth => {
@@ -1612,13 +1650,19 @@ impl Render for MicApp {
             Page::Voice => lab_view::render(self, window, cx),
             Page::Calls => calls_view::render(self, window, cx),
             Page::Dictation => dictation_view::render(self, window, cx),
-            Page::Mixer => mixer_view::render(self, cx),
+            Page::Mixer => mixer_view::render(self, window, cx),
             Page::Pads => pads_view::render(self, window, cx),
             Page::Recordings => recordings_view::render(self, window, cx),
             Page::Firmware => firmware_view::render(self, window, cx),
         };
         let whole = self.page == Page::Mic;
-        let columns = !header::narrow(window) && matches!(self.page, Page::Calls | Page::Recordings | Page::Voice | Page::Dictation) && (self.page != Page::Dictation || self.state.words.model == xdm100_core::words::Model::Ready);
+        let columns = !header::narrow(window)
+            && match self.page {
+                Page::Mic => false,
+                Page::Dictation => self.state.words.model == xdm100_core::words::Model::Ready,
+                Page::Mixer => self.mixer.enabled,
+                Page::Calls | Page::Recordings | Page::Voice | Page::Pads | Page::Firmware => true,
+            };
         let gap = px(if header::narrow(window) { 10. } else { 16. });
         let body = div()
             .id(self.page.name())
@@ -1659,10 +1703,11 @@ impl Render for MicApp {
             }))
             .track_focus(&self.ground)
             .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
-                if app.compare_key(event, window, cx) || app.mark_key(event, window) {
+                if app.compare_key(event, window, cx) || app.mark_key(event, window) || app.pad_key(event, window, cx) {
                     cx.stop_propagation();
                 }
             }))
+            .on_key_up(cx.listener(|app, event: &KeyUpEvent, _, _| app.pad_key_up(event)))
             .on_action(cx.listener(|app, _: &Find, window, cx| app.flip_find(window, cx)))
             .on_action(cx.listener(|app, to: &GoTo, _, cx| {
                 if let Some(page) = header::page_at(app, to.0) {

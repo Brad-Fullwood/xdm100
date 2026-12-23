@@ -19,7 +19,7 @@ use std::{
 use xdm100_core::{
     calls::{Call, CallSettings, PastCall, Talk},
     compare::{CompareState, Comparing, Heard, Take},
-    ipc::{AppStream, CheckPhase, CheckState, Event, Hears, Listener, MicState, Request, State},
+    ipc::{AppStream, CheckPhase, CheckState, Event, Hears, KeepingUp, Listener, Meters, MicState, Request, State},
     mixer::{Mix, Mixer, MixerAction, PadAction, Send, Source, Virtual},
     protocol::{Effect, Firmware},
     recording::RecordingEntry,
@@ -33,6 +33,7 @@ mod find;
 mod followup;
 mod marks;
 mod other_mic;
+mod pads;
 mod review;
 mod said;
 
@@ -299,7 +300,7 @@ fn a_linked_fader_keeps_its_distance_and_an_unlinked_one_its_level(cx: &mut Test
     let music = Source::Virtual(Virtual::Music);
     let index = Mixer::default().channels.iter().position(|c| c.source == music).unwrap();
     click(cx, "mix-recording");
-    drag(cx, Control::Fader(index), -40.0, Modifiers::default());
+    drag(cx, Control::Fader(index), -90.0, Modifiers::default());
     let mixer = last_mixer(&sent);
     let Send::Linked(offset) = mixer.channels[index].send(Mix::Recording) else {
         panic!("it should stay linked");
@@ -309,8 +310,14 @@ fn a_linked_fader_keeps_its_distance_and_an_unlinked_one_its_level(cx: &mut Test
     click(cx, &format!("link-{index}"));
     let sends = last_mixer(&sent).channels[index].send(Mix::Recording);
     assert_eq!(sends, Send::Unlinked(offset));
-    click(cx, &format!("send-{index}"));
+    click(cx, &format!("send-{index}-recording"));
     assert_eq!(last_mixer(&sent).channels[index].send(Mix::Recording), Send::Off);
+    click(cx, &format!("send-{index}-recording"));
+    assert_eq!(last_mixer(&sent).channels[index].send(Mix::Recording), Send::Linked(0.0));
+    click(cx, &format!("send-{index}-stream"));
+    let mixer = last_mixer(&sent);
+    assert_eq!(mixer.channels[index].level_in(Mix::Stream), None);
+    assert_eq!(mixer.channels[index].level_in(Mix::Recording), Some(0.0), "the other mixes keep it");
 }
 
 #[gpui::test]
@@ -328,9 +335,11 @@ fn a_program_can_be_put_on_a_channel(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     // The first choice is "Not in the mixer", the second is the first virtual channel.
+    click(cx, "program-70");
     click(cx, "program-70-1");
     let to = Some(Virtual::System);
     assert_eq!(requests(&sent), vec![Request::RouteApp { id: 70, to }]);
+    click(cx, "program-70");
     click(cx, "program-70-0");
     assert_eq!(requests(&sent), vec![Request::RouteApp { id: 70, to: None }]);
 }
@@ -346,6 +355,33 @@ fn channels_can_be_removed_and_added_back(cx: &mut TestAppContext) {
     let mixer = last_mixer(&sent);
     assert_eq!(mixer.channels.len(), count);
     assert_eq!(mixer.channels.last().unwrap().source, Source::Virtual(Virtual::System));
+}
+
+#[gpui::test]
+fn breaks_in_the_voice_are_told_on_settings(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Firmware);
+    assert!(on_screen(cx, "kept-info"), "nothing was counted yet");
+    let mut state = app.read_with(cx, |app, _| app.state.clone());
+    state.keeping_up = KeepingUp { minutes: 90, ..Default::default() };
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(on_screen(cx, "kept-check"));
+    state.keeping_up = KeepingUp { minutes: 90, breaks: 1, noisy: 0, last: Some(1_798_000_000) };
+    tell(&app, cx, Event::State(state));
+    assert!(on_screen(cx, "kept-triangle-alert"));
+}
+
+#[gpui::test]
+fn the_mixer_keeps_the_last_minute_of_every_channel(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Mixer);
+    let (key, count) = app.read_with(cx, |app, _| (app.mixer.channels[0].source.key(), app.mixer.channels.len()));
+    let from = std::time::Instant::now();
+    for (ms, peak) in [(0, 0.1), (100, 1.0), (600, 0.1)] {
+        let meters = Meters { channels: [(key.clone(), [peak, 0.0])].into(), ..Meters::default() };
+        app.update(cx, |app, cx| app.receive(Update::Meters(meters.into(), from + std::time::Duration::from_millis(ms)), cx));
+    }
+    app.read_with(cx, |app, _| assert_eq!(app.lanes.borrow()[&key].levels(), [0.0, -20.0]));
+    cx.run_until_parked();
+    assert!(on_screen(cx, "lane-0") && count > 1);
 }
 
 #[gpui::test]
@@ -1501,6 +1537,9 @@ fn the_dictation_page_downloads_starts_and_deletes(cx: &mut TestAppContext) {
     assert_eq!(requests(&sent), [Dictate(true), Dictate(false)]);
     click(cx, "copy-last");
     assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("Hello there."));
+    app.update(cx, |app, cx| app.open_page(Page::Firmware, cx));
+    cx.run_until_parked();
+    requests(&sent);
     click(cx, "delete-model");
     assert!(requests(&sent).is_empty(), "it asks first");
     click(cx, "delete-model-yes");

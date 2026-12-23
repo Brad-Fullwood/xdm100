@@ -46,7 +46,6 @@ pub enum Control {
     Fader(usize),
     MixLevel(Mix),
     PadGain,
-    PadStart,
     PadFadeIn,
     PadFadeOut,
     PadMixFadeIn,
@@ -98,7 +97,6 @@ impl Control {
                 ..FADER
             },
             Self::PadGain => linear("Volume", "dB", -36.0, 12.0, 0.0),
-            Self::PadStart => linear("Start at", "s", 0.0, 60.0, 0.0),
             Self::PadFadeIn | Self::PadMixFadeIn => linear("Fade in", "s", 0.0, 10.0, 0.0),
             Self::PadFadeOut | Self::PadMixFadeOut => linear("Fade out", "s", 0.0, 10.0, 0.0),
             Self::PadDuckDepth => linear("Lower by", "dB", -40.0, -3.0, -18.0),
@@ -153,7 +151,6 @@ impl Control {
             Self::Fader(_) => "How loud this is in the mix shown above. 0 dB leaves it as it is.",
             Self::MixLevel(_) => "Turns this whole mix up or down.",
             Self::PadGain => "How loud the sound plays.",
-            Self::PadStart => "Skips this much of the start of the file.",
             Self::PadFadeIn => "Brings the sound in gradually.",
             Self::PadFadeOut => "Fades the sound away when it stops.",
             Self::PadMixFadeIn => "How long the mix takes to come back.",
@@ -478,24 +475,44 @@ pub fn dial_in(
         .into_any_element()
 }
 
-pub const FADER_HEIGHT: f32 = 190.0;
 const CAP: f32 = 26.0;
+
+/// The marks of a fader, in dB.
+const FADER_MARKS: [f64; 9] = [12.0, 6.0, 0.0, -6.0, -12.0, -24.0, -36.0, -48.0, -60.0];
+
+/// The numbers beside a fader this high.
+pub fn fader_scale(height: f32) -> Div {
+    let place = |db: f64| CAP / 2.0 + (height - CAP) * (1.0 - FADER.position(db) as f32);
+    // A low one has no room for all of them.
+    let shown = FADER_MARKS.into_iter().filter(move |db| height > 240.0 || [12.0, 0.0, -12.0, -36.0].contains(db));
+    div().relative().flex_none().w(px(24.)).h(px(height)).children(shown.map(|db| {
+        div()
+            .absolute()
+            .right_0()
+            .top(px(place(db) - 7.0))
+            .text_size(px(12.))
+            .line_height(px(14.))
+            .text_color(if db == 0.0 { theme::text() } else { theme::dim() })
+            .child(if db > 0.0 { format!("+{db}") } else { db.to_string() })
+    }))
+}
 
 /// A vertical fader with a scale mark at 0 dB.
 pub fn fader(
     control: Control,
     value: Option<f64>,
     colour: Hsla,
+    height: f32,
     cx: &mut Context<MicApp>,
 ) -> Stateful<Div> {
     let spec = control.spec();
     let position = value.map(|v| spec.position(v) as f32);
-    adjustable(control, value, FADER_HEIGHT - CAP, cx).child(
+    adjustable(control, value, height - CAP, cx).child(
         canvas(|_, _, _| (), move |area, (), window, _| {
             let travel = area.size.height - px(CAP);
             let y = |p: f32| area.top() + px(CAP / 2.) + travel * (1.0 - p);
             let x = area.center().x;
-            for db in [12.0, 6.0, 0.0, -6.0, -12.0, -24.0, -36.0, -48.0, -60.0] {
+            for db in FADER_MARKS {
                 let at = y(spec.position(db) as f32);
                 let zero = db == 0.0;
                 let half = if zero { 17.0 } else { 11.0 };
@@ -533,7 +550,7 @@ pub fn fader(
             window.paint_quad(fill(stripe, colour).corner_radii(px(1.5)));
         })
         .w(px(44.))
-        .h(px(FADER_HEIGHT)),
+        .h(px(height)),
     )
 }
 
@@ -903,11 +920,12 @@ pub fn toggle(
                         .h(px(18.))
                         .rounded_sm()
                         .bg(if on { lit } else { theme::raised() })
-                        .child(div().w(px(2.)).h(px(9.)).rounded_full().bg(if on {
-                            theme::ink()
+                        // A line for on and a ring for off, for who cannot tell the colours apart.
+                        .child(if on {
+                            div().w(px(2.)).h(px(9.)).rounded_full().bg(theme::ink())
                         } else {
-                            theme::dim()
-                        })),
+                            div().size(px(8.)).rounded_full().border_2().border_color(theme::dim())
+                        }),
                 ),
         )
         .when(!label.is_empty(), |s| {

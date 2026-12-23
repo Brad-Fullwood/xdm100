@@ -79,7 +79,8 @@ enum Heard {
     Other,
 }
 
-pub fn mic_check(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<Div> {
+/// `tight` leaves the words off the button beside the wave.
+pub fn mic_check(app: &MicApp, small: bool, tight: bool, cx: &mut Context<MicApp>) -> Option<Div> {
     let check = app.state.check.as_ref()?;
     let muted = app.muted();
     let (words, colour) = match (check.phase, check.level_db) {
@@ -89,14 +90,9 @@ pub fn mic_check(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<
         (CheckPhase::Speaking, _) => ("Recording: pause to hear it", theme::red()),
         (CheckPhase::Playing, _) => ("This is what you sounded like", theme::amber()),
     };
-    let level = match check.level_db {
-        None => "It plays a second after you stop.",
-        Some(l) if l < -45 => "Very quiet, so turn up the gain.",
-        Some(l) if l < -32 => "A little quiet.",
-        Some(l) if l < -14 && app.gain.is_some_and(|db| db > xdm100_core::gain::MAX_DB - 0.5) => "Loud enough, with no gain left.",
-        Some(l) if l < -14 => "Loud enough.",
-        Some(_) => "Loud, so turn down the gain.",
-    };
+    let level = crate::mic_view::checked(app).map_or("It plays a second after you stop.".to_owned(), |(words, advice, _)| {
+        format!("{words}. {advice}").trim_end().to_owned()
+    });
     let hearing = app.hearing();
     let others = match hearing.as_slice() {
         [] => String::new(),
@@ -176,7 +172,7 @@ pub fn mic_check(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<
         .child(wave)
         .when(heard, |s| {
             s.child(
-                button("mic-check-again", Some("repeat"), "", Look::Quiet, cx, |app, _, _| app.send(Request::MicCheckReplay))
+                button("mic-check-again", Some("repeat"), if tight { "" } else { "Again" }, Look::Quiet, cx, |app, _, _| app.send(Request::MicCheckReplay))
                     .tooltip(tip("Play it again")),
             )
         })

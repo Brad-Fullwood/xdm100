@@ -1,0 +1,95 @@
+//! The sound of a pad: its picture, its ends and fades, and the keys that press it.
+use super::*;
+use gpui::KeyUpEvent;
+use xdm100_core::mixer::PadSound;
+
+const FILE: &str = "/music/Intro.wav";
+
+fn sample(app: &Entity<MicApp>, cx: &mut VisualTestContext) -> xdm100_core::mixer::Sample {
+    app.read_with(cx, |app, _| match &app.pads[&0].action {
+        PadAction::Sound(sample) => sample.clone(),
+        other => panic!("{other:?}"),
+    })
+}
+
+fn with_sound(cx: &mut TestAppContext) -> (Entity<MicApp>, Sent, &mut VisualTestContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Pads);
+    app.update(cx, |app, cx| app.load_pad(0, FILE.into(), cx));
+    assert!(!on_screen(cx, "pad-wave"), "the file is still being read");
+    let sound = PadSound { secs: 10.0, peaks: vec![0.5; 100], failed: None };
+    tell(&app, cx, Event::PadSounds([(FILE.into(), sound)].into()));
+    requests(&sent);
+    (app, sent, cx)
+}
+
+/// Drag a handle by a part of the picture's width.
+fn pull(cx: &mut VisualTestContext, edge: &'static str, part: f32) {
+    let start = centre(cx, edge);
+    let wide = cx.debug_bounds("pad-wave").expect("the picture").size.width;
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    for step in 1..=5 {
+        cx.simulate_mouse_move(start + point(wide * (part * step as f32 / 5.0), px(0.)), MouseButton::Left, Modifiers::default());
+    }
+    cx.simulate_mouse_up(start + point(wide * part, px(0.)), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_ends_and_fades_of_a_sound_are_dragged_on_its_picture(cx: &mut TestAppContext) {
+    let (app, sent, cx) = with_sound(cx);
+    pull(cx, "edge-start", 0.2);
+    assert!((sample(&app, cx).start - 2.0).abs() < 0.2, "{:?}", sample(&app, cx));
+    pull(cx, "edge-stop", -0.3);
+    assert!((sample(&app, cx).stop.expect("an end") - 7.0).abs() < 0.2);
+    pull(cx, "edge-fadein", 0.1);
+    assert!((sample(&app, cx).fade_in - 1.0).abs() < 0.2);
+    pull(cx, "edge-fadeout", -0.1);
+    assert!((sample(&app, cx).fade_out - 1.0).abs() < 0.2);
+    assert!(matches!(requests(&sent).last(), Some(Request::SetPads(_))));
+    // The end cannot pass the start, and a fade is never longer than what plays.
+    pull(cx, "edge-stop", -0.6);
+    let cut = sample(&app, cx);
+    assert!(cut.stop.is_some_and(|stop| stop > cut.start) && cut.fade_in <= 0.06, "{cut:?}");
+    click(cx, "pad-whole");
+    assert_eq!((sample(&app, cx).start, sample(&app, cx).stop), (0.0, None));
+}
+
+#[gpui::test]
+fn number_keys_press_the_pads_and_let_go_of_them(cx: &mut TestAppContext) {
+    let (app, sent, cx) = with_sound(cx);
+    cx.simulate_keystrokes("1");
+    assert_eq!(requests(&sent), vec![Request::PadPress(0)]);
+    cx.simulate_event(KeyUpEvent { keystroke: gpui::Keystroke::parse("1").unwrap() });
+    assert_eq!(requests(&sent), vec![Request::PadRelease(0)]);
+    // A free pad is only chosen, and a name can hold numbers.
+    cx.simulate_keystrokes("3");
+    assert_eq!(requests(&sent), []);
+    app.read_with(cx, |app, _| assert_eq!(app.selected_pad, 2));
+    cx.simulate_keystrokes("1");
+    requests(&sent);
+    click(cx, "pad-name");
+    cx.simulate_keystrokes("1");
+    assert!(!requests(&sent).iter().any(|r| matches!(r, Request::PadPress(_))));
+}
+
+#[gpui::test]
+fn a_ready_pad_is_made_with_one_click(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Pads);
+    click(cx, "ready-0");
+    assert!(matches!(requests(&sent).last(), Some(Request::SetPads(_))));
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.pads[&0].name, "Robot");
+        assert!(matches!(&app.pads[&0].action, PadAction::Voice { voice, latch: true } if voice.robot.is_some()));
+    });
+}
+
+#[gpui::test]
+fn a_mixer_pad_says_when_the_mixer_is_off(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Pads);
+    app.update(cx, |app, cx| app.edit_mixer(cx, |m| m.enabled = false));
+    click(cx, "make-sliders-vertical");
+    requests(&sent);
+    click(cx, "pad-mixer-on");
+    assert!(last_mixer(&sent).enabled);
+    assert!(!on_screen(cx, "pad-mixer-on"));
+}

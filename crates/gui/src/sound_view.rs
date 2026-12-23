@@ -178,7 +178,8 @@ impl Step {
         let ours = app.sound_of == Source::Xdm100;
         // The same numbers as the picture of the step. Another mic has no picture of its own.
         let most = |needle: f32| if ours { self.did(&past) } else { needle };
-        let cut = |db: f32| (format!("Cuts {:.0} dB", db.max(0.0)), if db < 0.5 { 0.0 } else { db / 24.0 });
+        // The lights are made from the number beside them, so that the two always agree.
+        let cut = |db: f32| (format!("Cuts {:.0} dB", db.max(0.0)), db.max(0.0).round() / 24.0);
         let adds = |value: f64| (format!("Adds {value:.0}%"), value as f32 / 100.0);
         match self {
             Self::Effects | Self::Out => {}
@@ -203,7 +204,7 @@ impl Step {
             }
             Self::Steady => match most(n.steady) {
                 db if db.abs() < 0.5 => ("Level".into(), 0.0),
-                db => (format!("{} {:.0} dB", if db > 0.0 { "Lifts" } else { "Lowers" }, db.abs()), db.abs() / 12.0),
+                db => (format!("{} {:.0} dB", if db > 0.0 { "Lifts" } else { "Lowers" }, db.abs()), db.abs().round() / 12.0),
             },
             Self::Effects => {
                 let on: Vec<_> =
@@ -259,7 +260,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     };
     let low = !small && header::low(window);
     let waits = setting_up(app) && xdm;
-    let mic = mic_view::input(app, xdm, small, low, cx);
+    let mic = mic_view::input(app, xdm, small, low, below, cx);
     let phones = xdm.then(|| mic_view::headphones(app, low || small, cx));
     let columns = if small {
         let mic = asleep(mic, waits);
@@ -293,7 +294,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     };
     let mut page = div().flex().flex_col().gap(gap);
     if small && !setting_up(app) {
-        page = page.children(hero::mic_check(app, true, cx));
+        page = page.children(hero::mic_check(app, true, true, cx));
     }
     div()
         .flex()
@@ -529,7 +530,7 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
             }));
     } else if !small && checking && !setting_up(app) {
         // Over the light, so that nothing under it moves when a check starts.
-        row.children(hero::mic_check(app, false, cx).map(|c| c.flex_1().min_w_0()))
+        row.children(hero::mic_check(app, false, !roomy, cx).map(|c| c.flex_1().min_w_0()))
     } else if busy {
         row
     } else {
@@ -557,7 +558,9 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
             .child(format!("Last change: {what}"))
     });
     // The two that go back stand at the end of the row at every size, also during a check.
-    row.when(!busy, |s| {
+    // The page of the apps has the same choice for each of them.
+    let twice = app.step == Step::Out && app.kept.is_none() && !small && !app.hearing().is_empty() && app.mixer.enabled;
+    row.when(!busy && !twice, |s| {
         let compare = compare(app, small, cx);
         // It keeps its place while there is nothing to compare.
         s.child(match silent.filter(|_| app.kept.is_none()) {
@@ -866,6 +869,26 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
         .child(list)
         // On a laptop the tiles over it say the same, and the list needs the height.
         .when(xdm && if small { f32::from(window.viewport_size().height) > 1380.0 } else { !header::low(window) }, |s| s.child(inside(app, &base, cx)))
+        .when(xdm && !small && left > 520.0, |s| s.child(does(app)))
+}
+
+/// What all the steps came to for the voice, where the column has room for it.
+fn does(app: &MicApp) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap(px(5.))
+        .px(px(8.))
+        .pt(px(8.))
+        .border_t_1()
+        .border_color(theme::line())
+        .child(title("What it did, last 8 seconds", 18.))
+        .children(editors::outcome(app).map(|(name, numbers, words)| {
+            div()
+                .child(div().flex().items_center().justify_between().gap_2().child(title(name, 16.)).child(div().text_size(px(14.)).whitespace_nowrap().child(numbers)))
+                .child(note(words).text_size(px(13.)).line_height(px(16.)))
+        }))
 }
 
 /// Every step of the sound in use and what it is set to. A lamp marks what is not as it was saved.
