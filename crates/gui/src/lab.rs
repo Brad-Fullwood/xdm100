@@ -12,7 +12,7 @@ use std::{
     cell::RefCell,
     path::PathBuf,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 use xdm100_core::{
@@ -91,6 +91,70 @@ impl Lab {
     }
 }
 
+/// Draws landscapes on a thread of its own, one at a time. On a busy computer a picture can take
+/// ten times as long as usual, and the window must not wait for it.
+#[derive(Default)]
+struct Artist {
+    /// The thread ends when this is dropped.
+    line: Option<(mpsc::Sender<Order>, mpsc::Receiver<Order>)>,
+    busy: bool,
+}
+
+/// What to draw, and then the picture of it.
+struct Order {
+    size: [u32; 2],
+    eye: Eye,
+    heights: [Heights; 2],
+    second: Vec<f32>,
+    pitch: Vec<f32>,
+    head: Option<f32>,
+    ground: [f32; 3],
+    shift: f32,
+    grown: f32,
+    drawn: Vec<u8>,
+}
+
+impl Order {
+    fn draw(&mut self) {
+        let scene = Scene {
+            heights: &self.heights,
+            second: &self.second,
+            pitch: &self.pitch,
+            head: self.head,
+            colours: COLOURS,
+            ground: self.ground,
+            shift: self.shift,
+            grown: self.grown,
+        };
+        self.drawn = landscape::draw(self.size[0] as usize, self.size[1] as usize, self.eye, &scene);
+    }
+}
+
+impl Artist {
+    fn start(&mut self, order: Order) {
+        let (orders, _) = self.line.get_or_insert_with(|| {
+            let (orders, waiting) = mpsc::channel::<Order>();
+            let (ready, done) = mpsc::channel();
+            std::thread::spawn(move || {
+                for mut order in waiting {
+                    order.draw();
+                    if ready.send(order).is_err() {
+                        return;
+                    }
+                }
+            });
+            (orders, done)
+        });
+        self.busy = orders.send(order).is_ok();
+    }
+
+    fn finished(&mut self) -> Option<Order> {
+        let done = self.line.as_ref()?.1.try_recv().ok()?;
+        self.busy = false;
+        Some(done)
+    }
+}
+
 /// The landscape on screen, and how it is changing.
 pub struct Land {
     heights: [Heights; 2],
@@ -114,6 +178,7 @@ pub struct Land {
     pushed: Option<Instant>,
     drawn: Instant,
     shown: Option<(Arc<RenderImage>, [u32; 2])>,
+    artist: Artist,
     stale: bool,
     pub camera: Option<Camera>,
     pub area: Bounds<Pixels>,
@@ -138,6 +203,7 @@ impl Land {
             pushed: None,
             drawn: Instant::now(),
             shown: None,
+            artist: Artist::default(),
             stale: true,
             camera: None,
             area: Bounds::default(),
@@ -271,31 +337,49 @@ impl Land {
             rise: self.eye.rise + self.sway * 0.05 * (clock * 0.21).cos(),
             ..self.eye
         };
-        if self.stale || self.shown.as_ref().is_none_or(|(_, was)| *was != size) {
-            let shift = self.pushed.map_or(0.0, |when| (when.elapsed().as_secs_f32() / 0.05).min(1.5));
+        if let Some(done) = self.artist.finished() {
+            self.show_picture(done, window);
+        }
+        self.camera = Some(Camera::new(w as f32, h as f32, eye));
+        let right_size = self.shown.as_ref().is_some_and(|(_, was)| *was == size);
+        if !self.artist.busy && (self.stale || !right_size) {
             let live = self.pushed.is_some().then_some(self.second.len() as f32 - 6.0);
-            let scene = Scene {
-                heights: &self.heights,
-                second: &self.second,
-                pitch: &self.pitch,
+            let mut order = Order {
+                size,
+                eye,
+                heights: self.heights.clone(),
+                second: self.second.clone(),
+                pitch: self.pitch.clone(),
                 head: live.or(self.head()),
-                colours: COLOURS,
                 ground,
-                shift,
+                shift: self.pushed.map_or(0.0, |when| (when.elapsed().as_secs_f32() / 0.05).min(1.5)),
                 // Fast at first, and gently to a stop.
                 grown: 1.0 - 0.85 * (1.0 - grown.min(1.0)).powi(4),
+                drawn: vec![],
             };
-            let out = landscape::draw(w, h, eye, &scene);
-            self.camera = Some(Camera::new(w as f32, h as f32, eye));
-            let new = picture(size[0], size[1], out);
-            if let Some((old, _)) = self.shown.replace((new, size)) {
-                let _ = window.drop_image(old);
-            }
             self.stale = false;
+            // The first one is waited for, so that the page never opens with a hole.
+            if self.shown.is_none() {
+                order.draw();
+                self.show_picture(order, window);
+            } else {
+                self.artist.start(order);
+            }
+        }
+        // Readings bring the next frame of a live land. Nothing else does for one that stands still.
+        if self.artist.busy && (self.pushed.is_none() || !right_size) {
+            window.request_animation_frame();
         }
         self.area = area;
         if let Some((image, _)) = &self.shown {
             let _ = window.paint_image(area, area, Corners::all(px(10.)), image.clone(), 0, false);
+        }
+    }
+
+    fn show_picture(&mut self, done: Order, window: &mut Window) {
+        let new = picture(landscape::across(done.size[0] as usize) as u32, done.size[1], done.drawn);
+        if let Some((old, _)) = self.shown.replace((new, done.size)) {
+            let _ = window.drop_image(old);
         }
     }
 

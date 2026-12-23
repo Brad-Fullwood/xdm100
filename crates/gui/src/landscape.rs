@@ -256,12 +256,24 @@ impl Land {
     }
 }
 
-/// Rows of the land, `w` by `h`, as blue, green, red and 255 for each point.
+/// The most points across that are worked out. The graphics card widens the picture to its place,
+/// so that a window over a whole 4K monitor costs little more than one on a laptop.
+const WIDEST: usize = 1600;
+
+/// How many points across a picture for a place of this width has.
+pub fn across(w: usize) -> usize {
+    w.min(WIDEST)
+}
+
+/// Rows of the land for a place of `w` by `h`, as blue, green, red and 255 for each point. A row
+/// has [`across`] points.
 pub fn draw(w: usize, h: usize, eye: Eye, scene: &Scene) -> Vec<u8> {
     const WORKERS: usize = 4;
     let land = Land::new(scene);
     let camera = Camera::new(w as f32, h as f32, eye);
     // Columns lie one after the other, so that threads can share the work.
+    let (place, w) = (w as f32, across(w));
+    let wide = place / w as f32;
     let mut columns = vec![[0.0f32; 3]; w * h];
     let each = w.div_ceil(WORKERS);
     std::thread::scope(|scope| {
@@ -269,29 +281,36 @@ pub fn draw(w: usize, h: usize, eye: Eye, scene: &Scene) -> Vec<u8> {
             let (land, camera) = (&land, &camera);
             scope.spawn(move || {
                 for (i, column) in part.chunks_mut(h).enumerate() {
-                    draw_column(column, (n * each + i) as f32 + 0.5, camera, land, scene);
+                    draw_column(column, ((n * each + i) as f32 + 0.5) * wide, camera, land, scene);
                 }
             });
         }
     });
-    let glow = Glow::new(&columns, w, h);
+    let glow = Glow::new(&columns, w, h, wide);
+    // Steps between columns show more when the picture is widened.
+    let [middle, beside, outer] = if wide > 1.2 { [0.32, 0.23, 0.11] } else { [0.56, 0.22, 0.0] };
+    let places: Vec<_> = (0..w).map(|x| Glow::place(x, glow.w)).collect();
     let mut out = vec![255u8; w * h * 4];
     let each = h.div_ceil(WORKERS);
     std::thread::scope(|scope| {
         for (n, part) in out.chunks_mut(each * w * 4).enumerate() {
-            let (columns, glow) = (&columns, &glow);
+            let (columns, glow, places) = (&columns, &glow, &places);
             scope.spawn(move || {
+                // The glow is soft, so one row of it serves the points of a row.
+                let rows: Vec<Vec<Rgb>> = (0..part.len() / (w * 4)).map(|i| glow.row(n * each + i)).collect();
                 // A few columns at a time, because the points of a row lie far apart.
                 for from in (0..w).step_by(16) {
-                    for (i, row) in part.chunks_mut(w * 4).enumerate() {
+                    for (i, (row, glow)) in part.chunks_mut(w * 4).zip(&rows).enumerate() {
                         let y = n * each + i;
                         for x in from..(from + 16).min(w) {
-                            let at = |x: usize| &columns[x * h + y];
-                            let (left, here, right) = (at(x.saturating_sub(1)), at(x), at((x + 1).min(w - 1)));
-                            let glow = glow.at(x, y);
+                            let at = |x: usize| &columns[x.min(w - 1) * h + y];
+                            let (left, here, right) = (at(x.saturating_sub(1)), at(x), at(x + 1));
+                            let (lefter, righter) = (at(x.saturating_sub(2)), at(x + 2));
+                            let (first, next, part) = places[x];
+                            let glow = mix(glow[first], glow[next], part);
                             let light: Rgb = std::array::from_fn(|c| {
                                 // Steep slopes end in steps from one column to the next.
-                                let c = here[c] * 0.56 + (left[c] + right[c]) * 0.22 + glow[c];
+                                let c = here[c] * middle + (left[c] + right[c]) * beside + (lefter[c] + righter[c]) * outer + glow[c];
                                 // Bright light turns white before it stops getting brighter.
                                 (c / (1.0 + c * 0.28)).min(1.0) * 255.0
                             });
@@ -437,7 +456,8 @@ struct Glow {
 impl Glow {
     const SMALL: usize = 4;
 
-    fn new(columns: &[Rgb], w: usize, h: usize) -> Self {
+    /// `wide` is how many pixels a point across fills.
+    fn new(columns: &[Rgb], w: usize, h: usize, wide: f32) -> Self {
         const SMALL: usize = Glow::SMALL;
         let (sw, sh) = (w / SMALL, h / SMALL);
         let mut light = vec![[0.0f32; 3]; sw * sh];
@@ -454,19 +474,21 @@ impl Glow {
         }
         for _ in 0..2 {
             light = soften(&light, sw, sh, 1, sh, 7);
-            light = soften(&light, sw, sh, sh, 1, 7);
+            light = soften(&light, sw, sh, sh, 1, ((7.0 / wide).round() as usize).max(1));
         }
         Self { light, w: sw, h: sh }
     }
 
-    fn at(&self, x: usize, y: usize) -> Rgb {
-        let place = |at: usize, count: usize| {
-            let at = ((at as f32 + 0.5) / Self::SMALL as f32 - 0.5).clamp(0.0, count as f32 - 1.0);
-            (at as usize, (at as usize + 1).min(count - 1), at.fract())
-        };
-        let ((x0, x1, fx), (y0, y1, fy)) = (place(x, self.w), place(y, self.h));
-        let near = |x: usize| mix(self.light[x * self.h + y0], self.light[x * self.h + y1], fy);
-        mix(near(x0), near(x1), fx)
+    /// The two small points beside a point, and the part of the second.
+    fn place(at: usize, count: usize) -> (usize, usize, f32) {
+        let at = ((at as f32 + 0.5) / Self::SMALL as f32 - 0.5).clamp(0.0, count as f32 - 1.0);
+        (at as usize, (at as usize + 1).min(count - 1), at.fract())
+    }
+
+    /// The small points across at the height `y`.
+    fn row(&self, y: usize) -> Vec<Rgb> {
+        let (first, next, part) = Self::place(y, self.h);
+        self.light.chunks(self.h).map(|column| mix(column[first], column[next], part)).collect()
     }
 }
 
@@ -513,6 +535,29 @@ pub fn wave(rows: usize, from: f32, part: f32) -> Vec<f32> {
 mod tests {
     use super::*;
     use xdm100_core::study::Study;
+
+    #[test]
+    #[ignore = "measures the time of a picture"]
+    fn cost_of_a_picture() {
+        let rows = 260;
+        let levels: Vec<u8> = (0..rows * SPECTRUM)
+            .map(|i| (120.0 + 50.0 * ((i / SPECTRUM) as f32 * 0.21).sin() + 40.0 * ((i % SPECTRUM) as f32 * 0.33).cos()) as u8)
+            .collect();
+        let heights = [Heights::of(&levels), Heights::of(&levels)];
+        let (second, pitch) = (vec![1.0; rows], vec![0.4; rows]);
+        let scene = Scene { heights: &heights, second: &second, pitch: &pitch, head: Some(254.0), colours: COLOURS, ground: [0.07; 3], shift: 0.5, grown: 1.0 };
+        for (w, h) in [(1240, 300), (1480, 480), (2960, 480)] {
+            let mut each: Vec<_> = (0..40)
+                .map(|_| {
+                    let since = std::time::Instant::now();
+                    std::hint::black_box(draw(w, h, Eye::STRIP, &scene));
+                    since.elapsed()
+                })
+                .collect();
+            each.sort();
+            println!("{w}x{h}: middle {:?}, slowest {:?}", each[20], each[39]);
+        }
+    }
 
     #[test]
     #[ignore = "makes pictures from a study"]

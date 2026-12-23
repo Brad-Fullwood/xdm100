@@ -397,7 +397,8 @@ const QUIETER: f32 = 24.0;
 fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let on = step.is_on(app) || step == Step::Out;
     let wide = wide(window);
-    let colour = step.colour();
+    // What apps hear is green everywhere, and the tile of this step is too close to the plain voice.
+    let colour = if step == Step::Out { theme::live() } else { step.colour() };
     fn less([a, b]: [f32; 2]) -> f32 {
         if a < FLOOR { 0.0 } else { (b - a).min(0.0) }
     }

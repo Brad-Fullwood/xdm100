@@ -142,7 +142,7 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
         );
     let row = div().flex().flex_none().items_center().gap_5();
     let page = div().flex().flex_col().map(|s| if small { s.gap(px(6.)) } else { s.gap_3() });
-    let screen = screen(app, on, small, wide, cx);
+    let screen = screen(app, on, small, wide, crate::header::tight(window), cx);
     if small {
         return page.child(row.child(dials).child(chosen)).child(screen.flex_none().h(px(140.)));
     }
@@ -164,7 +164,7 @@ pub fn switch(studio: &mut Studio, change: impl FnOnce(&mut Studio)) {
     change(studio);
 }
 
-fn screen(app: &MicApp, on: bool, small: bool, wide: bool, cx: &mut Context<MicApp>) -> Div {
+fn screen(app: &MicApp, on: bool, small: bool, wide: bool, tight: bool, cx: &mut Context<MicApp>) -> Div {
     let bands = app.studio.eq.bands;
     let (before, after) = (app.studio_meters.before.clone(), app.studio_meters.after.clone());
     let (selected, tube) = (app.band, app.tube.clone());
@@ -191,7 +191,7 @@ fn screen(app: &MicApp, on: bool, small: bool, wide: bool, cx: &mut Context<MicA
             .inset_0(),
         );
     for (i, band) in bands.iter().enumerate() {
-        plot = plot.child(handle(i, band, i == selected, on, cx));
+        plot = plot.child(handle(i, band, i == selected, on, tight, cx));
     }
     // Something is only taken out while one of these works.
     let takes = app.studio.on
@@ -230,7 +230,7 @@ fn snapped(gain: f64) -> f64 {
 
 const GRIP: f32 = 24.0;
 
-fn handle(i: usize, band: &Band, selected: bool, on: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+fn handle(i: usize, band: &Band, selected: bool, on: bool, tight: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let colour = band_colour(i);
     let (freq, gain) = (EQ_FREQ.position(band.freq), EQ_GAIN.position(band.gain));
     let width = Control::BandWidth(i);
@@ -307,7 +307,7 @@ fn handle(i: usize, band: &Band, selected: bool, on: bool, cx: &mut Context<MicA
             });
         }))
         .child(
-            // Under the point when there is no room over it.
+            // Under the point when there is no room over it. In a tight window a long one would cover the next.
             div()
                 .absolute()
                 .left(px(GRIP / 2. - 72.))
@@ -328,7 +328,7 @@ fn handle(i: usize, band: &Band, selected: bool, on: bool, cx: &mut Context<MicA
                         .text_size(px(15.))
                         .line_height(px(18.))
                         .text_color(if selected { theme::text() } else { theme::dim() })
-                        .child(if selected {
+                        .child(if selected && !tight {
                             let what = if band.on { format(&EQ_GAIN, band.gain) } else { "off".into() };
                             format!("{} {what}, {}", BANDS[i].0, format(&EQ_FREQ, band.freq))
                         } else {
