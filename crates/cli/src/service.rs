@@ -264,6 +264,8 @@ impl Service {
     fn send_recordings(&mut self) {
         let mut list = recording::list_recordings().unwrap_or_default();
         list.retain(|r| Some(&r.dir) != self.call_recording.as_ref());
+        // First, or a recording that is levelled as soon as it stops is not seen as a new one.
+        self.sync_words();
         self.words.new_recordings(&list);
         xdm100_audio::recorder::backfill_analysis(&list);
         self.broadcast(&Event::Recordings(list), |_| true);
@@ -330,8 +332,6 @@ impl Service {
                 }
                 News::Recording(dir) => {
                     self.call_recording = dir;
-                    // First, or the finished recording is not seen as a new one.
-                    self.sync_words();
                     self.send_recordings();
                 }
                 News::Error(error) => self.request_error = Some(error),
