@@ -37,7 +37,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         Some(entry) => panel()
             .gap_4()
             .child(head(app, Some(entry), window, cx))
-            .child(listen(app, entry, if width == Width::Small { 100. } else { 150. }, cx))
+            .child(listen(app, entry, wave_height(app, width, window), cx))
             .child(transcript_view::render(app, entry, window, cx).id("what-was-said").anchor_scroll(Some(app.finding.text.clone()))),
         None => panel()
             .items_center()
@@ -61,6 +61,16 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 page::column("library-share", Some(330.)).child(share.flex_none()).child(filled(about(entry, cx)))
             })),
     }
+}
+
+/// How high the wave is. Without a transcript nothing else fills the page, so the wave takes the room.
+fn wave_height(app: &MicApp, width: Width, window: &Window) -> f32 {
+    let usual = if width == Width::Small { 100. } else { 150. };
+    if !app.reading.is_bare() || width == Width::Small {
+        return usual;
+    }
+    // What the strip, the heading, the play row and the offer of a transcript take.
+    (f32::from(window.viewport_size().height) - 470.).clamp(usual, 900.)
 }
 
 /// Recording and all recordings, beside what is open.
@@ -211,8 +221,17 @@ pub fn muted_warning(text: &'static str, cx: &mut Context<MicApp>) -> Div {
         .flex_wrap()
         .items_center()
         .gap_3()
-        .child(icon("mic-off", 20., theme::red()))
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(text))
+        // The sign stays beside its words when they wrap.
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(px(180.))
+                .items_center()
+                .gap_3()
+                .child(div().flex_none().child(icon("mic-off", 20., theme::red())))
+                .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(text)),
+        )
         .child(button("unmute-here", Some("mic"), "Unmute", Look::Lit(theme::amber()), cx, |app, _, _| {
             app.send(Request::Mute(false))
         }))
@@ -358,7 +377,15 @@ pub fn head(app: &MicApp, entry: Option<&RecordingEntry>, window: &Window, cx: &
                 .tooltip(tip("Delete this recording")),
             )
     };
-    row.child(div().min_w_0().child(name).child(note(facts.join(", ")))).child(actions)
+    // On a narrow window the list of recordings is far below the transcript, so the way to another one is here.
+    let others = (crate::header::narrow(window) && app.page == Page::Recordings && app.recordings.len() > 1).then(|| {
+        let names = app.recordings.iter().map(|r| (format!("{}, {}", r.name, duration(r.duration_secs)).into(), r.dir == entry.dir)).collect();
+        menu(app, "library-recording", "Another recording".to_owned(), names, cx, |app, i, cx| {
+            let dir = app.recordings.get(i).map(|r| r.dir.clone());
+            app.select_recording(dir, cx);
+        })
+    });
+    row.child(div().min_w_0().child(name).child(note(facts.join(", ")))).children(others).child(actions)
 }
 
 /// Whether it holds the notes of a call.
@@ -551,7 +578,14 @@ fn share(app: &MicApp, entry: &RecordingEntry, strip: bool, cx: &mut Context<Mic
             app.export_preset = presets[i];
             cx.notify();
         }))
-        .child(note(format!("Set to {loudness:.0} LUFS, the loudness it wants.")).text_size(px(13.5)));
+        .child(
+            note(if ExportPreset::BUILTIN.contains(&app.export_preset) {
+                format!("Set to {loudness:.0} LUFS, the loudness it wants.")
+            } else {
+                format!("Set to {loudness:.0} LUFS, the loudness you chose.")
+            })
+            .text_size(px(13.5)),
+        );
     let kind = field("Kind of file").child(menu(app, "export-as", file_kind(app.export_format), as_items, cx, move |app, i, cx| {
         app.export_format = formats[i];
         cx.notify();

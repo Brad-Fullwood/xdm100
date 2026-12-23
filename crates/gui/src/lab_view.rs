@@ -43,7 +43,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let lab = page::stack()
         .gap(px(16.))
         .child(recordings_view::head(app, app.recording().filter(|_| !app.lab.live), window, cx))
-        .child(stage(app, cx))
+        .child(stage(app, window, cx))
         .when(records, |s| s.child(script(app, cx)))
         .when(app.lab.live && !records, |s| s.child(invite(app, cx)))
         .children(study.map(|study| transport(app, study, cx)))
@@ -57,8 +57,15 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .child(page::column("voice-main", None).child(lab.flex_none()))
 }
 
+/// On a low window the landscape takes at most this part of it, so that Play and the dials under it stay in sight.
+const SHARE: f32 = 0.42;
+
+fn stage_height(live: bool, window: f32) -> f32 {
+    (if live { TALL_LIVE } else { TALL }).min((window * SHARE).max(230.))
+}
+
 /// The landscape with its switches on top.
-fn stage(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let lab = &app.lab;
     let (land, clock, ground) = (lab.land.clone(), app.clock(), [0.070, 0.063, 0.058]);
     let there = lab.live || lab.study.as_ref().is_some_and(|s| s.error.is_none());
@@ -107,7 +114,7 @@ fn stage(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         .child(side("lab-after", "With studio sound", lab.processed, after(), true, cx));
     div()
         .relative()
-        .h(px(if live && !app.state.recorder.recording { TALL_LIVE } else { TALL }))
+        .h(px(stage_height(live && !app.state.recorder.recording, f32::from(window.viewport_size().height))))
         .rounded_lg()
         .overflow_hidden()
         .bg(theme::well())

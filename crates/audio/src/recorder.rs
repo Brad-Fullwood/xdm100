@@ -41,7 +41,8 @@ enum RecMsg {
 struct ActiveSession {
     entry: RecordingEntry,
     tx: SyncSender<RecMsg>,
-    worker: JoinHandle<()>,
+    /// Ends with the first thing that could not be written, such as a full disk.
+    worker: JoinHandle<Option<String>>,
     frames_written: u64,
 }
 
@@ -52,25 +53,32 @@ impl ActiveSession {
         let frames_written = u64::from(mix.duration());
         let (tx, rx) = sync_channel::<RecMsg>(256);
         let worker = thread::spawn(move || {
+            let mut failed: Option<String> = None;
+            let mut note = |done: hound::Result<()>| {
+                if let Err(e) = done {
+                    failed.get_or_insert_with(|| e.to_string());
+                }
+            };
             let write_frames = |w: &mut Wav, frames: &[[f32; 2]]| {
                 let spec = w.spec();
                 let full = ((1i64 << (spec.bits_per_sample - 1)) - 1) as f32;
                 for frame in frames {
                     for s in &frame[..usize::from(spec.channels)] {
-                        let _ = w.write_sample((s.clamp(-1.0, 1.0) * full) as i32);
+                        w.write_sample((s.clamp(-1.0, 1.0) * full) as i32)?;
                     }
                 }
+                Ok(())
             };
             let mut unsaved = 0;
             while let Ok(msg) = rx.recv() {
                 match msg {
                     RecMsg::Mix(frames) => {
-                        write_frames(&mut mix, &frames);
+                        note(write_frames(&mut mix, &frames));
                         unsaved += frames.len();
                     }
                     RecMsg::Track(key, frames) => {
                         if let Some(w) = tracks.get_mut(&key) {
-                            write_frames(w, &frames);
+                            note(write_frames(w, &frames));
                         }
                     }
                     RecMsg::Stop => break,
@@ -78,14 +86,15 @@ impl ActiveSession {
                 // A crash loses no more than the last second.
                 if unsaved >= SAMPLE_RATE as usize {
                     unsaved = 0;
-                    let _ = mix.flush();
-                    tracks.values_mut().for_each(|w| drop(w.flush()));
+                    note(mix.flush());
+                    tracks.values_mut().for_each(|w| note(w.flush()));
                 }
             }
-            let _ = mix.finalize();
+            note(mix.finalize());
             for (_, w) in tracks {
-                let _ = w.finalize();
+                note(w.finalize());
             }
+            failed
         });
         Self { entry, tx, worker, frames_written }
     }
@@ -294,13 +303,16 @@ impl Recorder {
             return Ok(None);
         };
         let _ = session.tx.send(RecMsg::Stop);
-        let _ = session.worker.join();
+        let failed = session.worker.join().ok().flatten();
         // Deleted while it was made: saving the entry would put an empty folder back.
         if !session.entry.dir.join("recording.json").exists() {
             return Ok(None);
         }
         session.keep_name();
-        session.entry.duration_secs = session.frames_written as f64 / SAMPLE_RATE as f64;
+        // With sound missing the length is not what was counted: left at 0, it is taken from the file when that is
+        // looked at.
+        let counted = session.frames_written as f64 / SAMPLE_RATE as f64;
+        session.entry.duration_secs = if failed.is_some() { 0.0 } else { counted };
         save_recording_meta(&session.entry)?;
         let entry = session.entry.clone();
         thread::spawn(move || {
@@ -308,6 +320,9 @@ impl Recorder {
                 ANALYSIS_GENERATION.fetch_add(1, Ordering::SeqCst);
             }
         });
+        if let Some(why) = failed {
+            anyhow::bail!("Not all of this recording could be saved: {why}. Is the disk full? What was saved is in the Library.");
+        }
         Ok(Some(entry))
     }
 
@@ -823,7 +838,8 @@ mod tests {
         );
     }
 
-    // Run it with XDM_SMALL_DISK set to a folder on a disk of 2 MB.
+    // Run it with XDM_SMALL_DISK set to a folder on a disk of 2 MB, for example inside
+    // `bwrap --dev-bind / / --size 2097152 --tmpfs /tmp/xdm-small`.
     #[test]
     #[ignore = "needs a small disk"]
     fn a_full_disk_is_told() {
@@ -841,7 +857,8 @@ mod tests {
         let stopped = rec.stop(false).map(|e| e.map(|e| e.duration_secs)).map_err(|e| format!("{e:#}"));
         let there = WavFrames::open(&wav.0).map(|w| w.len() as f64 / 48_000.0).map_err(|e| format!("{e:#}"));
         println!("it says {elapsed} s, stop says {stopped:?}, in the file {there:?}, json {:?}", load(&entry.dir).map(|e| e.duration_secs).map_err(|e| e.to_string()));
-        assert!(there.is_ok_and(|there| (there - elapsed).abs() < 1.5), "sound is missing and nothing says so");
+        assert!(stopped.as_ref().is_err_and(|why| why.contains("disk")), "sound is missing and nothing says so: {stopped:?}");
+        assert!(there.is_ok_and(|there| there >= 1.0), "what was saved before the disk was full can be opened");
     }
 
     #[test]

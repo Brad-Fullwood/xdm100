@@ -110,6 +110,11 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// It is known that this recording has no words to show.
+    pub(crate) fn is_bare(&self) -> bool {
+        self.known && (self.transcript.is_none() || self.rows.is_empty())
+    }
+
     pub fn new() -> Self {
         let list = ListState::new(0, ListAlignment::Top, px(200.));
         let scrolled = Rc::new(Cell::new(None));

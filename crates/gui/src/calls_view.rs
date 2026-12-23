@@ -363,17 +363,42 @@ fn keeping(call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div {
 fn timeline(talk: &Talk, secs: f64, now: bool) -> Div {
     // A part is a second until the lane is full.
     let whole = if talk.lane.len() < SHORTEST_LANE { SHORTEST_LANE as f64 } else { secs };
+    // Until the first word of the others the lower half would stand empty without a reason.
+    let unheard = now && talk.them_secs <= 0.0;
+    let plot = div().absolute().inset_0().child(bars(talk, now)).when(unheard, |s| {
+        s.child(
+            div()
+                .debug_selector(|| "call-unheard".into())
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(relative(0.5))
+                .bottom_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme::dim())
+                .child("Nothing heard from them yet"),
+        )
+    });
     Frame {
         keys: vec![(you(), "You".into()), (them(), "Them".into())],
         corner: Some("A taller bar is more talking".into()),
         rows: vec![Row {
             left: vec![(0.75, "You".into()), (0.25, "Them".into())],
-            plot: Some(div().absolute().inset_0().child(bars(talk, now)).into_any_element()),
+            plot: Some(plot.into_any_element()),
             ..Row::default()
         }],
-        below: [0.0, 0.25, 0.5, 0.75, 1.0].map(|at: f64| (at as f32, duration((whole * at).round()).into())).into(),
+        below: ticks(whole).into_iter().map(|at| ((at / whole) as f32, duration(at).into())).collect(),
     }
     .build()
+}
+
+/// Round times along a call of this length: at most six, the start among them.
+fn ticks(whole: f64) -> Vec<f64> {
+    const STEPS: [f64; 13] = [5., 10., 15., 30., 60., 120., 300., 600., 900., 1800., 3600., 7200., 14400.];
+    let step = STEPS.into_iter().find(|step| whole / step <= 5.0).unwrap_or(28800.);
+    (0..=5).map(|i| f64::from(i) * step).filter(|at| *at <= whole).collect()
 }
 
 /// The same without a scale, for a list.
@@ -631,7 +656,29 @@ fn history(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
             )
             .child(title(duration(call.secs), 21.))
     });
-    let page = panel().children(now);
+    // Without a call the page shows the last one, so it says here that none is on.
+    let none = (app.call.is_none() && !small && !app.past_calls.is_empty()).then(|| {
+        div()
+            .debug_selector(|| "call-none".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::line())
+            .child(lamp(false, theme::live(), 14.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(title("No call now", 18.))
+                    .child(div().text_size(px(13.)).text_color(theme::dim()).child("One shows here by itself")),
+            )
+    });
+    let page = panel().children(now).children(none);
     let head = div()
         .flex()
         .flex_col()
@@ -950,6 +997,15 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_times_under_a_call_are_round() {
+        assert_eq!(ticks(60.0), [0., 15., 30., 45., 60.]);
+        assert_eq!(ticks(84.0), [0., 30., 60.]);
+        assert_eq!(ticks(63.0 * 60.0), [0., 900., 1800., 2700., 3600.]);
+        assert_eq!(ticks(0.0), [0.]);
+        assert!(ticks(1e9).len() <= 6);
+    }
 
     #[test]
     fn the_week_is_told_in_one_sentence() {
