@@ -8,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = vec![];
     std::io::stdin().read_to_end(&mut bytes)?;
     let mut sound: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-    let mut chain = StudioChain::offline();
+    let mut chain = StudioChain::of(&sound, &studio);
     let start = std::time::Instant::now();
     for (i, part) in sound.chunks_mut(480).enumerate() {
         chain.process(part, &studio);

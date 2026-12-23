@@ -14,7 +14,7 @@ use xdm100_core::{
 };
 
 /// Sounds are worked out this many at a time, so that the rest of the computer keeps going.
-const AT_ONCE: usize = 4;
+const AT_ONCE: usize = 3;
 
 /// The last take stays, so that a sound made next week can be heard with the same words.
 fn file() -> Result<PathBuf> {
@@ -211,9 +211,11 @@ impl Service {
                 continue;
             }
             let (tx, rx) = channel();
-            let (take, sound) = (take.clone(), with.clone());
+            let (take, sound, waited_for) = (take.clone(), with.clone(), with.name == wanted.now);
             thread::spawn(move || {
-                xdm100_audio::priority::last();
+                if !waited_for {
+                    xdm100_audio::priority::last();
+                }
                 let _ = tx.send(compare::through(&take, &sound));
             });
             compare.work.push(Work { with: with.clone(), done: rx });

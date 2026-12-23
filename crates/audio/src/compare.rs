@@ -9,6 +9,7 @@ use crate::{
     study,
     taste::{FADE, GAP, Speaker},
 };
+use nnnoiseless::DenoiseState;
 use std::sync::Arc;
 use xdm100_core::{
     compare::{BOTTOM, Contender, Heard, LONGEST, SHORTEST, SLICES},
@@ -73,6 +74,7 @@ pub fn trim(sound: &[f32]) -> Result<&[f32], &'static str> {
 
 /// A fiftieth of a second, about as short as the shortest sound of speech.
 const SLOT: usize = RATE / 50;
+const BLOCK: usize = DenoiseState::FRAME_SIZE;
 
 /// How loud each slot is, in dB.
 fn levels(sound: &[f32]) -> Vec<f32> {
@@ -86,13 +88,26 @@ fn under(mut levels: Vec<f32>, part: f32) -> f32 {
     levels.get((levels.len() as f32 * part) as usize).copied().unwrap_or(-120.0)
 }
 
+/// Which slots hold a voice. The keys of a keyboard are as loud as words, and to lose those is no loss.
+fn voiced(take: &[f32]) -> Vec<bool> {
+    let mut ear = DenoiseState::new();
+    let mut heard = |block: &[f32]| ear.process_frame(&mut [0.0; BLOCK], &std::array::from_fn::<_, BLOCK, _>(|i| block[i] * 32768.0));
+    let sure: Vec<bool> = take.as_chunks::<SLOT>().0.iter().map(|slot| heard(&slot[..BLOCK]).max(heard(&slot[BLOCK..])) > 0.6).collect();
+    // It is sure of the middle of a word, and the soft ends belong to it.
+    (0..sure.len()).map(|i| sure[i.saturating_sub(2)..(i + 3).min(sure.len())].contains(&true)).collect()
+}
+
 /// What `sound` is like, and what it lost of the words in `take`.
 pub fn look(take: &[f32], sound: &[f32]) -> Heard {
     let (before, after) = (levels(take), levels(sound));
     let top = before.iter().copied().fold(-120.0, f32::max);
     let words = (top - 35.0).max(under(before.clone(), 0.1) + 12.0);
-    let said: Vec<[f32; 2]> =
-        before.iter().zip(&after).filter(|(b, _)| **b > words).map(|(b, a)| [*b, *a]).collect();
+    let all = || before.iter().zip(&after).zip(voiced(take)).filter(|((b, _), _)| **b > words);
+    let mut said: Vec<[f32; 2]> = all().filter(|(_, voice)| *voice).map(|((b, a), _)| [*b, *a]).collect();
+    if said.len() < 50 {
+        // Less than a second: it does not know this voice.
+        said = all().map(|((b, a), _)| [*b, *a]).collect();
+    }
     let gain = under(said.iter().map(|[b, a]| a - b).collect(), 0.5);
     let voice = under(said.iter().map(|[_, a]| *a).collect(), 0.5);
     // A compressor turns loud words down and a de-esser the S sounds, and both can still be heard. What
@@ -308,13 +323,35 @@ mod tests {
         assert_eq!((a.lost, b.lost), (0.0, 0.0));
     }
 
+    fn words(loud: f32) -> Vec<f32> {
+        let notes: Vec<_> = (1..12).map(|n| tone(130.0 * n as f32, 0.3, loud / n as f32)).collect();
+        (0..notes[0].len()).map(|i| notes.iter().map(|note| note[i]).sum()).collect()
+    }
+
+    #[test]
+    fn keys_that_are_gone_are_no_lost_words() {
+        let mut seed = 1u32;
+        let mut take = vec![];
+        for _ in 0..4 {
+            take.extend(words(0.15));
+            take.extend(tone(100.0, 0.2, 0.0005));
+        }
+        for i in 0..RATE * 4 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            take.push((seed as f32 / u32::MAX as f32 - 0.5) * 0.3 * (-((i % (RATE / 6)) as f32) / 300.0).exp());
+        }
+        let without: Vec<f32> = take.iter().enumerate().map(|(i, s)| if i < RATE * 2 { *s } else { s * 0.003 }).collect();
+        let heard = look(&take, &without);
+        assert!(heard.lost < 0.02, "{}", heard.lost);
+    }
+
     #[test]
     fn a_sound_that_cuts_into_the_words_is_caught() {
         // Loud words, soft words, and a room.
         let mut take = vec![];
         for _ in 0..4 {
-            take.extend(tone(300.0, 0.5, 0.2));
-            take.extend(tone(300.0, 0.25, 0.02));
+            take.extend(words(0.15));
+            take.extend(words(0.012));
             take.extend(tone(100.0, 0.25, 0.0005));
         }
         let mut gate = Contender { sound: Sound::default().complete(), ..Contender::default() };

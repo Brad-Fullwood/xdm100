@@ -37,7 +37,6 @@ pub struct StudioChain {
     warm: usize,
     /// What it left of the last block, for a block that it is too late with.
     kept: f32,
-    live: bool,
     /// Part of the untouched sound in the result, from 0 to 1.
     dry_part: f32,
     deesser: Deesser,
@@ -52,18 +51,19 @@ pub struct StudioChain {
 }
 
 impl StudioChain {
-    /// For sound that is heard at this moment.
-    pub fn live() -> Self {
-        Self { live: true, ..Self::offline() }
+    /// For all of this sound, from its start, with settings that stay. Nothing in it is late.
+    pub fn of(sound: &[f32], studio: &Studio) -> Self {
+        let denoiser = (studio.on && studio.clean.on).then(|| Denoiser::of(sound));
+        Self { denoiser, ..Self::live() }
     }
 
     /// [`StudioChain::live`] for PipeWire's real-time thread, where the noise remover cannot be started later.
     pub fn prepared() -> Self {
-        Self { denoiser: Some(Denoiser::new(true)), ..Self::live() }
+        Self { denoiser: Some(Denoiser::live()), ..Self::live() }
     }
 
-    /// For sound that can wait, so that not a block is missed.
-    pub fn offline() -> Self {
+    /// For sound that is heard at this moment.
+    pub fn live() -> Self {
         Self {
             input: Vec::with_capacity(BLOCK * 2),
             output: [0.0; BLOCK].into(),
@@ -73,7 +73,6 @@ impl StudioChain {
             denoiser: None,
             warm: 0,
             kept: 1.0,
-            live: false,
             dry_part: 1.0,
             deesser: Deesser::default(),
             bands: Studio::default().eq.bands.map(|band| (Band { gain: 0.0, ..band }, Biquad::bypass())),
@@ -120,7 +119,7 @@ impl StudioChain {
         // It works only when it is needed, and until it has faded out.
         let wet = if clean > 0.0 || self.dry_part < 1.0 {
             self.warm += 1;
-            self.denoiser.get_or_insert_with(|| Denoiser::new(self.live)).process(sound)
+            self.denoiser.get_or_insert_with(Denoiser::live).process(sound)
         } else {
             self.warm = 0;
             None
@@ -436,7 +435,7 @@ mod tests {
         let sound = tone(440.0, 0.3, 1.0);
         for block in [64, 256, 480, 1000, 1024] {
             for studio in [Studio::default(), on(|_| {})] {
-                let out = run(&mut StudioChain::offline(), &sound, &studio, block);
+                let out = run(&mut StudioChain::of(&sound, &studio), &sound, &studio, block);
                 let worst = out[DELAY..].iter().zip(&sound).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
                 assert!(worst < 1e-4, "{block} frames: {worst}");
             }
@@ -456,7 +455,7 @@ mod tests {
             .collect();
         for (amount, least, most) in [(100.0, 25.0, 90.0), (50.0, 15.0, 22.0)] {
             let studio = on(|s| s.clean = Amount { on: true, amount });
-            let out = run(&mut StudioChain::offline(), &sound, &studio, 256);
+            let out = run(&mut StudioChain::of(&sound, &studio), &sound, &studio, 256);
             let less = db(&sound) - db(&out[RATE * 2..]);
             assert!((least..most).contains(&less), "{amount} %: {less} dB");
         }
@@ -471,7 +470,7 @@ mod tests {
             knock.iter_mut().zip(&hit).enumerate().for_each(|(i, (s, h))| *s += h * (-(i as f32) / 200.0).exp());
         }
         let studio = on(|s| s.clean = FULL);
-        let out = run(&mut StudioChain::offline(), &sound, &studio, 256);
+        let out = run(&mut StudioChain::of(&sound, &studio), &sound, &studio, 256);
         let less = db(&sound[RATE * 2..]) - db(&out[RATE * 2..]);
         assert!(less > 20.0, "{less} dB");
     }
@@ -495,7 +494,7 @@ mod tests {
         });
         for (freq, gain) in [(3500.0, 6.0), (100.0, 0.0)] {
             let sound = tone(freq, 0.1, 1.0);
-            let out = run(&mut StudioChain::offline(), &sound, &studio, 256);
+            let out = run(&mut StudioChain::of(&sound, &studio), &sound, &studio, 256);
             let change = db(&out[RATE / 2..]) - db(&sound[RATE / 2..]);
             assert!((change - gain).abs() < 0.3, "{freq} Hz: {change} dB");
         }
@@ -541,7 +540,7 @@ mod tests {
 
     #[test]
     fn the_spectrum_shows_a_tone_where_it_is() {
-        let mut chain = StudioChain { watched: true, ..StudioChain::offline() };
+        let mut chain = StudioChain { watched: true, ..StudioChain::live() };
         run(&mut chain, &tone(1000.0, 0.1, 0.5), &Studio::default(), 256);
         let meters = chain.meters();
         let top = (0..SPECTRUM).max_by(|a, b| meters.before[*a].total_cmp(&meters.before[*b])).unwrap();
@@ -554,12 +553,12 @@ mod tests {
     #[test]
     fn a_module_can_be_switched_without_a_click() {
         let sound = tone(200.0, 0.2, 4.0);
-        let mut chain = StudioChain::offline();
         let everything = on(|s| {
             (s.clean, s.deess, s.steady) = (FULL, FULL, Amount::default());
             s.eq.on = true;
             s.eq.bands[0].gain = 6.0;
         });
+        let mut chain = StudioChain::of(&sound, &everything);
         let mut out = vec![];
         for (i, part) in sound.chunks(RATE * 7 / 10).enumerate() {
             let studio = if i % 2 == 0 { Studio::default() } else { everything.clone() };
