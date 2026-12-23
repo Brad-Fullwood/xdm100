@@ -648,11 +648,11 @@ fn first_word(cx: &mut VisualTestContext, row: &'static str) -> Point<Pixels> {
 }
 
 fn last_cuts(sent: &Sent) -> Vec<[f64; 2]> {
-    let cuts = requests(sent).into_iter().filter_map(|r| match r {
+    let mut cuts = requests(sent).into_iter().filter_map(|r| match r {
         Request::SetCuts { cuts, .. } => Some(cuts),
         _ => None,
     });
-    cuts.last().expect("a SetCuts request")
+    cuts.next_back().expect("a SetCuts request")
 }
 
 #[gpui::test]
@@ -698,19 +698,14 @@ fn a_click_jumps_while_it_plays_and_cuts_are_skipped(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(requests(&sent).is_empty(), "nothing plays, so a click only chooses");
     click(cx, "play-from");
-    assert_eq!(
-        requests(&sent),
-        [
-            Request::PlayRecording(Some("/recordings/one/mix.wav".into())),
-            Request::SeekRecording(10.0)
-        ]
-    );
+    assert_eq!(requests(&sent), [Request::PlayRecording(Some("/recordings/one/mix.wav".into()))]);
     app.update(cx, |app, cx| {
         let mut state = app.state.clone();
         state.recorder.playing = Some("/recordings/one/mix.wav".into());
         state.recorder.play_duration_secs = 60.0;
         app.receive(Update::Service(Event::State(state)), cx);
     });
+    assert_eq!(requests(&sent), [Request::SeekRecording(10.0)], "only once the file is open");
     cx.simulate_click(at, Modifiers::default());
     cx.run_until_parked();
     assert_eq!(requests(&sent), [Request::SeekRecording(10.0)]);
@@ -813,7 +808,7 @@ fn dictation_options_and_names_are_saved(cx: &mut TestAppContext) {
     let last = requests(&sent).into_iter().filter_map(|r| match r {
         Request::SetWords(settings) => Some(settings),
         _ => None,
-    }).last();
+    }).next_back();
     assert_eq!(
         last,
         Some(WordsSettings { vocabulary: vec!["Business Central".into()], type_text: false, transcribe_new: false })

@@ -10,7 +10,7 @@ use crate::{
 use gpui::{
     ClipboardItem, Context, Div, FontWeight, HighlightStyle, Hsla, ListAlignment, ListOffset,
     ListState, MouseButton, MouseMoveEvent, Pixels, Point, SharedString, StrikethroughStyle,
-    StyledText, TextLayout, Window, combine_highlights, div, list, prelude::*, px, relative,
+    StyledText, TextLayout, Window, div, list, prelude::*, px, relative,
 };
 use std::{
     cell::Cell,
@@ -64,6 +64,8 @@ pub struct Reading {
     /// Where playback was, and when.
     at: Option<(f64, Instant)>,
     jumped: Option<Instant>,
+    /// Where to begin once the file plays. Opening a long one takes the service a while, and a jump before that is lost.
+    start: Option<f64>,
     ticking: bool,
     row_now: Option<usize>,
     pub saving: Option<PathBuf>,
@@ -94,6 +96,7 @@ impl Reading {
             as_edited: true,
             at: None,
             jumped: None,
+            start: None,
             ticking: false,
             row_now: None,
             saving: None,
@@ -253,18 +256,27 @@ impl MicApp {
         if self.play_position().is_none()
             && let Some(entry) = self.recording()
         {
-            self.send(Request::PlayRecording(Some(entry.mix_file.clone())));
+            let file = entry.mix_file.clone();
+            self.reading.start = Some(seconds);
+            self.send(Request::PlayRecording(Some(file)));
+        } else {
+            self.jump(seconds);
         }
-        self.jump(seconds);
     }
 
     /// The service said where playback is.
     pub(crate) fn hear_position(&mut self, cx: &mut Context<Self>) {
         let recorder = &self.state.recorder;
+        let playing = recorder.playing.is_some();
         if self.reading.jumped.is_none_or(|t| t.elapsed() > JUMP) {
-            self.reading.at = recorder.playing.is_some().then(|| (recorder.play_position_secs, Instant::now()));
+            self.reading.at = playing.then(|| (recorder.play_position_secs, Instant::now()));
         }
-        if recorder.playing.is_some() && !self.reading.ticking {
+        if self.play_position().is_some()
+            && let Some(start) = self.reading.start.take()
+        {
+            self.jump(start);
+        }
+        if playing && !self.reading.ticking {
             self.reading.ticking = true;
             cx.spawn(async move |this, cx| {
                 loop {
@@ -518,7 +530,7 @@ fn pane(
         );
     let scrolls = reading.list.max_offset_for_scrollbar().y > px(0.);
     // Room for a short text only. A guess on the high side: a list knows its height after it is drawn.
-    let height = 24. + reading.rows.iter().map(|r| 12. + 24. * r.text.len().div_ceil(80) as f32).sum::<f32>();
+    let height = 24. + reading.rows.iter().map(|r| 12. + 24. * r.text.len().div_ceil(95) as f32).sum::<f32>();
     let text = div()
         .debug_selector(|| "transcript".into())
         .h(px(height.min(HEIGHT)))
@@ -623,6 +635,23 @@ fn tools(app: &MicApp, transcript: &Transcript, length: f64, cx: &mut Context<Mi
     rows
 }
 
+/// Marks that may overlap, as the separate ranges GPUI wants. The later mark wins. `gpui::combine_highlights` gives no
+/// order: the background of one mark could end up under the text colour of another.
+fn layered(marks: &[(Range<usize>, HighlightStyle)]) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut edges: Vec<usize> = marks.iter().flat_map(|(range, _)| [range.start, range.end]).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let part = |edge: &[usize]| {
+        marks
+            .iter()
+            .filter(|(range, _)| range.start <= edge[0] && edge[1] <= range.end)
+            .map(|(_, style)| *style)
+            .reduce(HighlightStyle::highlight)
+            .map(|style| (edge[0]..edge[1], style))
+    };
+    edges.windows(2).filter_map(part).collect()
+}
+
 /// One paragraph: when, who, and the words.
 fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
     let reading = &app.reading;
@@ -666,8 +695,8 @@ fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
         let i = said.words.partition_point(|w| w.start <= at).checked_sub(1)?;
         (at < said.words[i].end + 0.25).then(|| (span(i, i), marked(theme::live(), Some(theme::ink()))))
     });
-    let marks = combine_highlights(combine_highlights(crossed, chosen), combine_highlights(hits, now));
-    let text = StyledText::new(row.text.clone()).with_highlights(marks);
+    let marks: Vec<_> = crossed.into_iter().chain(chosen).chain(hits).chain(now).collect();
+    let text = StyledText::new(row.text.clone()).with_highlights(layered(&marks));
     let layout = text.layout().clone();
     let who = said.who.map(|who| match who {
         Who::You => ("You", theme::amber()),
@@ -730,4 +759,14 @@ impl MicApp {
         let words = &self.reading.rows[row].words;
         words.partition_point(|w| w.end <= at).min(words.len().saturating_sub(1))
     }
+}
+
+#[test]
+fn the_later_mark_wins_where_marks_overlap() {
+    let mark = |colour| HighlightStyle { background_color: Some(colour), ..Default::default() };
+    let struck = HighlightStyle { strikethrough: Some(StrikethroughStyle::default()), ..Default::default() };
+    let marks = [(0..9, struck), (2..8, mark(theme::amber())), (4..6, mark(theme::live()))];
+    let layers = layered(&marks);
+    assert_eq!(layers.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(), [0..2, 2..4, 4..6, 6..8, 8..9]);
+    assert_eq!(layers[2].1, HighlightStyle { background_color: Some(theme::live()), ..struck });
 }
