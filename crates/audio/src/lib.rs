@@ -10,6 +10,7 @@ pub mod pipewire_backend;
 pub mod recorder;
 mod ring;
 pub mod studio;
+pub mod tune;
 pub mod voice_fx;
 
 #[cfg(test)]

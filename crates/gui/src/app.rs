@@ -321,6 +321,7 @@ impl MicApp {
     }
 
     pub fn receive(&mut self, update: Update, cx: &mut Context<Self>) {
+        let readings = matches!(update, Update::Service(Event::Meters(_)));
         match update {
             Update::Connected(on) => {
                 self.connected = on;
@@ -409,7 +410,10 @@ impl MicApp {
                 self.firmware_task = Some((task, progress));
             }
         }
-        cx.notify();
+        // While pictures move, the next one shows the new readings anyway.
+        if !(readings && self.frame.is_some()) {
+            cx.notify();
+        }
     }
 
     pub(crate) fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {

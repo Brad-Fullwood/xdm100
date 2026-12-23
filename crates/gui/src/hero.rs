@@ -6,7 +6,7 @@ use crate::{
     light::{self, Screen, Way, picture},
     mic_view::{RACK, name_of},
     recordings_view::muted_warning,
-    studio_view, theme,
+    studio_view, theme, tune_view,
     voice::Pedal,
 };
 use gpui::{
@@ -15,7 +15,10 @@ use gpui::{
 };
 use image::{RgbaImage, imageops};
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
-use xdm100_core::ipc::{CheckPhase, Request};
+use xdm100_core::{
+    ipc::{CheckPhase, Request},
+    studio::Tune,
+};
 
 const TALL: f32 = 304.0;
 /// Where the middle of the mic's body is, as a part of the height.
@@ -102,6 +105,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let left = mic - aside - 6.0;
     let there = app.state.mic.is_some();
     let muted = app.state.mic.as_ref().is_some_and(|m| m.muted);
+    let listens = matches!(app.state.tune, Some(Tune::Quiet { .. } | Tune::Speak { .. }));
     let stops = stops(app);
     let mut colours = stops.each_ref().map(|s| s.on.then(|| light::rgb(s.colour)));
     colours[0] = Some(light::rgb(theme::glow()));
@@ -156,7 +160,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 .left(px(left))
                 .right(px(EDGE))
                 .top(px(12.))
-                .child(mic_check(app, cx)),
+                .when(!listens, |s| s.child(mic_check(app, cx))),
         )
         .child(
             div()
@@ -230,7 +234,15 @@ fn mic_check(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             } else {
                 blocked("mic-check", "Start mic check", "The mic is not connected")
             })
-            .child(small("Say something and hear it back, while you change the sound.".into()));
+            .when(app.connected, |s| {
+                s.child(
+                    button("tune", Some("wand"), "Set up my voice", Look::Quiet, cx, tune_view::start).tooltip(tip(
+                        "Read a few lines aloud. It listens to your room and your voice, and sets the gain, \
+                         the equaliser and the rest to match. You can go back.",
+                    )),
+                )
+            })
+            .child(small("Hear yourself while you change the sound, or let it find your sound in half a minute.".into()));
     };
     let (words, colour) = match (check.phase, check.level_db) {
         (CheckPhase::Waiting, None) => ("Say something", theme::live()),

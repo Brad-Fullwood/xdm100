@@ -38,6 +38,8 @@ pub struct Screen {
     shown: Option<Arc<RenderImage>>,
     /// Light that is still fading.
     glow: Vec<f32>,
+    /// The spectra as they are drawn now.
+    curves: [Vec<f32>; 2],
     drawn: Option<Instant>,
 }
 
@@ -154,6 +156,10 @@ pub struct Way {
     pub ground: Rgb,
 }
 
+/// Points of the window for each column that is worked out. The light changes slowly from left to
+/// right, and the graphics card smooths what lies between.
+const STEP: usize = 2;
+
 /// Seconds the light takes from the mic to the right edge.
 const TRIP: f32 = 2.6;
 
@@ -173,63 +179,124 @@ pub fn paint_way(
     screen: &Rc<RefCell<Screen>>,
     window: &mut Window,
 ) {
-    let (w, h) = (f32::from(area.size.width) as usize, f32::from(area.size.height) as usize);
+    let (w, h) = (f32::from(area.size.width) as usize / STEP, f32::from(area.size.height) as usize);
     if w < 8 || h < 8 {
         return;
     }
-    let start = (way.start * w as f32) as usize;
-    let levels = trail.levels(w - start.min(w - 1), TRIP);
-    let speed = (w - start) as f32 / TRIP;
-    let mut out = vec![0u8; w * h * 4];
-    let mut columns: Vec<Column> = Vec::with_capacity(w);
-    for x in 0..w {
-        columns.push(Column::at(x, start, w, h, middle, &levels, way, trail, clock));
-    }
-    let drift = clock * speed;
+    let out = draw_way(w, h, middle, way, trail, clock);
+    screen.borrow_mut().show(area, px(10.), picture(w as u32, h as u32, out), window);
+}
+
+/// A function that also exists for processors with AVX2, where it works on eight points at a time
+/// instead of four. Rust builds for the oldest x86-64 processor unless told otherwise.
+macro_rules! wide {
+    ($name:ident as $body:ident($($arg:ident: $type:ty),* $(,)?) -> $out:ty) => {
+        fn $name($($arg: $type),*) -> $out {
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                #[target_feature(enable = "avx2,fma")]
+                fn fast($($arg: $type),*) -> $out {
+                    $body($($arg),*)
+                }
+                // SAFETY: this processor has just been asked for both.
+                return unsafe { fast($($arg),*) };
+            }
+            $body($($arg),*)
+        }
+    };
+}
+
+wide!(draw_way as way_picture(w: usize, h: usize, middle: f32, way: &Way, trail: &Trail, clock: f32) -> Vec<u8>);
+wide!(draw_tube as tube_picture(
+    w: usize, h: usize, curves: &[Vec<f32>; 2], colours: [Rgb; 3], glow: &mut [f32], keep: f32,
+) -> Vec<u8>);
+
+/// `1 - exp(-x)`, close enough for light and cheap enough for every point.
+fn exposed(x: f32) -> f32 {
+    1.0 - 1.0 / (1.0 + x + 0.5 * x * x)
+}
+
+/// Rows are worked on as plain lists of numbers, which the compiler turns into work on several
+/// points at once.
+#[inline(always)]
+fn way_picture(w: usize, h: usize, middle: f32, way: &Way, trail: &Trail, clock: f32) -> Vec<u8> {
+    let start = ((way.start * w as f32).max(0.0) as usize).min(w - 1);
+    let levels = trail.levels(w - start, TRIP);
+    let drift = clock * (w - start) as f32 / TRIP;
+    let columns: Vec<Column> =
+        (0..w).map(|x| Column::at(x, start, w, h, middle, &levels, way, trail, clock)).collect();
+    let list = |of: &dyn Fn(&Column) -> f32| columns[start..].iter().map(of).collect::<Vec<f32>>();
+    let strands: [[Vec<f32>; 3]; 5] = std::array::from_fn(|k| {
+        [
+            list(&|c| c.strands[k].y),
+            list(&|c| c.strands[k].lean.powi(2) * 0.55),
+            list(&|c| c.strands[k].bright * c.power * 0.9),
+        ]
+    });
+    let colour: [Vec<f32>; 3] = std::array::from_fn(|i| list(&|c| c.colour[i]));
+    let haze = list(&|c| c.haze * 0.20);
+    let gates: Vec<(usize, [f32; 4])> = columns
+        .iter()
+        .enumerate()
+        .flat_map(|(x, c)| {
+            c.gate.map(|(beam, on)| {
+                let tint = if on { c.colour } else { [0.14, 0.13, 0.12] };
+                (x, [tint[0], tint[1], tint[2], beam])
+            })
+        })
+        .filter(|(_, light)| light[3] > 0.01)
+        .collect();
+    let dusty: Vec<(usize, f32)> =
+        columns.iter().enumerate().filter(|(_, c)| c.dust > 0.01).map(|(x, c)| (x, c.dust)).collect();
+    let mut out = vec![255u8; w * h * 4];
+    let mut sum = vec![0.0f32; w - start];
+    let mut light: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.0f32; w]);
     for (y, row) in out.chunks_exact_mut(w * 4).enumerate() {
         let (fy, up) = (y as f32, y as f32 / h as f32);
-        for (x, (to, c)) in row.chunks_exact_mut(4).zip(&columns).enumerate() {
-            // The room: a little lighter around the light.
-            let away = (fy - middle * h as f32) / h as f32;
-            let haze = c.haze / (1.0 + away * away * 26.0);
-            let mut light = blend(way.ground, c.colour, haze * 0.20);
-            let shade = 1.0 - 0.45 * up * up;
-            light = light.map(|v| v * shade);
-            if c.power > 0.0 {
-                let mut sum = 0.0;
-                for s in &c.strands {
-                    let d = (fy - s.y).abs() * s.lean;
-                    sum += s.bright / (1.0 + d * d * 0.55) + s.bright * 0.10 / (1.0 + d * 0.16);
-                }
-                let sum = sum * c.power;
-                let core = 1.0 - (-sum * 0.9).exp();
-                let white = (sum - 0.9).max(0.0) * 0.35;
-                for (v, k) in light.iter_mut().zip(c.colour) {
-                    *v += k * core + white.min(0.6);
-                }
+        let away = fy / h as f32 - middle;
+        // The room: a little lighter around the light.
+        let shade = 1.0 - 0.45 * up * up;
+        let near = 1.0 / (1.0 + away * away * 26.0);
+        sum.fill(0.0);
+        for [at, lean, bright] in &strands {
+            for (((sum, at), lean), bright) in sum.iter_mut().zip(at).zip(lean).zip(bright) {
+                let d2 = (fy - at) * (fy - at) * lean;
+                *sum += bright / (1.0 + d2) + bright * 0.10 / (1.0 + d2 * 0.012);
             }
-            if c.dust > 0.01 {
-                let spread = away * h as f32 / (h as f32 * (0.05 + 0.20 * c.dust));
-                let thick = (-spread * spread).exp() * c.dust;
-                let grain = hash((x as f32 - drift).floor() as i32, y as i32);
-                let lit = smooth(1.0 - 0.50 * thick, 1.0, grain);
-                for v in &mut light {
-                    *v += lit * (0.35 + 0.4 * thick);
-                }
+        }
+        for ((to, tint), ground) in light.iter_mut().zip(&colour).zip(way.ground) {
+            to.fill(ground * shade);
+            for (((to, sum), tint), haze) in to[start..].iter_mut().zip(&sum).zip(tint).zip(&haze) {
+                let white = ((sum - 0.8).max(0.0) * 0.38).min(0.6);
+                *to += tint * exposed(*sum) + (tint - ground) * haze * near * shade + white;
             }
-            for (gate, on) in c.gate {
-                let beam = gate * if on { 1.0 } else { 0.28 };
-                for (v, k) in light.iter_mut().zip(if on { c.colour } else { [0.5, 0.47, 0.43] }) {
-                    *v += k * beam * (0.25 + 0.9 / (1.0 + away * away * 30.0));
-                }
+        }
+        for (x, dust) in &dusty {
+            let spread = away / (0.05 + 0.20 * dust);
+            if spread.abs() > 2.2 {
+                continue;
             }
-            for (channel, v) in [light[2], light[1], light[0]].into_iter().enumerate() {
-                to[channel] = (v.clamp(0.0, 1.0) * 255.0) as u8;
+            let thick = (-spread * spread).exp() * dust;
+            let grain = hash((*x as f32 - drift).floor() as i32, y as i32);
+            let lit = smooth(1.0 - 0.50 * thick, 1.0, grain) * (0.35 + 0.4 * thick);
+            for to in &mut light {
+                to[*x] += lit;
             }
-            to[3] = 255;
+        }
+        let glow = 0.25 + 0.9 / (1.0 + away * away * 30.0);
+        for (x, [r, g, b, beam]) in &gates {
+            for (to, tint) in light.iter_mut().zip([r, g, b]) {
+                to[*x] += tint * beam * glow;
+            }
+        }
+        let [r, g, b] = &light;
+        for (((to, r), g), b) in row.as_chunks_mut::<4>().0.iter_mut().zip(r).zip(g).zip(b) {
+            to[0] = (b.clamp(0.0, 1.0) * 255.0) as u8;
+            to[1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
+            to[2] = (r.clamp(0.0, 1.0) * 255.0) as u8;
         }
     }
-    screen.borrow_mut().show(area, px(10.), picture(w as u32, h as u32, out), window);
+    out
 }
 
 struct Strand {
@@ -252,7 +319,7 @@ impl Column {
     #[expect(clippy::too_many_arguments, reason = "one call, in the loop above")]
     fn at(x: usize, start: usize, w: usize, h: usize, middle: f32, levels: &[[f32; 2]], way: &Way, trail: &Trail, clock: f32) -> Self {
         let across = x as f32 / w as f32;
-        let wide = 26.0 / w as f32;
+        let wide = 26.0 / (w * STEP) as f32;
         let passed = way.gates.map(|g| smooth(g - wide, g + wide, across));
         let mut colour = way.colours[0].unwrap_or([0.9; 3]);
         for (to, part) in way.colours[1..].iter().zip(passed) {
@@ -261,7 +328,7 @@ impl Column {
             }
         }
         let gate = std::array::from_fn(|i| {
-            let d = (across - way.gates[i]).abs() * w as f32;
+            let d = (across - way.gates[i]).abs() * (w * STEP) as f32;
             (0.7 / (1.0 + d * d * 1.4), way.colours[i + 1].is_some())
         });
         let level = if x >= start { levels.get(x - start).copied().unwrap_or_default() } else { [0.0; 2] };
@@ -270,12 +337,12 @@ impl Column {
         let floor = trail.floor[0] + (trail.floor[1] - trail.floor[0]) * part;
         let voice = smooth(floor + 0.03, floor + 0.22, heard) * heard;
         // It grows out of the mic, and ends where nobody listens.
-        let born = smooth(start as f32, start as f32 + 70.0, x as f32);
+        let born = smooth(0.0, 70.0, x as f32 * STEP as f32 - (start * STEP) as f32);
         let end = if way.apps == 0 { 1.0 - smooth(way.gates[2] - 0.05, way.gates[2] + 0.06, across) } else { 1.0 };
         let there = if way.live { born * end } else { 0.0 };
         let tall = h as f32 * (0.012 + 0.265 * voice.powf(1.2)) * there;
         let twist = if way.effects { passed[1] } else { 0.0 };
-        let fx = x as f32;
+        let fx = (x * STEP) as f32;
         let strands = std::array::from_fn(|k| {
             let n = k as f32;
             let (a, b) = (0.021 + 0.0063 * n, 0.047 + 0.0041 * n);
@@ -325,57 +392,81 @@ pub fn paint_tube(
     screen: &Rc<RefCell<Screen>>,
     window: &mut Window,
 ) {
-    let (w, h) = (f32::from(area.size.width) as usize, f32::from(area.size.height) as usize);
+    let (w, h) = (f32::from(area.size.width) as usize / STEP, f32::from(area.size.height) as usize);
     if w < 8 || h < 8 {
         return;
     }
-    let [plain, line, high] = colours;
     let screen = &mut *screen.borrow_mut();
     let keep = screen.fade(0.16);
     if screen.glow.len() != w * h {
         screen.glow = vec![0.0; w * h];
     }
-    let curve = |points: &[f32]| -> Vec<f32> {
+    // The curves follow the readings, which come less often than frames.
+    for (shown, to) in screen.curves.iter_mut().zip([before, after]) {
+        if shown.len() == to.len() {
+            for (shown, to) in shown.iter_mut().zip(to) {
+                *shown += (to - *shown) * (1.0 - keep.powf(2.6));
+            }
+        } else {
+            *shown = to.to_vec();
+        }
+    }
+    let out = draw_tube(w, h, &screen.curves, colours, &mut screen.glow, keep);
+    screen.show(area, px(5.), picture(w as u32, h as u32, out), window);
+}
+
+#[inline(always)]
+fn tube_picture(w: usize, h: usize, curves: &[Vec<f32>; 2], colours: [Rgb; 3], glow: &mut [f32], keep: f32) -> Vec<u8> {
+    let [plain, line, high] = colours;
+    let curve = |points: &Vec<f32>| -> Vec<f32> {
         if points.is_empty() {
-            return vec![-1.0; w];
+            return vec![-9.0; w];
         }
         let step = (points.len() - 1) as f32 / (w - 1) as f32;
         (0..w).map(|x| between(points, x as f32 * step).clamp(0.0, 1.0) * h as f32).collect()
     };
-    let (raw, heard) = (curve(before), curve(after));
+    let [raw, heard] = curves.each_ref().map(curve);
     let lean = |curve: &[f32], x: usize| {
-        let slope = (curve[(x + 1).min(w - 1)] - curve[x.saturating_sub(1)]) / 2.0;
-        1.0 / (1.0 + slope * slope).sqrt()
+        let slope = (curve[(x + 1).min(w - 1)] - curve[x.saturating_sub(1)]) / (2 * STEP) as f32;
+        1.0 / (1.0 + slope * slope)
     };
-    let (raw_lean, heard_lean): (Vec<f32>, Vec<f32>) =
-        (0..w).map(|x| (lean(&raw, x), lean(&heard, x))).unzip();
-    let tint: Vec<Rgb> = (0..w).map(|x| blend(line, high, smooth(0.25, 0.95, x as f32 / w as f32))).collect();
-    let mut out = vec![0u8; w * h * 4];
-    for (y, (row, glow)) in out.chunks_exact_mut(w * 4).zip(screen.glow.chunks_exact_mut(w)).enumerate() {
+    let leans: Vec<f32> = (0..w).map(|x| lean(&heard, x)).collect();
+    // Without anything taken out there is no rim to draw.
+    let rims: Vec<f32> = (0..w).map(|x| lean(&raw, x) * 0.8).collect();
+    let tints: [Vec<f32>; 3] = std::array::from_fn(|i| {
+        (0..w).map(|x| blend(line, high, smooth(0.25, 0.95, x as f32 / w as f32))[i]).collect()
+    });
+    let mut out = vec![255u8; w * h * 4];
+    let (mut lights, mut smokes) = (vec![0.0f32; w], vec![0.0f32; w]);
+    for (y, (row, glow)) in out.chunks_exact_mut(w * 4).zip(glow.chunks_exact_mut(w)).enumerate() {
         let up = (h - y) as f32;
         // Every third line is a touch darker, as on a tube.
         let scan = if y % 3 == 0 { 0.86 } else { 1.0 };
-        for x in 0..w {
-            let (top, was) = (heard[x], raw[x]);
-            let d = (up - top) * heard_lean[x];
-            let edge = 1.25 / (1.0 + d * d * 0.50) + 0.20 / (1.0 + d.abs() * 0.10);
-            let under = if up < top { 0.10 + 0.34 * (up / top.max(1.0)).powi(2) } else { 0.0 };
-            let old = &mut glow[x];
-            *old = (*old * keep).max(under * 0.8 + 0.5 / (1.0 + d * d * 0.2));
-            let light = edge.max(0.0) * 0.8 + under + *old * 0.30;
-            // What was taken out stands above the line as smoke.
-            let smoke = if up < was && up > top { 0.12 + 0.20 * (up - top) / (was - top).max(1.0) } else { 0.0 };
-            let rim = (up - was) * raw_lean[x];
-            let smoke = smoke + if was > top + 1.0 { 0.28 / (1.0 + rim * rim * 0.8) } else { 0.0 };
-            let to = &mut row[x * 4..x * 4 + 4];
-            for (channel, i) in [2, 1, 0].into_iter().enumerate() {
-                let v = 0.030 + (tint[x][i] * light + (light - 1.05).max(0.0) * 0.5 + plain[i] * smoke) * scan;
+        for (((to, old), top), lean) in lights.iter_mut().zip(glow).zip(&heard).zip(&leans) {
+            let d2 = (up - top) * (up - top) * lean;
+            let edge = 1.0 / (1.0 + d2 * 0.50) + 0.16 / (1.0 + d2 * 0.006);
+            let part = up / top.max(1.0);
+            let under = if up < *top { 0.10 + 0.34 * part * part } else { 0.0 };
+            *old = (*old * keep).max(under * 0.8 + 0.5 / (1.0 + d2 * 0.2));
+            *to = edge + under + *old * 0.30;
+        }
+        // What was taken out stands above the line as smoke.
+        for (((to, was), top), rim) in smokes.iter_mut().zip(&raw).zip(&heard).zip(&rims) {
+            let gone = was - top;
+            let within = if (up < *was) & (up > *top) { 0.12 + 0.20 * (up - top) / gone.max(1.0) } else { 0.0 };
+            let edge = if gone > 1.0 { 0.28 / (1.0 + (up - was) * (up - was) * rim) } else { 0.0 };
+            *to = within + edge;
+        }
+        for ((channel, tint), plain) in [2, 1, 0].into_iter().zip(&tints).zip(plain) {
+            let points = row.as_chunks_mut::<4>().0.iter_mut();
+            for (((to, light), smoke), tint) in points.zip(&lights).zip(&smokes).zip(tint) {
+                let white = (light - 1.05).max(0.0) * 0.5;
+                let v = 0.030 + (tint * light + white + plain * smoke) * scan;
                 to[channel] = (v.clamp(0.0, 1.0) * 255.0) as u8;
             }
-            to[3] = 255;
         }
     }
-    screen.show(area, px(5.), picture(w as u32, h as u32, out), window);
+    out
 }
 
 #[cfg(test)]
@@ -413,5 +504,46 @@ mod tests {
         for (i, p) in points.iter().enumerate() {
             assert!((between(&points, i as f32) - p).abs() < 1e-6);
         }
+    }
+
+    /// Run in release with `--ignored --nocapture` to see what a frame costs.
+    #[test]
+    #[ignore = "measures, and checks nothing"]
+    fn cost_of_a_frame() {
+        let mut trail = Trail::new();
+        let now = Instant::now();
+        for i in 0..160u64 {
+            let loud = 0.5 + 0.4 * (i as f32 * 0.7).sin();
+            trail.points.push_back((now - Duration::from_millis(50 * i), [loud, loud]));
+        }
+        trail.floor = [0.4, 0.1];
+        let way = Way {
+            start: 0.28,
+            gates: [0.4, 0.6, 0.8],
+            colours: [Some([1.0; 3]); 4],
+            effects: true,
+            apps: 1,
+            live: true,
+            ground: [0.07; 3],
+        };
+        let curves = [vec![0.5; 96], vec![0.4; 96]];
+        let mut glow = vec![0.0; 1160 / STEP * 226];
+        // Time on the processor, so that other work on the computer does not count.
+        let spent = || {
+            let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+            stat.split(' ').next().unwrap().parse::<u64>().unwrap()
+        };
+        let timed = |name: &str, run: &mut dyn FnMut()| {
+            let best = (0..60)
+                .map(|_| {
+                    let from = spent();
+                    run();
+                    spent() - from
+                })
+                .min();
+            println!("{name}: {:.2} ms", best.unwrap() as f32 / 1e6);
+        };
+        timed("way", &mut || drop(std::hint::black_box(draw_way(1240 / STEP, 304, 0.415, &way, &trail, 3.0))));
+        timed("tube", &mut || drop(std::hint::black_box(draw_tube(1160 / STEP, 226, &curves, [[0.5; 3]; 3], &mut glow, 0.9))));
     }
 }

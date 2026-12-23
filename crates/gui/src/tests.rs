@@ -18,7 +18,7 @@ use xdm100_core::{
     protocol::{Effect, Firmware},
     recording::RecordingEntry,
     settings::{Param, Settings},
-    studio::Studio,
+    studio::{Finding, Grade, Studio, Tune, TuneReport, TuneStep},
 };
 
 struct Sent {
@@ -459,6 +459,35 @@ fn a_muted_mic_is_said_where_it_matters(cx: &mut TestAppContext) {
     cx.run_until_parked();
     click(cx, "unmute-here");
     assert_eq!(requests(&sent), vec![Request::Mute(false)]);
+}
+
+#[gpui::test]
+fn the_voice_set_up_listens_reports_and_goes_back(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    let show = |cx: &mut VisualTestContext, tune: Option<Tune>| {
+        app.update(cx, |app, cx| {
+            let state = State { tune, ..app.state.clone() };
+            app.receive(Update::Service(Event::State(state)), cx);
+        });
+        cx.run_until_parked();
+    };
+    let steps = |sent: &Sent| -> Vec<TuneStep> {
+        sent.service.try_iter().filter_map(|r| if let Request::Tune(step) = r { Some(step) } else { None }).collect()
+    };
+    click(cx, "tune");
+    assert_eq!(steps(&sent), [TuneStep::Start]);
+    show(cx, Some(Tune::Speak { heard: 0.3 }));
+    assert!(cx.debug_bounds("mic-check").is_none(), "one listener at a time");
+    click(cx, "tune-stop");
+    assert_eq!(steps(&sent), [TuneStep::Close]);
+    let finding = Finding { grade: Grade::Poor, what: "Echo".into(), heard: "A lot.".into(), advice: "Closer.".into() };
+    show(cx, Some(Tune::Done(TuneReport { findings: vec![finding], can_undo: true })));
+    click(cx, "tune-undo");
+    click(cx, "tune-keep");
+    assert_eq!(steps(&sent), [TuneStep::Undo, TuneStep::Close]);
+    show(cx, Some(Tune::Failed("No voice heard.".into())));
+    click(cx, "tune-again");
+    assert_eq!(steps(&sent), [TuneStep::Start]);
 }
 
 #[gpui::test]

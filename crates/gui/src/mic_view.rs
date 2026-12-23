@@ -7,7 +7,7 @@ use crate::{
         on_rack, panel, plate, tip, title, toggle,
     },
     hero,
-    theme,
+    theme, tune_view,
     voice::{Pedal, ROOMS},
     workers::{GainRequest, LISTEN},
 };
@@ -38,12 +38,16 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                  hear them through the mixer's microphones.",
             )
         })
-        .child(presets(app, window, cx))
-        .child(match stage {
-            Stage::Mic => modules(app, xdm, cx),
-            Stage::Studio => crate::studio_view::render(app, cx),
-            Stage::Effects => pedals(app, cx),
-            Stage::Apps => listeners(app, cx),
+        .map(|page| {
+            if xdm && let Some(tune) = &app.state.tune {
+                return page.child(tune_view::render(app, tune, cx));
+            }
+            page.child(presets(app, window, cx)).child(match stage {
+                Stage::Mic => modules(app, xdm, cx),
+                Stage::Studio => crate::studio_view::render(app, cx),
+                Stage::Effects => pedals(app, cx),
+                Stage::Apps => listeners(app, cx),
+            })
         })
 }
 

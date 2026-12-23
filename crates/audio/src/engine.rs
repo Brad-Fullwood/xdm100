@@ -1,6 +1,7 @@
 //! Deterministic, pure-Rust multi-bus UNIFY mixing engine.
 use crate::{
     check::MicCheck,
+    tune::Listener,
     dsp::{ChannelDsp, SAMPLE_RATE, db_to_lin},
     pads::PadEngine,
     recorder::Recorder,
@@ -33,6 +34,8 @@ pub struct MixEngine {
     pub recorder: Recorder,
     /// Set while the mic check is on.
     pub check: Option<MicCheck>,
+    /// Set while the voice set-up listens.
+    pub tune: Option<Listener>,
     dsp: HashMap<Source, ChannelDsp>,
     voice_fx: HashMap<Source, VoiceFxProcessor>,
 }
@@ -54,6 +57,7 @@ impl MixEngine {
             pads: PadEngine::new(),
             recorder: Recorder::new(),
             check: None,
+            tune: None,
             dsp: HashMap::new(),
             voice_fx: HashMap::new(),
         }
@@ -85,6 +89,11 @@ impl MixEngine {
     pub fn process(&mut self, n_frames: usize, inputs: &HashMap<Source, Vec<[f32; 2]>>) -> MixOutputs {
         let mut meters = Meters::default();
         let any_listen = self.mixer.channels.iter().any(|c| c.listen);
+
+        // The voice set-up needs the sound before any fader.
+        if let (Some(tune), Some(sound)) = (&mut self.tune, inputs.get(&Source::Xdm100)) {
+            tune.hear(sound);
+        }
 
         // 1. Measure raw host mic peak for auto-ducking.
         let host_peak = inputs

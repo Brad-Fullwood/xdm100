@@ -18,7 +18,7 @@ use std::{
 use xdm100_core::{apps::STUDIO_NODE, mixer::Voice, studio::Studio};
 
 /// Streams of this app that must hear the plain mic are in this group.
-pub const LINK_GROUP: &str = "xdm100.unify";
+pub use xdm100_core::gain::LINK_GROUP;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FilterSound {

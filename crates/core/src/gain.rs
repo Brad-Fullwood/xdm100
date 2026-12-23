@@ -8,10 +8,12 @@ use std::{
 };
 
 pub const MAX_DB: f32 = 36.0;
+/// The link group of every stream that belongs to this app.
+pub const LINK_GROUP: &str = "xdm100.unify";
 pub const NODE: &str = "alsa_input.usb-R__DE_R__DE_XDM-100_";
 const RATE: usize = 48_000;
 /// Loudest speech peaks end up here, which leaves room for a raised voice.
-const TARGET_PEAK_DB: f32 = -9.0;
+pub const TARGET_PEAK_DB: f32 = -9.0;
 
 pub struct Source {
     id: u64,
@@ -85,6 +87,10 @@ pub fn assist(source: &Source, listen: Duration) -> Result<f32> {
             "--raw",
             "--target",
             &source.name,
+            // WirePlumber gives the plain mic to the app's own link group, and studio sound to
+            // everything else.
+            "-P",
+            &format!("node.link-group={LINK_GROUP}"),
             "--channels",
             "1",
             "--rate",

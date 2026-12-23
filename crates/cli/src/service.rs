@@ -1,4 +1,6 @@
 //! One daemon owns the XDM-100 HID interface, PipeWire virtual mixer, SMART Pads and recorder.
+mod tune;
+
 use anyhow::{Context, Result, bail, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
@@ -81,6 +83,9 @@ struct Service {
     apps_wanted: Arc<AtomicBool>,
     /// A client shows the spectrum.
     watching: bool,
+    setup: tune::Setup,
+    tuned_tx: Sender<tune::Tuned>,
+    tuned_rx: Receiver<tune::Tuned>,
 }
 
 pub fn run() -> Result<()> {
@@ -106,6 +111,7 @@ pub fn run() -> Result<()> {
     };
     let (export_tx, export_rx) = channel();
     let (apps_tx, apps_rx) = channel();
+    let (tuned_tx, tuned_rx) = channel();
     let apps_wanted = Arc::new(AtomicBool::new(false));
     {
         let wanted = Arc::clone(&apps_wanted);
@@ -151,6 +157,9 @@ pub fn run() -> Result<()> {
         apps_rx,
         apps_wanted,
         watching: false,
+        setup: tune::Setup::default(),
+        tuned_tx,
+        tuned_rx,
     };
 
     let mut next_slow = Instant::now();
@@ -173,6 +182,10 @@ pub fn run() -> Result<()> {
             {
                 audio.mic_check(false);
             }
+        }
+        // The window that asked for the voice set-up shows the meters too.
+        if service.follow_tune(metering) {
+            service.broadcast(&Event::State(service.state.clone()), |_| true);
         }
         let watching = service.peers.iter().any(|p| p.spectrum);
         if watching != service.watching {
@@ -624,7 +637,7 @@ impl Service {
                     self.request_error = Some(format!("{e:#}"));
                 }
             }
-            Request::Tune(_) => {}
+            Request::Tune(step) => self.tune(step),
             // Calls
             Request::SetCalls(_) | Request::CallNotes(_) | Request::ListCalls | Request::ClearCalls => {}
             // Speech to text

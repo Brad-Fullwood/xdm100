@@ -2,7 +2,7 @@
 //! sinks and sources ONLY while the mixer is enabled, leaving the raw XDM-100 untouched.
 //! With the mixer off, the mic captures and the Monitor playback stream open only while something
 //! needs them, and close after `DEMAND_HOLD` of quiet.
-use crate::{check::MicCheck, dsp::SAMPLE_RATE, engine::MixEngine, filter::{FilterSound, LINK_GROUP, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring};
+use crate::{check::MicCheck, dsp::SAMPLE_RATE, engine::MixEngine, filter::{FilterSound, LINK_GROUP, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring, tune::{Heard, Listener}};
 use anyhow::{Context, Result};
 use pipewire::{
     self as pw,
@@ -32,7 +32,7 @@ use xdm100_core::{
     protocol::Firmware,
     recording::RecorderState,
     settings::Sound,
-    studio::Studio,
+    studio::{Studio, Tune},
 };
 
 const BLOCK_FRAMES: usize = 256;
@@ -52,6 +52,10 @@ pub struct AudioSnapshot {
     pub actions: ActiveActions,
     pub recorder: RecorderState,
     pub check: Option<CheckState>,
+    /// Where the voice set-up is while it listens.
+    pub tune: Option<Tune>,
+    /// What it heard, when it has finished.
+    pub heard: Option<Arc<Heard>>,
     /// Changes when a recording's loudness and peaks are saved. See `recorder::analysis_generation`.
     pub analysis_generation: u64,
     /// What went wrong with a request.
@@ -83,6 +87,7 @@ enum EngineCmd {
     SeekRecording(f64),
     MicCheck(bool),
     MicCheckReplay,
+    Tune(bool),
     Shutdown,
 }
 
@@ -133,6 +138,12 @@ impl AudioHandle {
 
     pub fn mic_check(&self, on: bool) {
         let _ = self.tx.send(EngineCmd::MicCheck(on));
+    }
+
+    /// Listen for the voice set-up, or stop.
+    pub fn tune(&self, on: bool) {
+        self.snapshot.lock().unwrap().heard = None;
+        let _ = self.tx.send(EngineCmd::Tune(on));
     }
 
     pub fn mic_check_replay(&self) {
@@ -834,6 +845,7 @@ fn run_pipewire_loop(
                         st.engine.check = on.then(MicCheck::default);
                     }
                 }
+                EngineCmd::Tune(on) => st.engine.tune = on.then(Listener::default),
                 EngineCmd::MicCheckReplay => {
                     if let Some(check) = &mut st.engine.check {
                         check.replay();
@@ -859,6 +871,7 @@ fn run_pipewire_loop(
             snap.actions = st.engine.active_actions();
             snap.recorder = st.engine.recorder.state();
             snap.check = st.engine.check.as_ref().map(MicCheck::state);
+            snap.tune = st.engine.tune.as_ref().map(Listener::state);
             if err.is_some() {
                 snap.error = err;
             }
@@ -877,7 +890,7 @@ fn run_pipewire_loop(
             let now = Instant::now();
             let sound = FilterSound { studio: st.engine.studio.clone(), voice: st.engine.voice() };
             let engine = &st.engine;
-            let checks = engine.check.is_some();
+            let checks = engine.check.is_some() || engine.tune.is_some();
             let pads = !engine.mixer.enabled && engine.pads.is_busy();
             let records = !engine.mixer.enabled && engine.recorder.is_recording();
             let plays = engine.recorder.is_auditioning();
@@ -925,6 +938,11 @@ fn run_pipewire_loop(
                 snap.actions = st.engine.active_actions();
                 snap.recorder = st.engine.recorder.state();
                 snap.check = st.engine.check.as_ref().map(MicCheck::state);
+                snap.tune = st.engine.tune.as_ref().map(Listener::state);
+                if let Some(heard) = st.engine.tune.as_mut().and_then(Listener::finished) {
+                    snap.heard = Some(Arc::new(heard));
+                    st.engine.tune = None;
+                }
             }
         }
     });
