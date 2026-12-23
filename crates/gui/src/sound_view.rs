@@ -2,7 +2,7 @@
 //! them. Under it the mic, the editor of the open step, and the saved sounds.
 use crate::{
     app::{InputField, MicApp},
-    controls::{Look, blocked, button, choices, icon, menu, note, on_rack, panel, tip, title, toggle},
+    controls::{Look, blocked, button, choices, format as shown, icon, menu, note, on_rack, panel, tip, title, toggle},
     editors,
     header,
     hero::{self, Layer},
@@ -13,7 +13,7 @@ use crate::{
 };
 use gpui::{
     Context, Div, Hsla, Role, SharedString, Stateful, Styled, Toggled, Window, canvas, div, linear_color_stop,
-    linear_gradient, prelude::*, px, relative,
+    linear_gradient, prelude::*, px,
 };
 use xdm100_core::{
     mixer::Source,
@@ -136,8 +136,30 @@ impl Step {
         });
     }
 
+    /// What it is set to in a sound, or nothing when it is off.
+    fn set_to(self, whole: &crate::app::Whole) -> Option<String> {
+        let (sound, studio) = (&whole.sound, &whole.studio);
+        let dial = |p: Param| shown(&p.spec(), sound.get(p));
+        let amount = |on: bool, amount: f64| (studio.on && on).then(|| format!("{amount:.0}%"));
+        if let Some(effect) = self.effect() {
+            return sound.enabled.contains(&effect).then(|| match self {
+                Self::Gate => format!("Closes under {}", dial(Param::GateThreshold)),
+                Self::Compressor => format!("{} over {}", dial(Param::CompressorRatio), dial(Param::CompressorThreshold)),
+                Self::Exciter => format!("{} from {}", dial(Param::ExciterMix), dial(Param::ExciterTune)),
+                _ => format!("{} under {}", dial(Param::BigBottomDrive), dial(Param::BigBottomTune)),
+            });
+        }
+        match self {
+            Self::Clean => amount(studio.clean.on, studio.clean.amount),
+            Self::Deess => amount(studio.deess.on, studio.deess.amount),
+            Self::Steady => amount(studio.steady.on, studio.steady.amount),
+            Self::Equaliser => (studio.on && studio.eq.on).then(|| curve_in_words(&studio.eq)),
+            _ => None,
+        }
+    }
+
     /// What it does to the voice at this moment, and the same as a bar from 0 to 1.
-    fn now(self, app: &MicApp) -> (String, f32) {
+    pub fn now(self, app: &MicApp) -> (String, f32) {
         let n = &app.needles;
         let past = app.history.borrow();
         let ours = app.sound_of == Source::Xdm100;
@@ -162,12 +184,8 @@ impl Step {
             Self::Clean => cut(most(|r| r.clean, n.clean)),
             Self::Deess => cut(most(|r| r.deess, n.deess)),
             Self::Equaliser => {
-                let bands = app.studio.eq.bands.iter().filter(|b| b.on);
-                let most = bands.map(|b| b.gain).max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
-                match most {
-                    m if m.abs() < 0.5 => ("Flat".into(), 0.0),
-                    m => (format!("{} {:.0} dB", if m > 0.0 { "Lifts" } else { "Dips" }, m.abs()), m.abs() as f32 / 12.0),
-                }
+                let most = app.studio.eq.bands.iter().filter(|b| b.on).map(|b| b.gain.abs()).fold(0.0, f64::max);
+                (curve_in_words(&app.studio.eq), most as f32 / 12.0)
             }
             Self::Steady => match most(|r| r.steady, n.steady) {
                 db if db.abs() < 0.5 => ("Level".into(), 0.0),
@@ -191,21 +209,31 @@ impl Step {
     }
 }
 
+/// The most that the points lift and dip.
+fn curve_in_words(eq: &xdm100_core::studio::Eq) -> String {
+    let gains = || eq.bands.iter().filter(|b| b.on).map(|b| b.gain);
+    let (up, down) = (gains().fold(0.0, f64::max), gains().fold(0.0, f64::min));
+    match (up >= 0.5, down <= -0.5) {
+        (true, true) => format!("+{up:.0} and {down:.0} dB"),
+        (true, _) => format!("Up to +{up:.0} dB"),
+        (_, true) => format!("Down to {down:.0} dB"),
+        _ => "Flat".into(),
+    }
+}
+
 /// From this height there is room for the live voice under the editor.
 const TALL: f32 = 1240.0;
-const VOICE: f32 = 300.0;
-/// The lists and dials beside the editor need no more than this, so the live voice takes the rest.
-const EDITOR: f32 = 690.0;
 
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let size = window.viewport_size();
-    let (small, tall) = (header::narrow(window), f32::from(size.height) >= TALL);
+    let small = header::narrow(window);
     let gap = px(if small { 10. } else { 16. });
     let xdm = app.sound_of == Source::Xdm100;
-    let below = tall && !small && app.step != Step::Out;
+    let wide = f32::from(size.width) > 1700.0;
+    let below = voice_below(window);
     let tune = app.state.tune.as_ref().filter(|_| xdm);
     let editor = match tune {
-        Some(tune) => tune_view::render(app, tune, small, f32::from(size.width) > 1700.0, cx),
+        Some(tune) => tune_view::render(app, tune, small, wide, cx),
         None => editors::render(app, window, cx),
     };
     let low = !small && header::low(window);
@@ -220,27 +248,21 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .child(editor)
             .child(asleep(div().flex().gap(gap).child(mic.flex_1().min_w_0()).children(phones.map(|p| p.flex_1().min_w_0().justify_center())), waits))
             .child(asleep(panel().child(sounds(app, true, window, cx)), waits))
-            .child(panel().child(mic_view::hearers(app, true, cx)))
     } else {
-        let left = asleep(div().flex().flex_col().flex_none().gap(gap).child(mic.flex_none()).children(phones.map(Styled::flex_none)), waits);
+        // The mic with its level takes what the headphones leave.
+        let left = asleep(
+            div().flex().flex_col().flex_none().w(px(if header::huge(window) { 380. } else if header::tight(window) { 284. } else { 304. })).gap(gap).child(mic.flex_1()).children(phones.map(Styled::flex_none)),
+            waits,
+        );
+        // A set height, so that a list in it scrolls and does not push the rest out of the window.
         div()
             .flex()
             .gap(gap)
-            .flex_grow_1()
-            .flex_shrink_0()
-            .min_h(px(540.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .gap(gap)
-                    .w(px(304.))
-                    .child(left)
-                    .child(panel().flex_1().min_h(px(120.)).child(mic_view::hearers(app, false, cx))),
-            )
-            .child(editor.flex_1().min_w_0())
-            .child(asleep(panel().flex_none().w(px(320.)).child(sounds(app, false, window, cx)), waits))
+            .flex_none()
+            .h(px(row_height(window, below)))
+            .child(left)
+            .child(div().flex().flex_col().flex_1().min_w_0().child(editor.flex_1().min_h_0()))
+            .child(asleep(panel().flex_none().w(px(if header::huge(window) { 420. } else if header::tight(window) { 284. } else { 320. })).child(sounds(app, false, window, cx)), waits))
     };
     let mut page = div().flex().flex_col().gap(gap);
     if small && !setting_up(app) {
@@ -251,12 +273,28 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .flex_col()
         .gap(gap)
         .child(chain(app, xdm, window, cx))
-        .child(page.child(columns).flex_none().map(|s| match (small, below) {
-            (true, _) => s,
-            (_, true) => s.h(px(EDITOR.min(f32::from(size.height) - 380.0 - VOICE))),
-            _ => s.flex_grow_1(),
-        }))
-        .when(below, |s| s.child(editors::voice(app).flex_1().min_h(px(VOICE))))
+        .child(page.child(columns).flex_none())
+        .when(below, |s| s.child(editors::voice(app).flex_none().h(px(voice_height(window)))))
+}
+
+/// What the strip, the steps and the space around them leave of the window.
+fn page_height(window: &Window) -> f32 {
+    f32::from(window.viewport_size().height) - if header::low(window) { 306.0 } else if header::huge(window) { 414.0 } else { 350.0 }
+}
+
+fn voice_height(window: &Window) -> f32 {
+    (page_height(window) * 0.38).clamp(300.0, 520.0)
+}
+
+/// The height of the mic, the editor and the sounds beside each other.
+pub fn row_height(window: &Window, voice_below: bool) -> f32 {
+    (page_height(window) - if voice_below { voice_height(window) + 16.0 } else { 0.0 }).max(500.0)
+}
+
+/// Whether the live voice stands under the open step.
+pub fn voice_below(window: &Window) -> bool {
+    let size = window.viewport_size();
+    f32::from(size.height) >= TALL && !header::narrow(window)
 }
 
 /// Whether the voice set-up listens now. It runs a mic check of its own, so no other may show.
@@ -283,16 +321,17 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
     let small = header::narrow(window);
     let whole = f32::from(window.viewport_size().width) - header::rail_width(window) - if small { 20. } else { 32. };
     let low = header::low(window);
-    let (mic, aside) = (if low { 222.0 } else { 270.0 }, 14.0);
+    let huge = header::huge(window);
+    let (mic, aside) = (if low { 224.0 } else if huge { 350.0 } else { 270.0 }, 8.0);
     let (left, right) = if small { (10.0, 10.0) } else { (mic - aside, 14.0) };
     // Steps stand close together, and apart from those that run somewhere else.
     let (close, apart) = if small { (4.0, 10.0) } else { (6.0, 18.0) };
     let wide = (whole - left - right - 2.0 * apart - 7.0 * close) / 10.0;
-    let light_at = if small { 60.0 } else if low { 63.0 } else { 80.0 };
-    let tall = if small { 164.0 } else if low { 196.0 } else { 240.0 };
+    let light_at = if small { 60.0 } else if low { 63.0 } else if huge { 110.0 } else { 80.0 };
+    let tall = if small { 164.0 } else if low { 196.0 } else if huge { 304.0 } else { 240.0 };
     let there = app.state.mic.is_some();
     let muted = app.muted();
-    let start = if small { 0.0 } else { (mic * 0.915 - aside) / whole };
+    let start = if small { 0.0 } else { (mic * hero::TAIL.0 - aside) / whole };
     let place = |i: usize| {
         let group = place_of(i) as f32;
         (left + wide * (i as f32 + 0.5) + close * (i as f32 - group) + apart * group) / whole
@@ -316,7 +355,7 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
     let (trail, screen, clock) = (app.trail.clone(), app.way.clone(), app.clock());
     let loud = if there && !muted { app.trail.borrow().now() } else { 0.0 };
     let ring = if muted { theme::red() } else { theme::live() };
-    let mic_height = mic * 533.0 / 640.0;
+    let mic_height = mic * hero::TALL;
     let shown = |kind, colour, strength: f32| hero::shown(kind, colour, mic, window).opacity(strength);
     let mut master = || {
         toggle(
@@ -349,7 +388,7 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
     let heads = [
         words("Inside the mic"),
         if xdm && !small && !app.studio.on { master() } else { words("On this computer") },
-        words(if small { "Then" } else { "Before the apps" }),
+        words("Going out"),
     ];
     // A bracket over the steps that run in one place.
     let mut steps = div().flex().gap(px(apart));
@@ -359,7 +398,7 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
             .into_iter()
             .enumerate()
             .filter(|(i, _)| place_of(*i) == group)
-            .map(|(_, step)| if small { chip(app, step, xdm, cx) } else { tile(app, step, xdm, cx) })
+            .map(|(_, step)| if small { chip(app, step, xdm, cx) } else { tile(app, step, xdm, header::tight(window), cx) })
             .collect();
         let count = mine.len() as f32;
         steps = steps.child(
@@ -401,12 +440,12 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
                 div()
                     .absolute()
                     .left(px(-aside))
-                    .top(px(light_at - mic_height * 0.412))
+                    .top(px(light_at - mic_height * hero::TAIL.1))
                     .w(px(mic))
                     .h(px(mic_height))
                     .when(!there, |s| s.opacity(0.4))
                     .child(shown(Layer::Body, theme::text(), 1.0))
-                    .child(shown(Layer::Voice, theme::glow(), (loud * 1.15).min(1.0)))
+                    .child(shown(Layer::Voice, theme::hot(), (loud * 1.15).min(1.0)))
                     .when(there, |s| s.child(shown(Layer::Ring, ring, 0.75 + 0.25 * loud))),
             )
         })
@@ -424,23 +463,23 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
                     .when(!small, |s| s.child(note("Your sound comes back by itself. Changes you make now are used then."))),
             )
         })
-        .child(div().absolute().left(px(left)).right(px(right)).top(px(10.)).child(tools(app, xdm, small, cx)))
+        .child(div().absolute().left(px(left)).right(px(right)).top(px(10.)).child(tools(app, xdm, small, header::tight(window), cx)))
         .child(div().absolute().left(px(left)).right(px(right)).bottom(px(if small { 10. } else { 12. })).child(steps))
 }
 
 /// What helps to judge the sound: hear it, let it be set, compare it, take a change back.
-fn tools(app: &MicApp, xdm: bool, small: bool, cx: &mut Context<MicApp>) -> Div {
+fn tools(app: &MicApp, xdm: bool, small: bool, tight: bool, cx: &mut Context<MicApp>) -> Div {
     let there = app.connected && app.state.mic.is_some();
     let checking = app.state.check.is_some();
     let busy = checking || app.state.tune.is_some();
-    let row = div().flex().items_start().gap_2().children(mic_view::which_mic(app, cx));
+    let row = div().flex().map(|s| if checking { s.items_start() } else { s.items_center() }).gap_2().children(mic_view::which_mic(app, cx));
     if !xdm {
         return row.child(note("This mic has no steps of its own, so the first four run in the mixer."));
     }
-    let row = if !there {
-        row.child(blocked("mic-check", "Hear yourself back", "The mic is not connected"))
-    } else if app.muted() && !checking {
-        row.child(blocked("mic-check", "Unmute to hear yourself back", "You are muted, so there is nothing to play back"))
+    // What needs a voice waits in the same way without a mic and while muted.
+    let silent = if !there { Some("The mic is not connected") } else { app.muted().then_some("You are muted, so there is nothing to hear") };
+    let row = if let Some(why) = silent.filter(|_| !checking) {
+        row.child(blocked("mic-check", "Hear yourself back", why)).child(blocked("tune", "Set up my voice", why))
     } else if !small && checking && !setting_up(app) {
         // Over the light, so that nothing under it moves when a check starts.
         row.children(hero::mic_check(app, false, cx).map(|c| c.flex_1().min_w_0()))
@@ -459,13 +498,13 @@ fn tools(app: &MicApp, xdm: bool, small: bool, cx: &mut Context<MicApp>) -> Div 
         )))
     };
     row.when(small || !checking, |s| s.child(div().flex_1()))
-        .when(there && !busy, |s| s.child(compare(app, small, cx)))
+        .when(!busy && (silent.is_none() || app.kept.is_some()), |s| s.child(compare(app, small, tight, cx)))
         .child(turn_back("undo", false, app.going_back(false), cx))
         .child(turn_back("redo", true, app.going_back(true), cx))
 }
 
 /// Your sound against the plain mic, or against another saved sound.
-fn compare(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
+fn compare(app: &MicApp, small: bool, tight: bool, cx: &mut Context<MicApp>) -> Div {
     let other = app.kept.is_some();
     let against = app.against.clone().filter(|name| app.saved(name).is_some());
     let name = against.clone().unwrap_or_else(|| "Plain mic".into());
@@ -473,11 +512,20 @@ fn compare(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     let items = std::iter::once(("Plain mic".into(), against.is_none()))
         .chain(names.iter().map(|n| (n.clone().into(), against.as_ref() == Some(n))))
         .collect();
+    // What is chosen here is what goes out, so it says to whom.
+    let to = match app.hearing().as_slice() {
+        [] => "Going out:".to_owned(),
+        [one] => format!("{one} hears:"),
+        more => format!("{} apps hear:", more.len()),
+    };
     div()
         .flex()
         .flex_none()
         .items_center()
         .gap_1()
+        .when(!tight, |s| {
+            s.child(div().px(px(6.)).rounded_sm().bg(theme::well().opacity(0.72)).text_size(px(14.)).whitespace_nowrap().child(to))
+        })
         .child(
             choices(
                 "compare",
@@ -568,21 +616,34 @@ fn opens(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> State
         })
 }
 
-/// How much the step does now.
+/// How much the step does now, as the lamps of a meter. A plain bar looks like something to drag.
 fn gauge(app: &MicApp, step: Step, part: f32) -> Div {
-    div().h(px(5.)).rounded_full().bg(theme::well()).child(
-        div()
-            .h_full()
-            .rounded_full()
-            .w(relative(part.clamp(0.0, 1.0)))
-            .bg(if is_lit(app, step) { theme::text() } else { step.colour() }),
-    )
+    const LAMPS: usize = 8;
+    let lit = (part.clamp(0.0, 1.0) * LAMPS as f32).ceil() as usize;
+    let on = is_lit(app, step);
+    let (full, empty) = if on { (theme::ink(), theme::ink().opacity(0.2)) } else { (step.colour(), theme::text().opacity(0.13)) };
+    div().flex().gap(px(2.)).children((0..LAMPS).map(|i| {
+        div().flex_1().h(px(7.)).rounded(px(1.5)).bg(if i < lit { full } else { empty })
+    }))
+}
+
+/// Its name and what it does, for where a long word would be cut off.
+fn briefly(step: Step, now: &str) -> (&'static str, String) {
+    let name = match step {
+        Step::Compressor => "Comp.",
+        Step::BigBottom => "Bottom",
+        Step::Equaliser => "EQ",
+        _ => step.name(),
+    };
+    // An app's name stands alone.
+    (name, now.trim_end_matches(" hears").replace("Cuts nothing", "Cuts 0 dB").replace(" and ", "/"))
 }
 
 /// One step: its name, what it does now, and its switch.
-fn tile(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+fn tile(app: &MicApp, step: Step, xdm: bool, tight: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let (open, on) = (is_open(app, step), step.is_on(app));
     let (now, bar) = step.now(app);
+    let (name, now) = if tight { briefly(step, &now) } else { (step.name(), now.to_string()) };
     let quiet = !on && !open;
     let flips = !matches!(step, Step::Effects | Step::Out) && (xdm || step.effect().is_some());
     opens(app, step, xdm, cx)
@@ -593,7 +654,7 @@ fn tile(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Statef
         .pb(px(if open { 5. } else { 6. }))
         .child(
             div()
-                .child(title(step.name(), 18.).truncate().when(quiet, |s| s.text_color(theme::dim())))
+                .child(title(name, 18.).truncate().when(quiet, |s| s.text_color(theme::dim())))
                 .child(
                     div()
                         .text_size(px(13.5))
@@ -604,7 +665,9 @@ fn tile(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Statef
                 ),
         )
         .child(
-            div().flex().items_center().gap_2().h(px(24.)).child(gauge(app, step, bar).flex_1()).when(flips, |s| {
+            div().flex().items_center().gap_2().justify_end().h(px(24.))
+                // Beside a switch it needs more room than a narrow tile has.
+                .when(!(tight && flips), |s| s.child(gauge(app, step, bar).flex_1())).when(flips, |s| {
                 s.child(
                     toggle(step.id(), "", on, on_rack(theme::live()), cx, move |app, cx| step.flip(app, cx))
                         .tooltip(tip(format!("{} {}", step.name(), if on { "off" } else { "on" }))),
@@ -623,7 +686,7 @@ fn chip(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Statef
         .pt(px(if is_open(app, step) { 3. } else { 4. }))
         .pb(px(if is_open(app, step) { 5. } else { 6. }))
         .tooltip(tip(format!("{}: {}", step.name(), now.to_lowercase())))
-        .child(title(if step == Step::Compressor { "Compress" } else { step.name() }, if step.name().len() > 9 { 12.5 } else { 14. }).text_center().truncate().when(quiet, |s| s.text_color(theme::dim())))
+        .child(title(briefly(step, "").0, 14.).text_center().truncate().when(quiet, |s| s.text_color(theme::dim())))
         .child(
             div()
                 .text_size(px(11.5))
@@ -631,8 +694,7 @@ fn chip(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Statef
                 .text_center()
                 .truncate()
                 .when(quiet, |s| s.text_color(theme::dim()))
-                // An app's name alone, as there is no room for more.
-                .child(now.trim_end_matches(" hears").replace("Cuts nothing", "Cuts 0 dB")),
+                .child(briefly(step, &now).1),
         )
         .child(gauge(app, step, bar))
 }
@@ -642,11 +704,11 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
     let xdm = app.sound_of == Source::Xdm100;
     let (base, changed) = app.sound_name();
     let list = div().id("sounds").flex().flex_col().gap(px(6.));
-    let mut list = if small { list } else { list.flex_1().min_h_0().overflow_y_scroll() };
+    let mut list = if small { list } else { list.flex_shrink_1().min_h(px(130.)).overflow_y_scroll() };
     for name in app.sound_names() {
         let own = app.presets.contains_key(&name);
         let on = if xdm { base == name } else { app.presets.get(&name).is_some_and(|p| p.sound == *app.sound()) };
-        list = list.child(sound_row(app, name, own, on, changed && xdm, window, cx));
+        list = list.child(sound_row(app, name, own, on, changed && xdm, !small && header::low(window), window, cx));
     }
     div()
         .flex()
@@ -684,6 +746,80 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
             )
         })
         .child(list)
+        .when(xdm && !small, |s| s.child(inside(app, &base, cx)))
+}
+
+/// Every step of the sound in use and what it is set to. A lamp marks what is not as it was saved.
+fn inside(app: &MicApp, name: &str, cx: &mut Context<MicApp>) -> Div {
+    let now = app.kept.clone().unwrap_or_else(|| app.whole());
+    let saved = app.saved(name);
+    let rows = Step::ALL[..8].iter().map(|step| {
+        let (step, set) = (*step, step.set_to(&now));
+        let was = saved.as_ref().map(|w| step.set_to(w)).filter(|was| *was != set);
+        let words = match &was {
+            Some(was) => format!("Saved as: {}", was.as_deref().unwrap_or("off").to_lowercase()),
+            None => format!("Open the {}", step.name()),
+        };
+        div()
+            .id(SharedString::from(format!("inside-{}", step.id())))
+            .debug_selector(move || format!("inside-{}", step.id()))
+            .role(Role::Button)
+            .aria_label(step.name())
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_1()
+            .min_h(px(24.))
+            .max_h(px(36.))
+            .px(px(8.))
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::raised()))
+            .tooltip(tip(words))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.step = step;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(7.))
+                    .h(px(13.))
+                    .rounded(px(2.))
+                    .border_1()
+                    .border_color(theme::text().opacity(if set.is_some() { 0.6 } else { 0.28 }))
+                    .when(set.is_some(), |s| s.bg(step.colour())),
+            )
+            .child(title(step.name(), 16.).flex_1().when(set.is_none(), |s| s.text_color(theme::dim())))
+            .when(was.is_some(), |s| s.child(div().size(px(7.)).rounded_full().bg(theme::amber())))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .whitespace_nowrap()
+                    .text_color(if was.is_some() { theme::amber() } else if set.is_some() { theme::text() } else { theme::dim() })
+                    .child(set.unwrap_or_else(|| "Off".into())),
+            )
+    });
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(224.))
+        .pt(px(10.))
+        .border_t_1()
+        .border_color(theme::line())
+        .child(title(if name.is_empty() { "In use now".to_owned() } else { format!("In {name}") }, 18.).flex_none().px(px(8.)).pb(px(4.)))
+        .children(rows)
+}
+
+/// When to use a sound, for the menu of the strip.
+pub fn purpose(app: &MicApp, name: &str) -> String {
+    match name {
+        "RØDE factory" if !app.presets.contains_key(name) => "As it left the factory".into(),
+        _ => {
+            let own_studio = app.presets.get(name).is_some_and(|p| p.studio.is_some());
+            app.saved(name).map(|w| about_sound(&w, own_studio)).unwrap_or_default()
+        }
+    }
 }
 
 /// A saved sound in a few words. `own_studio` is false for one from before there were steps on this computer, which
@@ -691,28 +827,26 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
 fn about_sound(whole: &crate::app::Whole, own_studio: bool) -> String {
     let (sound, studio) = (&whole.sound, &whole.studio);
     let on = |effect| sound.enabled.contains(&effect);
+    let studio = Some(studio).filter(|s| own_studio && s.on);
     let mut parts = vec![];
-    if on(Effect::Compressor) {
-        parts.push(match sound.get(Param::CompressorRatio) {
-            r if r < 2.5 => "gently even".to_owned(),
-            r if r < 3.5 => "even".to_owned(),
-            _ => "dense".to_owned(),
-        });
-    }
-    if on(Effect::BigBottom) {
-        parts.push("warm".to_owned());
-    }
-    if on(Effect::Exciter) {
-        parts.push("crisp".to_owned());
+    match studio.filter(|s| s.clean.on).map(|s| s.clean.amount) {
+        Some(much) if much >= 75.0 => parts.push("for a noisy room"),
+        Some(_) => parts.push("cuts noise"),
+        None => {}
     }
     if on(Effect::Gate) {
-        parts.push("silent between words".to_owned());
+        parts.push("silent between words");
     }
-    if own_studio && studio.on && studio.clean.on {
-        parts.push(format!("{:.0}% noise removal", studio.clean.amount));
+    match (on(Effect::Compressor), studio.is_some_and(|s| s.steady.on)) {
+        (_, true) => parts.push("one loudness"),
+        (true, _) => parts.push("evens you out"),
+        _ => {}
     }
-    if own_studio && studio.on && studio.steady.on {
-        parts.push("one loudness".to_owned());
+    match (on(Effect::BigBottom), on(Effect::Exciter)) {
+        (true, true) => parts.push("warm and crisp"),
+        (true, _) => parts.push("warm"),
+        (_, true) => parts.push("crisp"),
+        _ => {}
     }
     if parts.is_empty() {
         return "The mic as it is, every step off".into();
@@ -757,6 +891,7 @@ fn sound_row(
     own: bool,
     on: bool,
     changed: bool,
+    short: bool,
     window: &Window,
     cx: &mut Context<MicApp>,
 ) -> Stateful<Div> {
@@ -768,12 +903,9 @@ fn sound_row(
     // After a set-up its page asks what to do with the new sound, and one place is enough.
     let changed = on && changed;
     let asks = changed && app.state.tune.is_none();
-    let own_studio = app.presets.get(&name).is_some_and(|p| p.studio.is_some());
-    let what = match name.as_str() {
-        _ if changed => "Changed, and not saved yet".into(),
-        "RØDE factory" if !own => "As it left the factory".into(),
-        _ => whole.as_ref().map(|w| about_sound(w, own_studio)).unwrap_or_default(),
-    };
+    let what = if changed { "Changed, and not saved yet".into() } else { purpose(app, &name) };
+    // The sound in use shows its steps as they are now.
+    let whole = if on && app.sound_of == Source::Xdm100 { Some(app.kept.clone().unwrap_or_else(|| app.whole())) } else { whole };
     let ink = if on { theme::ink() } else { theme::text() };
     let look = if on { Look::Ink } else { Look::Quiet };
     // Shown for the chosen sound and the one under the mouse.
@@ -846,13 +978,9 @@ fn sound_row(
         .flex()
         .flex_col()
         .flex_none()
-        // The rows share the height of the window, up to where they would look empty.
-        .flex_grow_1()
-        .max_h(px(if asks { 132. } else { 112. }))
-        .justify_center()
-        .gap(px(3.))
+        .gap(px(1.))
         .px_3()
-        .py(px(8.))
+        .py(px(6.))
         .rounded_md()
         .cursor_pointer()
         .text_color(ink)
@@ -870,9 +998,12 @@ fn sound_row(
             }
         }))
         .child(head)
-        .child(div().flex().flex_none().child(
-            div().flex_1().min_w_0().text_size(px(14.)).line_height(px(18.)).opacity(0.88).child(what),
-        ))
+        // A laptop has the height for the names of all, and the menu at the top has the words.
+        .when(!short || changed, |s| {
+            s.child(div().flex().flex_none().child(
+                div().flex_1().min_w_0().text_size(px(14.)).line_height(px(18.)).opacity(0.88).child(what),
+            ))
+        })
         .when(asks && !sure && !typing, |s| {
             s.child(
                 div()

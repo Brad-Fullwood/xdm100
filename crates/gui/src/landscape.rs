@@ -26,7 +26,7 @@ fn lift(point: usize) -> f32 {
     if octaves > 0.0 { octaves * 5.0 } else { octaves * 1.5 }
 }
 
-fn rise(db: f32) -> f32 {
+pub fn rise(db: f32) -> f32 {
     ((db + 64.0) / 46.0).clamp(0.0, 1.15).powf(1.35)
 }
 
@@ -139,12 +139,14 @@ impl Camera {
             corners.iter().fold([f32::MAX, f32::MIN], |[low, high], c| [low.min(c[i]), high.max(c[i])])
         };
         let ([left, right], [top, bottom]) = (ends(0), ends(1));
-        let (across, up) = (w * 0.87 / (right - left), (h - words - if eye.stretch > 1.0 { TITLE } else { 0.0 }).max(40.0) * 0.97 / (bottom - top));
+        // A live one has its scales at the right, which stay as large in a narrow picture.
+        let (wide, centre) = if eye.stretch > 1.0 { (w - 134.0, (w - 98.0) / 2.0) } else { (w * 0.87, w * 0.475) };
+        let (across, up) = (wide.max(60.0) / (right - left), (h - words - if eye.stretch > 1.0 { TITLE } else { 0.0 }).max(40.0) * 0.97 / (bottom - top));
         // A strip may be drawn taller than true too, so that it fills a high picture.
         let up = up.min(if eye.stretch > 1.0 { across * 2.0 } else { across });
         camera.zoom = [across.min(up * eye.stretch), up];
         camera.middle = [
-            w * 0.475 - camera.zoom[0] * (left + right) / 2.0,
+            centre - camera.zoom[0] * (left + right) / 2.0,
             h - words - camera.zoom[1] * bottom,
         ];
         camera

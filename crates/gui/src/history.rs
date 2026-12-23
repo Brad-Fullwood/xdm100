@@ -91,6 +91,11 @@ impl History {
         recent.map(of).fold(0.0, |most, now| if now.abs() > most.abs() { now } else { most })
     }
 
+    /// The deepest that a step went in all the seconds on screen, in dB.
+    pub fn deepest(&self, of: impl Fn(&Reading) -> f32) -> f32 {
+        self.readings.iter().map(|r| of(r).abs()).fold(0.0, f32::max)
+    }
+
     /// The loudest moment of the last `secs` seconds, in dB, and the level most of the talking has.
     /// `None` when nobody talked.
     pub fn loudness(&self, secs: f32) -> Option<[f32; 2]> {
@@ -159,6 +164,11 @@ fn across(area: Bounds<Pixels>, secs: f32) -> Pixels {
     area.right() - area.size.width * ((secs - LATE) / SPAN)
 }
 
+/// Whether nothing is missing between two readings.
+fn together(a: &&Reading, b: &&Reading) -> bool {
+    b.at.saturating_duration_since(a.at) < Duration::from_millis(400)
+}
+
 fn seconds(area: Bounds<Pixels>, window: &mut Window) {
     for second in 1..SPAN as usize {
         let line = Bounds::new(point(across(area, second as f32 + LATE), area.top()), size(px(1.), area.size.height));
@@ -177,13 +187,15 @@ pub fn paint(area: Bounds<Pixels>, history: &History, view: &View, window: &mut 
     if readings.len() < 2 {
         return;
     }
-    let xs: Vec<Pixels> = readings.iter().map(|r| across(area, r.at.elapsed().as_secs_f32())).collect();
-    let line = |which: usize| -> Vec<Point<Pixels>> {
-        let height = |r: &Reading| level_height((view.levels)(r)[which]);
-        readings.iter().zip(&xs).map(|(r, x)| point(*x, area.bottom() - area.size.height * height(r))).collect()
-    };
-    let ground = xs.iter().map(|x| point(*x, area.bottom()));
     window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
+        // Where nothing was measured nothing is drawn, instead of a straight line over it.
+        for readings in readings.chunk_by(together).filter(|part| part.len() > 1) {
+            let xs: Vec<Pixels> = readings.iter().map(|r| across(area, r.at.elapsed().as_secs_f32())).collect();
+            let line = |which: usize| -> Vec<Point<Pixels>> {
+                let height = |r: &Reading| level_height((view.levels)(r)[which]);
+                readings.iter().zip(&xs).map(|(r, x)| point(*x, area.bottom() - area.size.height * height(r))).collect()
+            };
+            let ground = xs.iter().map(|x| point(*x, area.bottom()));
         let before = line(0);
         ribbon(&before, ground.clone(), theme::text().opacity(if view.on { 0.30 } else { 0.10 }), window);
         stroke(&before, 1.6, theme::text().opacity(if view.on { 0.92 } else { 0.5 }), window);
@@ -193,6 +205,7 @@ pub fn paint(area: Bounds<Pixels>, history: &History, view: &View, window: &mut 
             ribbon(&after, ground, view.colour.opacity(0.36), window);
             stroke(&after, 5.0, view.colour.opacity(0.18), window);
             stroke(&after, 2.0, view.colour, window);
+        }
         }
     });
 }
@@ -210,11 +223,12 @@ pub fn paint_change(area: Bounds<Pixels>, history: &History, change: &Change, wi
     if readings.len() < 2 {
         return;
     }
-    let points: Vec<_> = readings
-        .iter()
-        .map(|r| point(across(area, r.at.elapsed().as_secs_f32()), place((change.of)(r))))
-        .collect();
     window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
+        for readings in readings.chunk_by(together).filter(|part| part.len() > 1) {
+        let points: Vec<_> = readings
+            .iter()
+            .map(|r| point(across(area, r.at.elapsed().as_secs_f32()), place((change.of)(r))))
+            .collect();
         ribbon(&points, points.iter().map(|p| point(p.x, place(0.0))).collect::<Vec<_>>().into_iter(), change.colour.opacity(0.42), window);
         stroke(&points, 2.0, change.colour, window);
         if change.marks {
@@ -225,6 +239,7 @@ pub fn paint_change(area: Bounds<Pixels>, history: &History, change: &Change, wi
                     window.paint_quad(fill(dot, theme::text()).corner_radii(px(4.5)));
                 }
             }
+        }
         }
     });
 }

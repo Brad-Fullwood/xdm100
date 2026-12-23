@@ -111,7 +111,8 @@ pub fn curves(app: &MicApp) -> Vec<Choice> {
 
 /// The picture and the dials of the chosen point, with the curves to start from beside them. In a small window the
 /// dials come first.
-pub fn equaliser(app: &MicApp, starts: Option<Div>, small: bool, cx: &mut Context<MicApp>) -> Div {
+pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool, cx: &mut Context<MicApp>) -> Div {
+    let wide = crate::editors::wide(window);
     let eq = &app.studio.eq;
     let on = eq.on && app.studio.on;
     let i = app.band;
@@ -119,7 +120,7 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, small: bool, cx: &mut Contex
     let (name, words) = BANDS[i];
     let mut dials = div().flex().flex_none().gap_1();
     for (control, value) in [(Control::BandGain(i), band.gain), (Control::BandFreq(i), band.freq), (Control::BandWidth(i), band.q)] {
-        dials = dials.child(dial(control, Some(value), if small { 58. } else { 76. }, on_plate().lit(on && band.on), cx));
+        dials = dials.child(dial(control, Some(value), crate::editors::dial_size(small, window), on_plate().lit(on && band.on), cx));
     }
     let here = toggle("band-here", "", band.on, on_plate(), cx, move |app, cx| {
         app.edit_studio(cx, |s| s.eq.bands[i].on = !s.eq.bands[i].on)
@@ -141,11 +142,13 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, small: bool, cx: &mut Contex
         );
     let row = div().flex().flex_none().items_center().gap_5();
     let page = div().flex().flex_col().map(|s| if small { s.gap(px(6.)) } else { s.gap_3() });
-    let screen = screen(app, on, small, starts.is_some(), cx);
+    let screen = screen(app, on, small, wide, cx);
     if small {
         return page.child(row.child(dials).child(chosen)).child(screen.flex_none().h(px(140.)));
     }
-    page.child(screen.flex_1().min_h(px(190.))).child(row.child(dials).child(chosen).children(starts.map(|s| s.flex_none().w(relative(0.46)))))
+    let row = row.child(dials).child(chosen);
+    let page = page.child(screen.flex_1().min_h(px(crate::editors::lowest(window))));
+    if wide { page.child(row.children(starts.map(|s| s.flex_none().w(px(400.))))) } else { page.child(row).children(starts.map(|s| s.flex_none())) }
 }
 
 /// Change which modules run. When studio sound as a whole was off, only the changed one comes on, so
@@ -329,7 +332,7 @@ fn handle(i: usize, band: &Band, selected: bool, on: bool, cx: &mut Context<MicA
                             let what = if band.on { format(&EQ_GAIN, band.gain) } else { "off".into() };
                             format!("{} {what}, {}", BANDS[i].0, format(&EQ_FREQ, band.freq))
                         } else {
-                            BANDS[i].0.to_owned()
+                            format!("{} {}", BANDS[i].0, if band.on { format!("{:+.1}", band.gain) } else { "off".into() })
                         }),
                 ),
         )

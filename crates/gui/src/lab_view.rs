@@ -361,17 +361,30 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from
         let [x, y] = camera.point(time, note, height);
         [x + left, y + top]
     };
-    for (freq, name) in [(100.0, "Low notes, 100 Hz"), (1000.0, "Vowels, 1 kHz"), (7000.0, "S sounds, 7 kHz")] {
+    for (freq, name) in [(100.0, "Low, 100 Hz"), (1000.0, "Vowels, 1 kHz"), (7000.0, "S, 7 kHz")] {
         let note = EQ_FREQ.position(freq) as f32;
         // All at one distance, clear of the hills in front, with a line to the edge.
         let [x, y] = on(1.0, note, 0.0);
-        let clear = on(1.0, 0.97, 0.0)[0].max(x) + 12.0;
+        let clear = (on(1.0, 0.97, 0.0)[0].max(x) + 12.0).min(f32::from(land.area.right()) - 92.0);
         let line = Bounds::new(point(px(x + 6.0), px(y)), size(px((clear - x - 12.0).max(0.0)), px(1.)));
         window.paint_quad(fill(line, theme::text().opacity(0.22)));
         paint_text(name.into(), 14.5, theme::dim(), [clear, y - 9.0], window, cx);
     }
     let mut rows = [f32::MIN; 2];
     if live {
+        // How loud a height is, over the corner at the back where the newest sound stands.
+        let mut under = on(1.0, EQ_FREQ.position(100.0) as f32, 0.0)[1];
+        for db in [-50.0, -35.0, -20.0] {
+            let [x, y] = on(1.0, 0.0, crate::landscape::rise(db));
+            if under - y < 20.0 {
+                continue;
+            }
+            under = y;
+            let clear = (on(1.0, 0.97, 0.0)[0].max(x) + 12.0).min(f32::from(land.area.right()) - 92.0);
+            let line = Bounds::new(point(px(x + 6.0), px(y)), size(px((clear - x - 12.0).max(0.0)), px(1.)));
+            window.paint_quad(fill(line, theme::text().opacity(0.13)));
+            paint_text(format!("{db:.0} dB").into(), 13.0, theme::dim(), [clear, y - 8.0], window, cx);
+        }
         let [x, y] = on(1.0, 1.0, 0.0);
         let text: SharedString = "Now".into();
         let wide = text_width(&text, 16.0, window);

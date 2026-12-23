@@ -56,6 +56,11 @@ pub fn paint(index: u8) -> Hsla {
     rgb(PAINT[index as usize % PAINT.len()]).into()
 }
 
+/// The red foam behind the mesh of the mic, lit by the voice.
+pub fn hot() -> Hsla {
+    rgb(0xff5a3c).into()
+}
+
 /// `a` with `amount` of `b` mixed in.
 pub fn mix(a: Hsla, b: Hsla, amount: f32) -> Hsla {
     let (a, b) = (Rgba::from(a), Rgba::from(b));

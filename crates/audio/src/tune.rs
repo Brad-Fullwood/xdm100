@@ -427,6 +427,13 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
             format!("A little quiet, at the full {:.0} dB of gain.", gain::MAX_DB),
             "Steady level makes up for it. A hand's width from the mic is best.",
         )
+    } else if needed > gain::MAX_DB - 1.0 {
+        finding(
+            Grade::Fair,
+            "Level",
+            "Loud enough, but with no gain left.".into(),
+            format!("Move closer, to about a hand's width. {set_gain}"),
+        )
     } else if needed > gain::MAX_DB - 6.0 {
         finding(
             Grade::Good,
@@ -516,7 +523,7 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
         if tone.is_empty() {
             "The equaliser stays almost flat.".into()
         } else {
-            format!("The equaliser gives it {}.", tone.join(" and "))
+            format!("To stand out more in a call, the equaliser gives it {}.", tone.join(" and "))
         },
     ));
 
@@ -659,7 +666,7 @@ mod tests {
             let advice = advise(&heard(level, 0.2, 0.0001), 36.0).unwrap();
             (advice.gain_db, found(&advice, "Level").grade)
         };
-        assert_eq!([far(0.05), far(0.02), far(0.008)], [(36.0, Grade::Good), (36.0, Grade::Fair), (36.0, Grade::Poor)]);
+        assert_eq!([far(0.05), far(0.02), far(0.008)], [(36.0, Grade::Fair), (36.0, Grade::Fair), (36.0, Grade::Poor)]);
     }
 
     #[test]

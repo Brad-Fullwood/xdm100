@@ -561,6 +561,8 @@ fn an_app_is_given_the_voice_effects(cx: &mut TestAppContext) {
             app.receive(Update::Service(Event::State(state)), cx);
         });
         cx.run_until_parked();
+        show(&app, cx, Step::Out);
+        requests(&sent);
         for item in ["listener-155-1", "listener-155-0"] {
             click(cx, "listener-155");
             click(cx, item);

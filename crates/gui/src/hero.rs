@@ -20,7 +20,11 @@ pub enum Layer {
     Ring,
 }
 
-/// A layer of the picture that `examples/bake_mic.rs` renders, at the size it is shown.
+/// The height of the picture for a width of 1, and where in it the tail is. `art/mic.py` holds the same.
+pub const TALL: f32 = 0.9375;
+pub const TAIL: (f32, f32) = (0.80, 0.366);
+
+/// A layer of the picture that `art/mic.py` renders, at the size it is shown.
 fn layer(kind: Layer, colour: Hsla, width: u32) -> Arc<RenderImage> {
     type Kept = HashMap<(Layer, u32, u32), Arc<RenderImage>>;
     thread_local!(static KEPT: RefCell<Kept> = RefCell::default());
@@ -55,7 +59,7 @@ pub fn portrait(width: f32, ring: Option<Hsla>, window: &Window) -> Div {
         .relative()
         .flex_none()
         .w(px(width))
-        .h(px(width * 533.0 / 640.0))
+        .h(px(width * TALL))
         .child(shown(layer(Layer::Body, theme::text(), fine)))
         .children(ring.map(|colour| shown(layer(Layer::Ring, colour, fine))))
 }

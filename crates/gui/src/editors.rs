@@ -98,31 +98,50 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         Step::Deess => one_dial(app, step, Module::Deess, window, cx),
         Step::Steady => one_dial(app, step, Module::Steady, window, cx),
         Step::Equaliser => {
-            let room = Room::of(window);
-            // Beside the three dials and the words about the point there is room only in a wide window.
-            let wide = room == Room::Cards;
-            let starts = choose(studio_view::curves(app), if wide { room } else { Room::Bare }, cx);
-            let (above, below) = if wide { (None, Some(starts)) } else { (Some(starts), None) };
-            let words = if wide { "Shapes the tone. Drag a point up for more of it, down for less." } else { "Drag a point up or down." };
-            sheet(app, step, words, None, above, small, cx)
-                .child(studio_view::equaliser(app, below, small, cx).flex_1().min_h_0())
+            let starts = choose(studio_view::curves(app), small, cx);
+            let (above, below) = if small { (Some(starts), None) } else { (None, Some(starts)) };
+            sheet(app, step, "Shapes the tone. Drag a point up for more of it, down for less.", None, above, small, cx)
+                .child(studio_view::equaliser(app, below, window, small, cx).flex_1().min_h_0())
         }
-        Step::Effects => mic_view::pedals(app, small, matches!(Room::of(window), Room::Cards), cx),
-        Step::Out => out(app, small, cx),
+        Step::Effects => mic_view::pedals(app, small, window, cx),
+        Step::Out => out(app, small, window, cx),
     }
 }
 
-/// A needle meter and what it shows.
+/// A needle meter and what it shows. Without words in a tight window, where the tile over it says the same.
 struct Meter {
     face: Div,
     words: &'static str,
+}
+
+/// Whether the settings to start from fit beside six dials.
+pub fn wide(window: &Window) -> bool {
+    f32::from(window.viewport_size().width) > 1700.0
+}
+
+impl Meter {
+    fn fit(self, window: &Window) -> Self {
+        if header::tight(window) { Self { words: "", ..self } } else { self }
+    }
+}
+
+/// How low a picture may get before the page scrolls.
+pub fn lowest(window: &Window) -> f32 {
+    if header::low(window) { 150.0 } else { 190.0 }
+}
+
+/// All dials of the page are this large, and smaller in a small window.
+pub fn dial_size(small: bool, window: &Window) -> f32 {
+    if small { 58.0 } else if header::huge(window) { 96.0 } else { 72.0 }
 }
 
 /// The painted plate every editor sits on, with its name, what it does and its switch. In a small window the settings
 /// to start from are beside the name.
 fn sheet(app: &MicApp, step: Step, words: &'static str, meter: Option<Meter>, starts: Option<Div>, small: bool, cx: &mut Context<MicApp>) -> Div {
     let on = step.is_on(app);
-    let colour = if on { step.colour() } else { theme::faded(step.colour()) };
+    // The colour marks the step. At full strength a plate this large outshines the picture on it.
+    let colour = theme::mix(step.colour(), theme::cream(), 0.22);
+    let colour = if on { colour } else { theme::faded(colour) };
     let id: SharedString = format!("{}-here", step.id()).into();
     let switch = toggle(id, if on { "On" } else { "Off" }, on, on_plate(), cx, move |app, cx| step.flip(app, cx));
     if small {
@@ -161,7 +180,7 @@ fn sheet(app: &MicApp, step: Step, words: &'static str, meter: Option<Meter>, st
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .child(div().text_size(px(13.)).line_height(px(16.)).text_right().child(m.words).child("dB, now"))
+                    .when(!m.words.is_empty(), |s| s.child(div().text_right().child(title(step.now(app).0, 20.)).child(about(m.words))))
                     .child(m.face)
             }))
             .children(starts)
@@ -190,39 +209,31 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
     let old = in_mic && app.firmware().is_some_and(|f| !f.can_set(effect));
     let small = header::narrow(window);
     let width = f32::from(window.viewport_size().width);
+    let wide = wide(window);
     let levels = matches!(step, Step::Gate | Step::Compressor);
     let taken = match step {
         Step::Gate => app.needles.gate,
         _ => app.needles.compressor,
     };
-    let meter = (levels && in_mic).then(|| Meter { face: needle(on.then_some(taken)), words: "Turned down" });
+    let meter = (levels && in_mic).then(|| Meter { face: needle(on.then_some(taken)), words: "Turned down, now" }.fit(window));
     let picture = if levels {
         div()
             .flex()
             .gap_3()
-            .child(levels_plot(app, step, small, matches!(Room::of(window), Room::Cards), cx).flex_1().min_w_0())
-            .when(width > 1300.0, |s| s.child(rule_plot(app, step).w(px(290.)).flex_none()))
+            .child(levels_plot(app, step, small, window, cx).flex_1().min_w_0())
+            .when(width > 1300.0, |s| s.child(rule_plot(app, step).w(px(square(window))).flex_none()))
     } else {
         tone_plot(app, step, small, cx)
     };
-    let picture = picture.map(|s| if small { s.flex_none().h(px(LOW)) } else { s.flex_1().min_h(px(190.)) });
+    let picture = picture.map(|s| if small { s.flex_none().h(px(LOW)) } else { s.flex_1().min_h(px(lowest(window))) });
     let sound = app.sound();
     let few = face.dials.len() < 3;
-    let room = Room::of(window);
-    let diameter = match (room, few) {
-        (Room::Bare, _) => 58.,
-        (_, true) => 104.,
-        _ if width > 2000.0 => 88.,
-        (Room::Cards, _) => 76.,
-        _ => 66.,
-    };
-    let mut dials = div().flex().flex_none().items_center().gap_x(px(if small { 2. } else { 8. }));
+    let diameter = dial_size(small, window);
+    let mut dials = div().flex().flex_none().items_center().gap_x(px(if small { 2. } else if wide { 8. } else { 3. }));
     for &param in face.dials {
         dials = dials.child(dial(Control::Param(param), Some(sound.get(param)), diameter, on_plate().lit(on), cx));
     }
-    // Two dials leave room for the words on a laptop too.
-    let room = if few && !small { Room::Cards } else { room };
-    let starts = starts(app, step, face.starts, room, cx);
+    let starts = starts(app, step, face.starts, small, cx);
     let row = div().flex().flex_none().items_center();
     if small {
         return sheet(app, step, face.about, meter, Some(starts), small, cx)
@@ -231,31 +242,22 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
     }
     sheet(app, step, face.about, meter, None, small, cx)
         .child(picture)
-        .child(row.gap_6().child(dials).child(starts.flex_1().min_w_0()))
+        .map(|s| {
+            // Two dials leave room beside them on a laptop too.
+            if wide || few { s.child(row.gap_6().child(dials).child(starts.flex_1().min_w_0())) } else { s.child(dials).child(starts.flex_none()) }
+        })
         .when(old, |s| {
             s.child(about("These dials reach other apps after the firmware update. Until then they work in the mixer and in recordings."))
         })
 }
 
-/// How the settings to start from are shown.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Room {
-    /// Their names, beside the name of the step.
-    Bare,
-    /// Their names under a heading.
-    Names,
-    /// With when to pick each.
-    Cards,
-}
-
-impl Room {
-    fn of(window: &Window) -> Self {
-        match f32::from(window.viewport_size().width) {
-            _ if header::narrow(window) => Self::Bare,
-            w if w > 1700.0 => Self::Cards,
-            _ => Self::Names,
-        }
-    }
+/// The width at which the picture of the rule is as wide as it is high, from what the page leaves for it.
+fn square(window: &Window) -> f32 {
+    let width = f32::from(window.viewport_size().width);
+    let height = crate::sound_view::row_height(window, crate::sound_view::voice_below(window));
+    let high = height - if header::huge(window) { 264.0 } else { 240.0 } - if wide(window) { 0.0 } else { 62.0 };
+    // The voice itself keeps the larger part.
+    high.min((width - 860.0) * 0.42).clamp(230.0, 640.0)
 }
 
 /// The height of a picture in a small window, so that a whole step fits in one.
@@ -270,39 +272,21 @@ pub struct Choice {
     pub pick: Box<dyn Fn(&mut MicApp, &mut Context<MicApp>)>,
 }
 
-/// Without room for when to pick each, that is in its tooltip.
-fn choose(choices: Vec<Choice>, room: Room, cx: &mut Context<MicApp>) -> Div {
-    let own = !choices.iter().any(|c| c.chosen);
-    let roomy = room == Room::Cards;
-    let row = div().flex().gap_2().map(|s| if room == Room::Names { s.flex_wrap() } else { s });
-    let row = row.children(choices.into_iter().map(|Choice { id, name, words, chosen, pick }| {
-        let look = if chosen { Look::InkChosen } else { Look::Ink };
-        if !roomy {
-            return button(id, None, name, look, cx, move |app, _, cx| pick(app, cx)).tooltip(tip(words));
-        }
-        button(id, None, "", look, cx, move |app, _, cx| pick(app, cx))
-            .aria_label(name)
-            .flex_1()
-            .flex_col()
-            .items_start()
-            .justify_start()
-            .gap(px(2.))
-            .min_w_0()
-            .min_h(px(92.))
-            .px(px(12.))
-            .py(px(8.))
-            .whitespace_normal()
-            .child(title(name, 19.))
-            .child(div().text_size(px(14.)).line_height(px(18.)).child(words))
+/// Every step shows them the same way: the names in a row, and over them when to pick the one in use.
+fn choose(choices: Vec<Choice>, small: bool, cx: &mut Context<MicApp>) -> Div {
+    let said = choices.iter().find(|c| c.chosen).map_or("In use now: your own settings", |c| c.words);
+    let row = div().flex().gap_2().children(choices.into_iter().map(|Choice { id, name, words, chosen, pick }| {
+        button(id, None, name, if chosen { Look::InkChosen } else { Look::Ink }, cx, move |app, _, cx| pick(app, cx))
+            .tooltip(tip(words))
     }));
-    if room == Room::Bare {
+    if small {
         return row;
     }
     div()
         .flex()
         .flex_col()
-        .gap_1()
-        .child(about(if own { "Start from. In use now: your own settings" } else { "Start from" }))
+        .gap(px(6.))
+        .child(div().flex().items_center().gap_3().child(title("Start from", 18.)).child(about(said).flex_1().min_w_0().truncate()))
         .child(row)
 }
 
@@ -310,7 +294,7 @@ fn start_id(name: &str) -> String {
     format!("start-{}", name.to_lowercase().replace(' ', "-"))
 }
 
-fn starts(app: &MicApp, step: Step, starts: &'static [Start], room: Room, cx: &mut Context<MicApp>) -> Div {
+fn starts(app: &MicApp, step: Step, starts: &'static [Start], small: bool, cx: &mut Context<MicApp>) -> Div {
     let sound = app.sound();
     let effect = step.effect();
     let choices = starts
@@ -330,7 +314,7 @@ fn starts(app: &MicApp, step: Step, starts: &'static [Start], room: Room, cx: &m
             }),
         })
         .collect();
-    choose(choices, room, cx)
+    choose(choices, small, cx)
 }
 
 fn one_dial(app: &MicApp, step: Step, module: Module, window: &Window, cx: &mut Context<MicApp>) -> Div {
@@ -340,17 +324,17 @@ fn one_dial(app: &MicApp, step: Step, module: Module, window: &Window, cx: &mut 
     let (words, meter, parts): (_, _, [(&str, &str, f64); 3]) = match module {
         Module::Clean => (
             "Takes out fans, keyboards and traffic, also while you talk.",
-            Meter { face: needle(on.then_some(app.needles.clean)), words: "Taken out" },
+            Meter { face: needle(on.then_some(app.needles.clean)), words: "Taken out, now" },
             [("A little", "For a quiet room.", 35.0), ("Normal", "For an office or a fan.", 60.0), ("All of it", "For a very noisy place. Your voice can get thinner.", 100.0)],
         ),
         Module::Deess => (
             "Softens sharp S and T sounds. A white dot marks each one it catches.",
-            Meter { face: needle(on.then_some(app.needles.deess)), words: "Softened" },
+            Meter { face: needle(on.then_some(app.needles.deess)), words: "Softened, now" },
             [("A little", "Only the sharpest.", 35.0), ("Normal", "For most voices.", 60.0), ("Strong", "For a very sharp S.", 90.0)],
         ),
         Module::Steady => (
             "Keeps you at one loudness when you lean back or turn away.",
-            Meter { face: swing(on.then_some(app.needles.steady)), words: "Up or down" },
+            Meter { face: swing(on.then_some(app.needles.steady)), words: "Up or down, now" },
             [("A little", "Keeps most of your own ups and downs.", 40.0), ("Normal", "Even, still lively.", 70.0), ("Strong", "The same loudness all the time.", 100.0)],
         ),
     };
@@ -370,17 +354,17 @@ fn one_dial(app: &MicApp, step: Step, module: Module, window: &Window, cx: &mut 
         })
         .collect();
     let gate_too = module == Module::Clean && on && Step::Gate.is_on(app);
-    let turn = dial(Control::Studio(module), Some(amount), if small { 58. } else { 104. }, on_plate().lit(on), cx);
-    let picture = levels_plot(app, step, small, matches!(Room::of(window), Room::Cards), cx);
+    let turn = dial(Control::Studio(module), Some(amount), dial_size(small, window), on_plate().lit(on), cx);
+    let picture = levels_plot(app, step, small, window, cx);
     let row = div().flex().flex_none().items_center();
     let sheet = if small {
         // The meter has no room in the heading here, and the row has.
         let row = row.gap_3().children(gain_first(app, small, cx)).child(turn).child(div().flex_1()).child(about(meter.words)).child(meter.face);
-        sheet(app, step, words, None, Some(choose(choices, Room::Bare, cx)), small, cx).child(row).child(picture.flex_none().h(px(LOW)))
+        sheet(app, step, words, None, Some(choose(choices, true, cx)), small, cx).child(row).child(picture.flex_none().h(px(LOW)))
     } else {
-        sheet(app, step, words, Some(meter), None, small, cx)
-            .child(picture.flex_1().min_h(px(190.)))
-            .child(row.gap_6().child(turn).child(choose(choices, Room::Cards, cx).flex_1().min_w_0()))
+        sheet(app, step, words, Some(meter.fit(window)), None, small, cx)
+            .child(picture.flex_1().min_h(px(lowest(window))))
+            .child(row.gap_6().child(turn).child(choose(choices, false, cx).flex_1().min_w_0()))
     };
     sheet.when(gate_too, |s| {
         s.child(
@@ -410,31 +394,44 @@ pub fn level_marks(small: bool) -> Marks {
 const QUIETER: f32 = 24.0;
 
 /// The last seconds, scrolling by, and under them what this step does to the level.
-fn levels_plot(app: &MicApp, step: Step, small: bool, wide: bool, cx: &mut Context<MicApp>) -> Div {
-    let on = step.is_on(app);
+fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
+    let on = step.is_on(app) || step == Step::Out;
+    let wide = wide(window);
     let colour = step.colour();
     fn less([a, b]: [f32; 2]) -> f32 {
         if a < FLOOR { 0.0 } else { (b - a).min(0.0) }
     }
     let view = |levels| View { levels, colour, on };
-    let cut = |of, bottom| Change { of, top: 0.0, bottom, colour, marks: false };
+    // Small changes get the whole height, until a large one needs it.
+    let cut = |of: fn(&history::Reading) -> f32, bottom: f32| {
+        let bottom = if app.history.borrow().deepest(of) < -bottom / 2.0 - 0.5 { bottom / 2.0 } else { bottom };
+        Change { of, top: 0.0, bottom, colour, marks: false }
+    };
     // The computer measures the voice before its first step and after its last, so what a step in
     // between leaves is worked out from what it says it does.
     let (view, change) = match step {
         Step::Gate => (view(|r| r.gate.unwrap_or([r.input; 2])), cut(|r| r.gate.map_or(0.0, less), -36.0)),
         Step::Compressor => (view(|r| r.compressor.unwrap_or([r.input; 2])), cut(|r| r.compressor.map_or(0.0, less), -24.0)),
         Step::Clean => (view(|r| [r.studio[0], r.studio[0] - r.clean]), cut(|r| -r.clean, -24.0)),
-        Step::Deess => (view(|r| [r.sharp + QUIETER, r.sharp + QUIETER - r.deess]), Change { marks: true, ..cut(|r| -r.deess, -12.0) }),
-        _ => (view(|r| [r.studio[1] - r.steady, r.studio[1]]), Change { top: 12.0, ..cut(|r| r.steady, -12.0) }),
+        Step::Deess => (view(|r| [r.sharp + QUIETER, r.sharp + QUIETER - r.deess]), Change { marks: true, ..cut(|r| -r.deess, -24.0) }),
+        Step::Out => {
+            let of: fn(&history::Reading) -> f32 = |r| if r.input < FLOOR { 0.0 } else { (r.studio[1].max(FLOOR) - r.input).clamp(-24.0, 24.0) };
+            (view(|r| [r.input, r.studio[1]]), Change { of, top: 24.0, bottom: -24.0, colour, marks: false })
+        }
+        _ => (view(|r| [r.studio[1] - r.steady, r.studio[1]]), Change { of: |r| r.steady, top: 12.0, bottom: -12.0, colour, marks: false }),
     };
     let threshold = match step {
         Step::Gate => Some((GateThreshold, "Closes below")),
         Step::Compressor => Some((CompressorThreshold, "Turns down above")),
         _ => None,
     };
-    let heard = if step == Step::Deess { "Your S sounds" } else { "Your voice" };
+    let heard = match step {
+        Step::Deess => "Your S sounds",
+        Step::Out => "Plain mic",
+        _ => "Your voice",
+    };
     let lane: SharedString = match step {
-        Step::Steady => "Turned up or down",
+        Step::Steady | Step::Out => "Turned up or down",
         Step::Clean => "Noise taken out",
         Step::Deess => "Softened",
         _ => "Turned down",
@@ -512,7 +509,7 @@ fn levels_plot(app: &MicApp, step: Step, small: bool, wide: bool, cx: &mut Conte
     .absolute()
     .inset_0()
     .into_any_element();
-    let mut left = level_marks(small);
+    let mut left = level_marks(small || f32::from(window.viewport_size().height) < 840.0);
     if step == Step::Deess {
         left = left.into_iter().map(|(at, _)| (at, format!("{:.0}", FLOOR * (1.0 - at) - QUIETER).into())).collect();
     }
@@ -526,7 +523,7 @@ fn levels_plot(app: &MicApp, step: Step, small: bool, wide: bool, cx: &mut Conte
     if !small {
         keys.push((before, heard.into()));
         if on {
-            keys.push((colour, "After this step".into()));
+            keys.push((colour, if step == Step::Out { "After all steps" } else { "After this step" }.into()));
         }
         // The dial says the same where there is no room for it here.
         keys.extend(threshold.filter(|_| wide).map(|(param, words)| {
@@ -561,7 +558,7 @@ fn rule_plot(app: &MicApp, step: Step) -> Stateful<Div> {
         _ => db + gain,
     };
     let now = if gate { &app.gate } else { &app.compressor };
-    let (now, colour) = ((on && app.state.mic.is_some()).then(|| [now[0].level, now[1].level]), step.colour());
+    let (now, colour) = ((on && app.state.mic.is_some()).then(|| [now[0].level, now[1].level]), if on { step.colour() } else { theme::dim() });
     let plot = canvas(|_, _, _| (), move |area, (), window, _| history::paint_rule(area, out, now, colour, window))
         .absolute()
         .inset_0()
@@ -576,7 +573,6 @@ fn rule_plot(app: &MicApp, step: Step) -> Stateful<Div> {
         .id("rule")
         .flex()
         .flex_col()
-        .when(!on, |s| s.opacity(0.45))
         .tooltip(tip("Along: how loud you are. Up: how loud it leaves this step. The thin line is no change."))
         .child(frame.build().flex_1())
 }
@@ -654,22 +650,37 @@ fn tone_plot(app: &MicApp, step: Step, small: bool, cx: &mut Context<MicApp>) ->
                 .cursor_grab()
                 .on_mouse_down(MouseButton::Left, |_, _, _| {})
                 .on_drag(Tone, |_, _, _, cx| cx.new(|_| Empty))
-                .tooltip(tip("Drag up for more of it, and sideways for where it starts")),
+                .tooltip(tip("Drag up for more of it, and sideways for where it starts"))
+                // On the side where nothing is added.
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-1.))
+                        .map(|s| if high { s.right(px(30.)) } else { s.left(px(30.)) })
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded_sm()
+                        .bg(theme::well().opacity(0.82))
+                        .whitespace_nowrap()
+                        .child(title(
+                            format!("{:.0}% {} {}", part * 100.0, if high { "from" } else { "under" }, format(&tune.spec(), freq)),
+                            16.,
+                        ).text_color(theme::text())),
+                ),
         )
         .into_any_element();
     let amounts = [0.0, 0.5, 1.0].map(|part: f32| (part, format!("{:.0}%", part * 100.0).into()));
-    let levels = [-20.0, -40.0, -60.0, -80.0].map(|db: f32| (studio_view::spectrum_height(db), format!("{db:.0}").into()));
     Frame {
         keys: if small {
             vec![]
         } else {
             vec![(theme::live(), "Your voice now".into()), (colour, if high { "Where sparkle is added" } else { "Where weight is added" }.into())]
         },
-        corner: (!small).then(|| if on { "Each scale has the colour of its line" } else { "Off: nothing is added" }.into()),
+        corner: (!small && !on).then(|| "Off: nothing is added".into()),
         rows: vec![Row {
             left: amounts.into(),
-            right: levels.into(),
-            tints: [Some(colour), Some(theme::live())],
+            right: vec![],
+            tints: [Some(colour), None],
             height: None,
             plot: Some(plot),
         }],
@@ -731,7 +742,7 @@ pub fn voice(app: &MicApp) -> Div {
         )
 }
 
-fn out(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
+fn out(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let to = |page| move |app: &mut MicApp, _: &mut Window, cx: &mut Context<MicApp>| app.open_page(page, cx);
     let (peak, muted, apps) = (app.trail.borrow().now(), app.muted(), app.hearing());
     let names = match apps.as_slice() {
@@ -754,7 +765,24 @@ fn out(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
         .rounded_lg()
         .overflow_hidden()
         .bg(theme::panel())
-        .child(voice(app).flex_1().min_h(px(if small { 190. } else { 240. })).rounded_none())
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .child(title("Apps that hear you", if small { 21. } else { 28. }))
+                .child(mic_view::hearers(app, cx)),
+        )
+        .map(|s| {
+            if crate::sound_view::voice_below(window) {
+                // The live voice stands under all columns, so here is what all the steps did together.
+                s.child(levels_plot(app, Step::Out, false, window, cx).flex_1().min_h(px(190.)).mx_4())
+            } else {
+                s.child(voice(app).flex_1().min_h(px(if small { 190. } else { 240. })).rounded_none())
+            }
+        })
         .child(
             div()
                 .flex()

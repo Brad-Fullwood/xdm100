@@ -170,7 +170,7 @@ pub fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     page.child(destinations(app, cx))
         .child(strips(app, cx))
         .child(programs(app, cx))
-        .child(crate::controls::panel().child(crate::mic_view::hearers(app, true, cx)))
+        .child(crate::controls::panel().gap_3().child(crate::controls::title("Apps that hear you", 23.)).child(crate::mic_view::hearers(app, cx)))
         .child(options(app, cx))
 }
 

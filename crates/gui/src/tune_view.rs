@@ -235,6 +235,8 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, cx: &mut Con
         .items_center()
         .gap_3()
         .children(keep(app, cx))
+        // What helps to decide stands apart from the decision.
+        .child(div().flex_1())
         .when(app.state.check.is_none(), |s| {
             s.child(button("tune-hear", Some("play"), "Hear yourself back", Look::Ink, cx, |app, _, _| {
                 app.send(Request::MicCheck(true))
@@ -293,6 +295,8 @@ fn keep(app: &MicApp, cx: &mut Context<MicApp>) -> Vec<gpui::Stateful<Div>> {
 fn card(found: &Finding) -> Div {
     let (colour, grade) = match found.grade {
         Grade::Good => (theme::live(), "Good"),
+        // What the new sound takes care of asks nothing of anyone.
+        Grade::Fair if matches!(found.what.as_str(), "Noise" | "Tone" | "S sounds") => (theme::live(), "Fixed"),
         Grade::Fair => (theme::amber(), "Could be better"),
         Grade::Poor => (theme::red(), "Needs you"),
     };
@@ -301,10 +305,9 @@ fn card(found: &Finding) -> Div {
         .min_w_0()
         .flex()
         .flex_col()
-        .justify_center()
         .gap_1()
         .px_4()
-        .py_3()
+        .py_4()
         .rounded_md()
         .bg(theme::well())
         .text_color(theme::text())

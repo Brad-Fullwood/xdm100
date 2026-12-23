@@ -950,7 +950,8 @@ pub fn menu(
     menu_and(app, id, shown, items, vec![], cx, move |app, i, _, cx| pick(app, i, cx))
 }
 
-/// The same with actions under the choices, counted on from them.
+/// The same with actions under the choices, counted on from them. What follows a line break in a choice is shown small
+/// under its name.
 pub fn menu_and(
     app: &MicApp,
     id: impl Into<SharedString>,
@@ -1051,7 +1052,13 @@ pub fn menu_and(
                         .child(div().w(px(16.)).flex_none().when(!glyph.is_empty(), |s| {
                             s.child(icon(glyph, 15., if i < first { theme::live() } else { theme::amber() }))
                         }))
-                        .child(div().min_w_0().truncate().child(label)),
+                        .child(match label.split_once('\n') {
+                            None => div().min_w_0().truncate().child(label),
+                            Some((name, words)) => div()
+                                .min_w_0()
+                                .child(div().truncate().child(name.to_owned()))
+                                .child(div().truncate().text_size(px(12.5)).line_height(px(15.)).text_color(theme::dim()).child(words.to_owned())),
+                        }),
                 );
             }
             s.child(
@@ -1096,7 +1103,7 @@ pub fn panel() -> Div {
         .bg(theme::panel())
 }
 
-/// A painted steel plate held on by four screws.
+/// A painted steel plate.
 pub fn plate(colour: Hsla) -> Div {
     div()
         .relative()
@@ -1117,28 +1124,6 @@ pub fn plate(colour: Hsla) -> Div {
             canvas(|_, _, _| (), |area, (), window, _| {
                 material::sheen(area, px(6.), window);
                 material::grain(area, window);
-                let inset = px(11.);
-                for (i, centre) in [
-                    point(area.left() + inset, area.top() + inset),
-                    point(area.right() - inset, area.top() + inset),
-                    point(area.left() + inset, area.bottom() - inset),
-                    point(area.right() - inset, area.bottom() - inset),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    window.paint_quad(quad(
-                        disc(centre, 4.5),
-                        px(4.5),
-                        gpui::rgb(0x8d877e),
-                        px(1.),
-                        theme::ink().opacity(0.55),
-                        BorderStyle::Solid,
-                    ));
-                    // Screws are never all turned the same way.
-                    let at = 0.5 + i as f32 * 0.9;
-                    line(around(centre, 3., at), around(centre, 3., at + PI), 1.3, theme::ink(), window);
-                }
             })
             .absolute()
             .inset_0(),
