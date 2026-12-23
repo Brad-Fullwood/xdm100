@@ -68,7 +68,7 @@ impl Control {
         };
         match self {
             Self::Gain => linear(
-                "Gain",
+                "Mic gain",
                 "dB",
                 0.0,
                 gain::MAX_DB as f64,
@@ -197,7 +197,6 @@ pub fn format(spec: &Spec, value: f64) -> String {
 #[derive(Clone, Copy)]
 pub struct Skin {
     pub text: Hsla,
-    pub soft: Hsla,
     pub accent: Hsla,
     /// The light ring of a dial.
     pub light: Hsla,
@@ -214,7 +213,6 @@ impl Skin {
 pub fn on_plate() -> Skin {
     Skin {
         text: theme::ink(),
-        soft: theme::ink().opacity(0.28),
         accent: theme::ink(),
         light: theme::glow(),
         lit: true,
@@ -224,7 +222,6 @@ pub fn on_plate() -> Skin {
 pub fn on_rack(accent: Hsla) -> Skin {
     Skin {
         text: theme::text(),
-        soft: theme::line(),
         accent,
         light: accent,
         lit: true,
@@ -440,7 +437,12 @@ pub fn dial(
                 .line_height(px(16.))
                 .whitespace_nowrap()
                 .text_color(skin.text)
-                .child(value.map_or("off".into(), |v| format(&spec, v))),
+                .child(match (value, control) {
+                    (Some(v), _) => format(&spec, v),
+                    // An effect that is off starts from here.
+                    (None, Control::Voice(_) | Control::PadVoice(_)) => format(&spec, spec.default),
+                    _ => "off".into(),
+                }),
         )
         .into_any_element()
 }
@@ -692,12 +694,14 @@ pub fn icon(name: &str, side: f32, colour: Hsla) -> Svg {
 struct Tip {
     text: SharedString,
     hint: Option<SharedString>,
+    /// Over the mouse, where it hides nothing that is being turned. GPUI puts every tooltip under the mouse and has
+    /// no setting for it, so the box takes no height and its content hangs over it.
+    above: bool,
 }
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .max_w(px(300.))
+        let words = div()
             .px_3()
             .py_2()
             .rounded_md()
@@ -714,7 +718,12 @@ impl Render for Tip {
                     .text_size(px(12.5))
                     .text_color(theme::ink().opacity(0.75))
                     .child(hint)
-            }))
+            }));
+        if self.above {
+            div().relative().w(px(270.)).h_0().child(words.absolute().left_0().bottom(px(64.)).w(px(270.)))
+        } else {
+            words.max_w(px(300.))
+        }
     }
 }
 
@@ -722,7 +731,7 @@ pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> A
     let text = text.into();
     move |_, cx| {
         let text = text.clone();
-        cx.new(|_| Tip { text, hint: None }).into()
+        cx.new(|_| Tip { text, hint: None, above: false }).into()
     }
 }
 
@@ -734,6 +743,7 @@ fn tip_with(
         cx.new(|_| Tip {
             text: text.into(),
             hint: Some(hint.into()),
+            above: true,
         })
         .into()
     }
@@ -949,6 +959,19 @@ pub fn menu(
     cx: &mut Context<MicApp>,
     pick: impl Fn(&mut MicApp, usize, &mut Context<MicApp>) + Clone + 'static,
 ) -> Div {
+    menu_and(app, id, shown, items, vec![], cx, move |app, i, _, cx| pick(app, i, cx))
+}
+
+/// The same with actions under the choices, counted on from them.
+pub fn menu_and(
+    app: &MicApp,
+    id: impl Into<SharedString>,
+    shown: impl Into<SharedString>,
+    items: Vec<(SharedString, bool)>,
+    actions: Vec<(&'static str, &'static str)>,
+    cx: &mut Context<MicApp>,
+    pick: impl Fn(&mut MicApp, usize, &mut Window, &mut Context<MicApp>) + Clone + 'static,
+) -> Div {
     let id = id.into();
     let open = app.menu.as_ref() == Some(&id);
     let shown = shown.into();
@@ -982,8 +1005,8 @@ pub fn menu(
                     app.menu = (app.menu.as_ref() != Some(&flips)).then(|| flips.clone());
                     cx.notify();
                 }))
-                .child(div().min_w_0().truncate().child(shown))
-                .child(icon("sliders-vertical", 14., theme::dim())),
+                .when(!shown.is_empty(), |s| s.child(div().min_w_0().truncate().child(shown)))
+                .child(icon("chevron-down", 16., theme::dim())),
         )
         .when(open, |s| {
             let mut list = div()
@@ -991,7 +1014,7 @@ pub fn menu(
                 .occlude()
                 .flex()
                 .flex_col()
-                .max_h(px(320.))
+                .max_h(px(420.))
                 .overflow_y_scroll()
                 .min_w(px(220.))
                 .max_w(px(420.))
@@ -1005,15 +1028,24 @@ pub fn menu(
                     app.menu = None;
                     cx.notify();
                 }));
-            for (i, (label, on)) in items.into_iter().enumerate() {
+            let first = items.len();
+            let rows = items
+                .into_iter()
+                .map(|(label, on)| (label, if on { "check" } else { "" }))
+                .chain(actions.into_iter().map(|(glyph, label)| (label.into(), glyph)));
+            for (i, (label, glyph)) in rows.enumerate() {
                 let pick = pick.clone();
                 let selector = format!("{id}-{i}");
+                if i == first && first > 0 {
+                    list = list.child(div().flex_none().h(px(1.)).my_1().bg(theme::line()));
+                }
                 list = list.child(
                     div()
                         .id(SharedString::from(selector.clone()))
                         .debug_selector(move || selector)
                         .tab_index(0)
                         .flex()
+                        .flex_none()
                         .items_center()
                         .gap_2()
                         .px_2()
@@ -1023,12 +1055,14 @@ pub fn menu(
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::line()))
                         .focus_visible(|s| s.bg(theme::line()))
-                        .on_click(cx.listener(move |app, _, _, cx| {
+                        .on_click(cx.listener(move |app, _, window, cx| {
                             app.menu = None;
-                            pick(app, i, cx);
+                            pick(app, i, window, cx);
                             cx.notify();
                         }))
-                        .child(div().w(px(16.)).when(on, |s| s.child(icon("check", 15., theme::live()))))
+                        .child(div().w(px(16.)).flex_none().when(!glyph.is_empty(), |s| {
+                            s.child(icon(glyph, 15., if i < first { theme::live() } else { theme::amber() }))
+                        }))
                         .child(div().min_w_0().truncate().child(label)),
                 );
             }
@@ -1127,7 +1161,7 @@ pub fn plate(colour: Hsla) -> Div {
 pub fn face(colour: Hsla) -> Div {
     plate(colour)
         .flex_1()
-        .min_w(px(330.))
+        .min_w_0()
         .px(px(24.))
         .py(px(18.))
         .gap_3()

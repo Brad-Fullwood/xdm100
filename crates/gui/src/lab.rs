@@ -148,6 +148,7 @@ impl Land {
     pub fn live() -> Self {
         let mut land = Self::new();
         land.go_live(true);
+        (land.eye, land.eye_to) = (Eye::STRIP, Eye::STRIP);
         land
     }
 
@@ -268,6 +269,7 @@ impl Land {
         let eye = Eye {
             turn: self.eye.turn + self.sway * 0.055 * (clock * 0.33).sin(),
             rise: self.eye.rise + self.sway * 0.05 * (clock * 0.21).cos(),
+            ..self.eye
         };
         if self.stale || self.shown.as_ref().is_none_or(|(_, was)| *was != size) {
             let shift = self.pushed.map_or(0.0, |when| (when.elapsed().as_secs_f32() / 0.05).min(1.5));
@@ -497,6 +499,7 @@ impl MicApp {
                     land.eye_to = Eye {
                         turn: (eye.turn - dx * 0.0016).clamp(-0.42, 0.42),
                         rise: (eye.rise + dy * 0.008).clamp(-0.9, 1.9),
+                        stretch: 1.0,
                     };
                     self.lab.hover = None;
                 }

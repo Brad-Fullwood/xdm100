@@ -410,12 +410,20 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
     };
     findings.push(if clipped {
         finding(Grade::Fair, "Level", "Your loudest words were distorted.".into(), set_gain)
-    } else if needed > gain::MAX_DB + 1.5 {
+    // A few dB short is made up on the computer, and the noise of the mic stays far below.
+    } else if needed > gain::MAX_DB + 9.0 {
         finding(
             Grade::Poor,
             "Level",
             format!("Too quiet, even at the full {:.0} dB of gain.", gain::MAX_DB),
             "Move the mic to about a hand's width from your mouth. Half the distance is 6 dB louder.",
+        )
+    } else if needed > gain::MAX_DB + 1.5 {
+        finding(
+            Grade::Fair,
+            "Level",
+            format!("A little quiet, at the full {:.0} dB of gain.", gain::MAX_DB),
+            "Steady level makes up for it. A hand's width from the mic is best.",
         )
     } else if needed > gain::MAX_DB - 6.0 {
         finding(

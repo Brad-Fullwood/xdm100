@@ -513,14 +513,16 @@ fn the_mic_check_starts_repeats_and_stops(cx: &mut TestAppContext) {
                 level_db: Some(-34),
                 raised_db: Some(14),
                 as_call: false,
+                peaks: (0..160).map(|i| i as u8).collect(),
+                tenths: 62,
             });
             app.receive(Update::Service(Event::State(state)), cx);
         });
         cx.run_until_parked();
     }
     click(cx, "mic-check-again");
-    click(cx, "check-call");
-    app.read_with(cx, |app, _| assert!(app.state.check.unwrap().as_call));
+    click(cx, "check-call-1");
+    app.read_with(cx, |app, _| assert!(app.state.check.as_ref().unwrap().as_call));
     click(cx, "mic-check");
     assert_eq!(
         requests(&sent),
@@ -759,7 +761,7 @@ fn a_small_window_scrolls(cx: &mut TestAppContext) {
     // The mouse is over the step tiles, and over the picture that a drag changes.
     for y in [300., 500.] {
         let from = centre(cx, "monitoring").y;
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position: point(px(400.), px(y)),
             delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-150.))),
             ..Default::default()
@@ -856,6 +858,59 @@ fn the_plain_mic_is_heard_for_a_moment_and_nothing_is_lost(cx: &mut TestAppConte
     });
     click(cx, "compare-0");
     app.read_with(cx, |app, _| assert_eq!((app.settings.sound.clone(), app.studio.clone()), mine));
+}
+
+#[gpui::test]
+fn the_sound_is_compared_with_a_saved_one(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
+    let mine = app.update(cx, |app, _| {
+        let mut sound = app.settings.sound.clone();
+        sound.set(Param::CompressorGain, 7.0);
+        app.presets.insert("Loud".into(), xdm100_core::settings::Preset { sound, studio: None });
+        app.settings.sound.clone()
+    });
+    app.update(cx, |app, cx| app.compare_with(Some("Loud".into()), cx));
+    assert_eq!(last_settings(&sent).sound.get(Param::CompressorGain), 7.0);
+    cx.run_until_parked();
+    click(cx, "compare-0");
+    assert_eq!(last_settings(&sent).sound, mine);
+}
+
+#[gpui::test]
+fn one_point_of_the_equaliser_is_left_out(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    show(&app, cx, Step::Equaliser);
+    app.update(cx, |app, cx| app.edit_band(3, cx, |b| b.gain = 6.0));
+    app.update(cx, |app, cx| {
+        app.band = 3;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "band-here");
+    let band = last_studio(&sent).eq.bands[3];
+    assert!(!band.on && band.gain == 6.0);
+    assert_eq!(band.gain_at(3500.0, 48_000.0), 0.0);
+    // Moving it asks for it again.
+    drag(cx, Control::BandGain(3), -20., Modifiers::default());
+    assert!(last_studio(&sent).eq.bands[3].on);
+}
+
+/// What someone needs while they talk is there before they scroll.
+#[gpui::test]
+fn a_small_window_starts_with_the_gain_and_the_dials(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, Firmware::CURRENT, Page::Mic);
+    cx.simulate_resize(size(px(760.), px(540.)));
+    for (step, picture, id) in [
+        (Step::Gate, "levels", "gate-here"),
+        (Step::Compressor, "levels", "compressor-here"),
+        (Step::Equaliser, "equaliser-plot", "band-here"),
+    ] {
+        show(&app, cx, step);
+        for id in [picture, id, "step-9"] {
+            let at = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} in {step:?}"));
+            assert!(at.bottom() < px(540.), "{id} in {step:?} ends at {:?}", at.bottom());
+        }
+    }
 }
 
 #[gpui::test]

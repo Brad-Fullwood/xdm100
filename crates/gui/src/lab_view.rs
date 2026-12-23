@@ -341,6 +341,11 @@ fn text_width(text: &SharedString, points: f32, window: &Window) -> f32 {
     f32::from(window.text_system().shape_line(text.clone(), px(points), &[run], None).width)
 }
 
+/// What the edges of a live land mean.
+pub fn paint_edges(land: &Land, window: &mut Window, cx: &mut App) {
+    paint_words(land, &[], true, 0.0, 1.0, window, cx);
+}
+
 /// Words along the front edge, and what the edges mean.
 fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from: f64, secs: f64, window: &mut Window, cx: &mut App) {
     let Some(camera) = land.camera else { return };

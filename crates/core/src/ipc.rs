@@ -104,6 +104,8 @@ pub enum Request {
     ListCalls,
     /// Forget all past calls. Their recordings stay.
     ClearCalls,
+    /// Forget the past call that started then. Its recording stays.
+    ForgetCall(u64),
     SetWords(WordsSettings),
     DownloadModel,
     /// Delete the speech model, or stop its download.
@@ -156,6 +158,8 @@ pub struct Meters {
     pub studio: StudioMeters,
     /// Seconds into the part that [`Request::Taste`] plays.
     pub taste: Option<f32>,
+    /// How far the mic check has played its words, from 0 to 1.
+    pub check: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,7 +184,7 @@ pub enum CheckPhase {
     Playing,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CheckState {
     pub phase: CheckPhase,
@@ -190,6 +194,9 @@ pub struct CheckState {
     pub raised_db: Option<i32>,
     /// It is played as a call sends it.
     pub as_call: bool,
+    /// The loudest point of each slice of the last words, from 0 to 255, and their length.
+    pub peaks: Vec<u8>,
+    pub tenths: u32,
 }
 
 /// What a program that uses a microphone hears.

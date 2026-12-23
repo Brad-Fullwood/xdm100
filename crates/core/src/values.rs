@@ -96,7 +96,7 @@ impl Param {
             Self::GateAttack => log("Attack", "ms", 0.1, 1000.0, 30.0),
             Self::GateHold => log("Hold", "ms", 50.0, 2000.0, 50.0),
             Self::GateRelease => log("Release", "ms", 50.0, 2000.0, 200.0),
-            Self::GateHysteresis => linear("Hysteresis", "%", 0.0, 100.0, 20.0),
+            Self::GateHysteresis => linear("Steadiness", "%", 0.0, 100.0, 20.0),
             Self::CompressorThreshold => linear("Threshold", "dB", -60.0, 0.0, -25.0),
             Self::CompressorRatio => linear("Ratio", ":1", 1.5, 4.5, 2.0),
             Self::CompressorAttack => log("Attack", "ms", 0.1, 10.0, 0.7),

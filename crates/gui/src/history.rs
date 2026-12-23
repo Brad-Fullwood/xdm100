@@ -6,7 +6,7 @@ use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
-use xdm100_core::ipc::Meters;
+use xdm100_core::{ipc::Meters, studio::spectrum_freq};
 
 /// Seconds on screen.
 pub const SPAN: f32 = 8.0;
@@ -14,8 +14,6 @@ pub const SPAN: f32 = 8.0;
 const LATE: f32 = 0.1;
 /// The lowest level on screen, in dB. The top is 0.
 pub const FLOOR: f32 = -66.0;
-/// The cut that reaches half way down the screen, in dB.
-const CUT: f32 = 24.0;
 
 /// Levels in dB, before and after each stage.
 #[derive(Clone, Copy)]
@@ -25,6 +23,8 @@ pub struct Reading {
     pub gate: Option<[f32; 2]>,
     pub compressor: Option<[f32; 2]>,
     pub studio: [f32; 2],
+    /// The loudest part of the notes that an S is made of.
+    pub sharp: f32,
     pub clean: f32,
     pub deess: f32,
     pub steady: f32,
@@ -39,12 +39,16 @@ impl History {
     pub fn hear(&mut self, meters: &Meters) {
         let now = Instant::now();
         // Readings are 50 ms apart, but a busy moment hands over several at once.
-        let at = self.readings.back().map(|last| last.at + Duration::from_millis(50)).map_or(now, |next| {
-            let off = if next > now { next - now } else { now - next };
-            match off < Duration::from_millis(250) {
-                true if next > now => next - off / 10,
-                true => next + off / 10,
-                false => now,
+        let at = self.readings.back().map_or(now, |last| {
+            let next = last.at + Duration::from_millis(50);
+            if next > now + Duration::from_millis(250) {
+                last.at + Duration::from_millis(10)
+            } else if next > now {
+                next - (next - now) / 10
+            } else if now - next < Duration::from_millis(250) {
+                next + (now - next) / 10
+            } else {
+                now
             }
         });
         let studio = &meters.studio;
@@ -54,6 +58,12 @@ impl History {
             gate: meters.gate.map(|p| p.map(decibels)),
             compressor: meters.compressor.map(|p| p.map(decibels)),
             studio: studio.peaks.map(decibels),
+            sharp: studio
+                .before
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| (4500.0..11_000.0).contains(&spectrum_freq(*i)))
+                .fold(-100.0, |top, (_, db)| top.max(*db)),
             clean: studio.clean,
             deess: studio.deess,
             steady: studio.steady,
@@ -61,6 +71,12 @@ impl History {
         while self.readings.front().is_some_and(|r| now.saturating_duration_since(r.at) > Duration::from_secs_f32(SPAN + 1.0)) {
             self.readings.pop_front();
         }
+    }
+
+    /// The last `count` input levels as parts of full scale, newest last.
+    pub fn latest(&self, count: usize) -> Vec<f32> {
+        let from = self.readings.len().saturating_sub(count);
+        self.readings.iter().skip(from).map(|r| 10f32.powf(r.input / 20.0)).collect()
     }
 
     /// The loudest moment of the last `secs` seconds, in dB, and the level most of the talking has.
@@ -77,15 +93,25 @@ impl History {
     }
 }
 
-/// One way to look at the history.
+/// One way to look at the history: the level before and after a step, in dB.
 #[derive(Clone)]
 pub struct View {
     pub levels: fn(&Reading) -> [f32; 2],
-    /// dB taken off, or added when above 0.
-    pub change: fn(&Reading) -> f32,
     pub colour: Hsla,
-    /// It can also turn up, so its line rests lower.
-    pub both_ways: bool,
+    /// A step that is off has no second level.
+    pub on: bool,
+}
+
+/// What a step adds or takes off, in dB, on a scale of its own.
+#[derive(Clone)]
+pub struct Change {
+    pub of: fn(&Reading) -> f32,
+    /// The ends of the scale.
+    pub top: f32,
+    pub bottom: f32,
+    pub colour: Hsla,
+    /// A mark over each moment that is caught.
+    pub marks: bool,
 }
 
 pub fn level_height(db: f32) -> f32 {
@@ -117,45 +143,76 @@ fn rule(area: Bounds<Pixels>, up: f32, colour: Hsla, window: &mut Window) {
     window.paint_quad(fill(Bounds::new(point(area.left(), y), size(area.size.width, px(1.))), colour));
 }
 
-/// The levels as they scroll by: before in grey, after in the module's colour, and what it takes off
-/// hanging from the top.
+fn across(area: Bounds<Pixels>, secs: f32) -> Pixels {
+    area.right() - area.size.width * ((secs - LATE) / SPAN)
+}
+
+fn seconds(area: Bounds<Pixels>, window: &mut Window) {
+    for second in 1..SPAN as usize {
+        let line = Bounds::new(point(across(area, second as f32 + LATE), area.top()), size(px(1.), area.size.height));
+        window.paint_quad(fill(line, theme::line().opacity(0.25)));
+    }
+}
+
+/// The levels as they scroll by: before in grey, after in the colour of the step. What the step takes out is the grey
+/// that stays between the two.
 pub fn paint(area: Bounds<Pixels>, history: &History, view: &View, window: &mut Window) {
     for db in [-12.0, -24.0, -36.0, -48.0, -60.0] {
         rule(area, level_height(db), theme::line().opacity(0.45), window);
     }
-    let across = |secs: f32| area.right() - area.size.width * ((secs - LATE) / SPAN);
-    for second in 1..SPAN as usize {
-        let line = Bounds::new(point(across(second as f32 + LATE), area.top()), size(px(1.), area.size.height));
-        window.paint_quad(fill(line, theme::line().opacity(0.25)));
-    }
+    seconds(area, window);
     let readings: Vec<&Reading> = history.readings.iter().collect();
     if readings.len() < 2 {
         return;
     }
-    let xs: Vec<Pixels> = readings.iter().map(|r| across(r.at.elapsed().as_secs_f32())).collect();
-    let line = |of: &dyn Fn(&Reading) -> f32| -> Vec<Point<Pixels>> {
-        readings.iter().zip(&xs).map(|(r, x)| point(*x, area.bottom() - area.size.height * of(r))).collect()
+    let xs: Vec<Pixels> = readings.iter().map(|r| across(area, r.at.elapsed().as_secs_f32())).collect();
+    let line = |which: usize| -> Vec<Point<Pixels>> {
+        let height = |r: &Reading| level_height((view.levels)(r)[which]);
+        readings.iter().zip(&xs).map(|(r, x)| point(*x, area.bottom() - area.size.height * height(r))).collect()
     };
     let ground = xs.iter().map(|x| point(*x, area.bottom()));
     window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
-        let before = line(&|r| level_height((view.levels)(r)[0]));
-        ribbon(&before, ground.clone(), theme::text().opacity(0.17), window);
-        stroke(&before, 1.2, theme::text().opacity(0.42), window);
-        let after = line(&|r| level_height((view.levels)(r)[1]));
-        ribbon(&after, ground, view.colour.opacity(0.34), window);
-        stroke(&after, 5.0, view.colour.opacity(0.18), window);
-        stroke(&after, 2.0, view.colour, window);
-        // The change has its own scale, from the top or from a line under it.
-        let rest = if view.both_ways { 0.78 } else { 1.0 };
-        let change = line(&|r| {
-            let db = (view.change)(r);
-            rest + db / CUT * if view.both_ways { 0.44 } else { 0.5 }
-        });
-        let zero = xs.iter().map(|x| point(*x, area.bottom() - area.size.height * rest));
-        ribbon(&change, zero, theme::red().opacity(0.30), window);
-        stroke(&change, 2.0, theme::mix(theme::red(), theme::text(), 0.25), window);
-        if view.both_ways {
-            rule(area, rest, theme::red().opacity(0.5), window);
+        let before = line(0);
+        ribbon(&before, ground.clone(), theme::text().opacity(if view.on { 0.30 } else { 0.10 }), window);
+        stroke(&before, 1.4, theme::text().opacity(if view.on { 0.62 } else { 0.35 }), window);
+        if view.on {
+            let after = line(1);
+            ribbon(&after, ground.clone(), theme::well().opacity(0.55), window);
+            ribbon(&after, ground, view.colour.opacity(0.36), window);
+            stroke(&after, 5.0, view.colour.opacity(0.18), window);
+            stroke(&after, 2.0, view.colour, window);
+        }
+    });
+}
+
+/// What the step does, second by second, under the levels.
+pub fn paint_change(area: Bounds<Pixels>, history: &History, change: &Change, window: &mut Window) {
+    seconds(area, window);
+    let place = |db: f32| {
+        let part = (change.top - db) / (change.top - change.bottom);
+        area.top() + px(4.) + (area.size.height - px(8.)) * part.clamp(0.0, 1.0)
+    };
+    let line = Bounds::new(point(area.left(), place(0.0)), size(area.size.width, px(1.)));
+    window.paint_quad(fill(line, theme::text().opacity(0.35)));
+    let readings: Vec<&Reading> = history.readings.iter().collect();
+    if readings.len() < 2 {
+        return;
+    }
+    let points: Vec<_> = readings
+        .iter()
+        .map(|r| point(across(area, r.at.elapsed().as_secs_f32()), place((change.of)(r))))
+        .collect();
+    window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
+        ribbon(&points, points.iter().map(|p| point(p.x, place(0.0))).collect::<Vec<_>>().into_iter(), change.colour.opacity(0.42), window);
+        stroke(&points, 2.0, change.colour, window);
+        if change.marks {
+            let cut = |i: usize| -(change.of)(readings[i]);
+            for i in 1..readings.len() - 1 {
+                if cut(i) > 1.5 && cut(i) > cut(i - 1) && cut(i) >= cut(i + 1) {
+                    let dot = Bounds::centered_at(points[i], size(px(9.), px(9.)));
+                    window.paint_quad(fill(dot, theme::text()).corner_radii(px(4.5)));
+                }
+            }
         }
     });
 }

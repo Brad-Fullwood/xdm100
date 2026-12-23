@@ -37,6 +37,13 @@ pub struct Band {
     /// dB
     pub gain: f64,
     pub q: f64,
+    /// Off keeps the point where it is, without effect.
+    #[serde(default = "yes")]
+    pub on: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Band {
@@ -72,6 +79,9 @@ impl Band {
 
     /// How much it changes this frequency, in dB.
     pub fn gain_at(&self, freq: f64, rate: f64) -> f64 {
+        if !self.on {
+            return 0.0;
+        }
         let [b0, b1, b2, a1, a2] = self.coefficients(rate);
         let (sin, cos) = (std::f64::consts::TAU * freq / rate).sin_cos();
         let (sin2, cos2) = (2.0 * sin * cos, 2.0 * cos * cos - 1.0);
@@ -100,7 +110,7 @@ pub const BANDS: [(&str, &str); 5] = [
 
 impl Default for Eq {
     fn default() -> Self {
-        let band = |shape, freq, q| Band { shape, freq, gain: 0.0, q };
+        let band = |shape, freq, q| Band { shape, freq, gain: 0.0, q, on: true };
         Self {
             on: false,
             bands: [
@@ -247,7 +257,7 @@ mod tests {
 
     #[test]
     fn bands_change_the_sound_where_they_should() {
-        let band = |shape, freq| Band { shape, freq, gain: 6.0, q: 0.9 };
+        let band = |shape, freq| Band { shape, freq, gain: 6.0, q: 0.9, on: true };
         for (band, at, far) in [
             (band(Shape::LowShelf, 200.0), 30.0, 5000.0),
             (band(Shape::Bell, 1000.0), 1000.0, 50.0),

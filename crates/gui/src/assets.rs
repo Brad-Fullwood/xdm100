@@ -17,6 +17,7 @@ icons![
     "refresh-cw", "repeat", "sliders-vertical", "speaker", "square", "trash-2", "triangle-alert",
     "unlink", "upload", "volume-2", "volume-x", "wand", "x", "keyboard", "users", "sparkles", "scissors",
     "search", "copy", "file-text", "clock", "audio-waveform", "undo-2", "redo-2", "captions", "gauge",
+    "chevron-down",
 ];
 
 pub struct Assets;

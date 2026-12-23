@@ -36,6 +36,8 @@ const SETTLE: usize = RATE / 2;
 const SILENT_DB: f32 = -85.0;
 /// Takes are played at this average level, so that a quiet mic can be judged by its sound.
 const PLAY_DB: f32 = -20.0;
+/// Slices of the take in its picture.
+const SLICES: usize = 160;
 
 pub struct MicCheck {
     phase: CheckPhase,
@@ -51,6 +53,9 @@ pub struct MicCheck {
     peak: f32,
     level_db: Option<f32>,
     gain_db: f32,
+    /// The picture of a finished take, and its length in tenths of a second.
+    peaks: Vec<u8>,
+    tenths: u32,
     studio: StudioChain,
     voice: VoiceFxProcessor,
     /// Set while the take is played as a call sends it.
@@ -71,6 +76,8 @@ impl Default for MicCheck {
             peak: 0.0,
             level_db: None,
             gain_db: 0.0,
+            peaks: vec![],
+            tenths: 0,
             studio: StudioChain::default(),
             voice: VoiceFxProcessor::new(SAMPLE_RATE),
             call: None,
@@ -85,7 +92,14 @@ impl MicCheck {
             level_db: self.level_db.map(|db| db.round() as i32),
             raised_db: self.level_db.map(|_| self.gain_db.round() as i32),
             as_call: self.call.is_some(),
+            peaks: if self.level_db.is_some() { self.peaks.clone() } else { vec![] },
+            tenths: if self.level_db.is_some() { self.tenths } else { 0 },
         }
+    }
+
+    /// How far it has played, from 0 to 1.
+    pub fn played(&self) -> Option<f32> {
+        (self.phase == CheckPhase::Playing).then(|| self.pos as f32 / self.take.len().max(1) as f32)
     }
 
     /// Play as a call sends it, or as it is. A take that plays goes on, so the two can be compared.
@@ -169,6 +183,15 @@ impl MicCheck {
         let level = 10.0 * (self.power.0 / self.power.1.max(1) as f64 + 1e-12).log10() as f32;
         let headroom = -1.0 - 20.0 * self.peak.max(1e-6).log10();
         self.gain_db = (PLAY_DB - level).clamp(-12.0, 36.0).min(headroom);
+        let loud = db_to_lin(self.gain_db) * 255.0;
+        let slice = self.take.len().div_ceil(SLICES).max(1);
+        self.peaks = self
+            .take
+            .make_contiguous()
+            .chunks(slice)
+            .map(|part| (part.iter().flatten().fold(0.0f32, |top, s| top.max(s.abs())) * loud) as u8)
+            .collect();
+        self.tenths = (self.take.len() * 10 / RATE) as u32;
         self.level_db = Some(level);
         self.pos = 0;
         self.phase = CheckPhase::Playing;
@@ -261,7 +284,11 @@ mod tests {
             assert_eq!(check.state().phase, CheckPhase::Waiting);
         }
         assert_eq!(check.state().level_db, Some(-37));
-        assert_eq!(check.state().raised_db, Some(17));
+        let state = check.state();
+        assert_eq!(state.raised_db, Some(17));
+        assert!((20..28).contains(&state.tenths), "{}", state.tenths);
+        assert!(state.peaks.len() > 100 && state.peaks[state.peaks.len() / 2] > 25);
+        assert_eq!(check.played(), None);
     }
 
     #[test]
@@ -273,6 +300,7 @@ mod tests {
         assert_eq!(check.state().phase, CheckPhase::Waiting);
         check.replay();
         assert!(peak(&feed(&mut check, 1.0, 0.0005)) > 0.1);
+        assert!(check.played().is_some_and(|part| (0.3..0.9).contains(&part)));
     }
 
     #[test]

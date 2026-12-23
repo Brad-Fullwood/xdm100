@@ -15,6 +15,8 @@ const AWAY: f32 = 3.5;
 /// The pitch line floats over the back edge.
 /// Room under the front edge, in pixels, for two lines of words.
 const WORDS: f32 = 48.0;
+/// Room over a strip for its title.
+const TITLE: f32 = 40.0;
 const LINE_LOW: f32 = 0.52;
 const LINE_TALL: f32 = 0.20;
 
@@ -92,12 +94,25 @@ impl Heights {
 }
 
 /// Where the eye is. Seen from the front, both are 0.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Eye {
     /// To the side, in radians.
     pub turn: f32,
     /// Up or down.
     pub rise: f32,
+    /// How many times wider than true the land may be drawn to fill a low, wide picture.
+    pub stretch: f32,
+}
+
+impl Default for Eye {
+    fn default() -> Self {
+        Self { turn: 0.0, rise: 0.0, stretch: 1.0 }
+    }
+}
+
+impl Eye {
+    /// For a strip along the page.
+    pub const STRIP: Self = Self { turn: 0.0, rise: -0.55, stretch: 4.0 };
 }
 
 /// Turns places of the land into points of the picture.
@@ -106,26 +121,31 @@ pub struct Camera {
     sin: f32,
     cos: f32,
     up: f32,
-    zoom: f32,
+    /// Across and up.
+    zoom: [f32; 2],
     middle: [f32; 2],
 }
 
 impl Camera {
     pub fn new(w: f32, h: f32, eye: Eye) -> Self {
         let (sin, cos) = eye.turn.sin_cos();
-        let mut camera = Self { sin, cos, up: 1.75 + eye.rise, zoom: 1.0, middle: [0.0; 2] };
+        let mut camera = Self { sin, cos, up: 1.75 + eye.rise, zoom: [1.0; 2], middle: [0.0; 2] };
         // As large as fits, with the melody over the back edge.
-        let back = LINE_LOW + LINE_TALL;
+        let back = if eye.stretch > 1.0 { HIGH } else { LINE_LOW + LINE_TALL };
         let corners = [(-HALF, -1.0, 0.0), (HALF, -1.0, 0.0), (-HALF, 1.0, 0.0), (HALF, 1.0, 0.0), (-HALF, 1.0, back), (HALF, 1.0, back)]
             .map(|(x, z, height)| camera.place(x, z * DEEP / 2.0, height));
+        let words = if eye.stretch > 1.0 { 28.0 } else { WORDS };
         let ends = |i: usize| {
             corners.iter().fold([f32::MAX, f32::MIN], |[low, high], c| [low.min(c[i]), high.max(c[i])])
         };
         let ([left, right], [top, bottom]) = (ends(0), ends(1));
-        camera.zoom = (w * 0.87 / (right - left)).min((h - WORDS) * 0.97 / (bottom - top));
+        let (across, up) = (w * 0.87 / (right - left), (h - words - if eye.stretch > 1.0 { TITLE } else { 0.0 }).max(40.0) * 0.97 / (bottom - top));
+        // A strip may be drawn taller than true too, so that it fills a high picture.
+        let up = up.min(if eye.stretch > 1.0 { across * 2.0 } else { across });
+        camera.zoom = [across.min(up * eye.stretch), up];
         camera.middle = [
-            w * 0.475 - camera.zoom * (left + right) / 2.0,
-            h - WORDS - camera.zoom * bottom,
+            w * 0.475 - camera.zoom[0] * (left + right) / 2.0,
+            h - words - camera.zoom[1] * bottom,
         ];
         camera
     }
@@ -135,8 +155,8 @@ impl Camera {
         let across = x * self.cos - z * self.sin;
         let depth = AWAY + x * self.sin + z * self.cos;
         [
-            self.middle[0] + self.zoom * across / depth,
-            self.middle[1] + self.zoom * (self.up - height) / depth,
+            self.middle[0] + self.zoom[0] * across / depth,
+            self.middle[1] + self.zoom[1] * (self.up - height) / depth,
         ]
     }
 
@@ -147,8 +167,8 @@ impl Camera {
 
     /// The part of the time and the note that lie flat under a point of the picture.
     pub fn under(&self, x: f32, y: f32) -> Option<[f32; 2]> {
-        let depth = self.zoom * self.up / (y - self.middle[1]).max(1.0);
-        let across = (x - self.middle[0]) / self.zoom * depth;
+        let depth = self.zoom[1] * self.up / (y - self.middle[1]).max(1.0);
+        let across = (x - self.middle[0]) / self.zoom[0] * depth;
         let deep = depth - AWAY;
         let (gx, gz) = (across * self.cos + deep * self.sin, deep * self.cos - across * self.sin);
         let (time, note) = ((gx / HALF + 1.0) / 2.0, 0.5 - gz / DEEP);
@@ -285,7 +305,7 @@ pub fn draw(w: usize, h: usize, eye: Eye, scene: &Scene) -> Vec<u8> {
 
 fn draw_column(column: &mut [Rgb], x: f32, camera: &Camera, land: &Land, scene: &Scene) {
     let h = column.len() as f32;
-    let across = (x - camera.middle[0]) / camera.zoom;
+    let across = (x - camera.middle[0]) / camera.zoom[0];
     // From the eye through this column, over the ground: `from + depth * along`.
     let along = [across * camera.cos + camera.sin, camera.cos - across * camera.sin];
     let from = [-AWAY * camera.sin, -AWAY * camera.cos];
@@ -311,7 +331,7 @@ fn draw_column(column: &mut [Rgb], x: f32, camera: &Camera, land: &Land, scene: 
         return;
     }
     let steps = ((far - near) * 210.0).ceil() as usize;
-    let screen = |height: f32, depth: f32| camera.middle[1] + camera.zoom * (camera.up - height) / depth;
+    let screen = |height: f32, depth: f32| camera.middle[1] + camera.zoom[1] * (camera.up - height) / depth;
     // Everything below this is drawn already.
     let mut top = screen(0.0, near).min(h);
     let mut last = [0.0f32; 3];
@@ -376,7 +396,7 @@ fn draw_column(column: &mut [Rgb], x: f32, camera: &Camera, land: &Land, scene: 
 
 /// The melody as a line of light over the back edge.
 fn draw_pitch(column: &mut [Rgb], x: f32, camera: &Camera, scene: &Scene) {
-    let across = (x - camera.middle[0]) / camera.zoom;
+    let across = (x - camera.middle[0]) / camera.zoom[0];
     let along = [across * camera.cos + camera.sin, camera.cos - across * camera.sin];
     let from = [-AWAY * camera.sin, -AWAY * camera.cos];
     let depth = (DEEP / 2.0 - from[1]) / along[1];
@@ -390,12 +410,12 @@ fn draw_pitch(column: &mut [Rgb], x: f32, camera: &Camera, scene: &Scene) {
         return;
     }
     let hz = a + (b - a) * row.fract();
-    let y = camera.middle[1] + camera.zoom * (camera.up - (LINE_LOW + LINE_TALL * hz) * scene.grown) / depth;
+    let y = camera.middle[1] + camera.zoom[1] * (camera.up - (LINE_LOW + LINE_TALL * hz) * scene.grown) / depth;
     let near = scene.head.map_or(0.5, |head| {
         let ago = head - row;
         if ago < 0.0 { 0.30 } else { 0.42 + 1.4 * (-ago / 14.0).exp() }
     });
-    let lean = 1.0 / (1.0 + ((b - a) * LINE_TALL * camera.zoom / depth * 0.35).powi(2));
+    let lean = 1.0 / (1.0 + ((b - a) * LINE_TALL * camera.zoom[1] / depth * 0.35).powi(2));
     let tint = [1.0, 0.93, 0.80];
     let (first, last) = ((y - 14.0).max(0.0) as usize, ((y + 14.0).max(0.0) as usize).min(column.len()));
     for (i, point) in column.iter_mut().enumerate().take(last).skip(first) {
@@ -503,8 +523,8 @@ mod tests {
         let (w, h) = (1240, 470);
         for (name, eye, head, second) in [
             ("a", Eye::default(), None, vec![0.0; rows]),
-            ("b", Eye { turn: 0.12, rise: 0.0 }, Some(rows as f32 * 0.4), vec![1.0; rows]),
-            ("c", Eye { turn: -0.35, rise: 0.4 }, Some(rows as f32 * 0.5), wave(rows, rows as f32 * 0.5, 0.35)),
+            ("b", Eye { turn: 0.12, ..Eye::default() }, Some(rows as f32 * 0.4), vec![1.0; rows]),
+            ("c", Eye { turn: -0.35, rise: 0.4, stretch: 1.0 }, Some(rows as f32 * 0.5), wave(rows, rows as f32 * 0.5, 0.35)),
         ] {
             let scene = Scene { heights: &heights, second: &second, pitch: &pitch, head, colours: COLOURS, ground: [0.070, 0.063, 0.058], shift: 0.0, grown: 1.0 };
             let since = std::time::Instant::now();

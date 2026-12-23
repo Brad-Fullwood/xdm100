@@ -38,6 +38,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         None => page.child(note("Checking the mic")),
         Some(Ok(_)) => page.child(steps(app, &latest, up_to_date, cx)),
     }
+    .child(crate::mic_view::knob_press(app, cx))
 }
 
 fn again(cx: &mut Context<MicApp>) -> Div {

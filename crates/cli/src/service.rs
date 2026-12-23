@@ -830,6 +830,7 @@ impl Service {
             Request::CallNotes(on) => self.call(Do::Notes(on)),
             Request::ListCalls => return self.call(Do::List),
             Request::ClearCalls => self.call(Do::Clear),
+            Request::ForgetCall(started) => self.call(Do::Forget(started)),
             // Speech to text
             Request::SetWords(settings) => {
                 if let Err(e) = settings::save_words(&settings) {

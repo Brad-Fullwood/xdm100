@@ -31,12 +31,12 @@ use std::{
 };
 use xdm100_core::{
     calls::{Call, CallSettings, PastCall},
-    ipc::{Event, Request, State},
+    ipc::{Event, Hears, Request, State},
     mixer::{FADER, Mix, Mixer, MixerAction, Pad, PadAction, Pads, Sample, Send, Source, Tracks, Voice},
     protocol::Firmware,
     recording::{ExportFormat, ExportPreset, RecordingEntry},
     settings::{self, Preset, Settings, Sound},
-    studio::{Band, Studio, StudioMeters},
+    studio::{Band, Studio, StudioMeters, Tune},
     words::WordsSettings,
 };
 
@@ -113,8 +113,8 @@ impl Page {
 /// Everything that shapes the voice, to go back to.
 #[derive(Clone, PartialEq)]
 pub struct Whole {
-    sound: Sound,
-    studio: Studio,
+    pub(crate) sound: Sound,
+    pub(crate) studio: Studio,
 }
 
 /// Changes closer together than this are undone in one step, such as the turn of a dial.
@@ -193,6 +193,10 @@ pub struct MicApp {
     changed_at: Option<Instant>,
     /// The user's sound, while the plain mic is heard in its place.
     pub(crate) kept: Option<Whole>,
+    /// The saved sound to compare with. None is the plain mic.
+    pub(crate) against: Option<String>,
+    /// How far the mic check has played, from 0 to 1.
+    pub(crate) check_played: Option<f32>,
     /// The saved sound that was used last.
     pub(crate) base: Option<String>,
     /// The next frame of the live pictures.
@@ -245,8 +249,6 @@ pub struct MicApp {
     pub(crate) assist: Assist,
     pub(crate) output: Peak,
     /// The mic's own meter, for the header.
-    pub(crate) output_trail: Shared<Trail>,
-    pub(crate) ribbon: Shared<Screen>,
     pub(crate) gate: [Peak; 2],
     pub(crate) compressor: [Peak; 2],
     pub(crate) channel_meters: BTreeMap<String, [Peak; 2]>,
@@ -323,6 +325,8 @@ impl MicApp {
             redo: Vec::new(),
             changed_at: None,
             kept: None,
+            against: None,
+            check_played: None,
             base: None,
             frame: None,
             started: Instant::now(),
@@ -365,8 +369,6 @@ impl MicApp {
             gain_edited: None,
             assist: Assist::Idle,
             output: Peak::new(),
-            output_trail: Rc::new(RefCell::new(Trail::new())),
-            ribbon: hero::screen(),
             gate: [Peak::new(); 2],
             compressor: [Peak::new(); 2],
             channel_meters: BTreeMap::new(),
@@ -461,8 +463,8 @@ impl MicApp {
                     self.lab.land.borrow_mut().hear(&meters.studio);
                 }
                 self.hear_taste(meters.taste);
+                self.check_played = meters.check;
                 self.studio_meters = meters.studio;
-                self.output_trail.borrow_mut().hear(meters.output, meters.output);
                 update_all(&mut self.channel_meters, meters.channels);
                 update_all(&mut self.mix_meters, meters.mixes);
             }
@@ -598,9 +600,13 @@ impl MicApp {
         match (plain, self.kept.take()) {
             (true, None) => {
                 let whole = self.whole();
-                let mut other = whole.clone();
-                other.sound.enabled.clear();
-                other.studio.on = false;
+                let against = self.against.as_ref().and_then(|name| self.saved(name));
+                let other = against.unwrap_or_else(|| {
+                    let mut plain = whole.clone();
+                    plain.sound.enabled.clear();
+                    plain.studio.on = false;
+                    plain
+                });
                 self.kept = Some(whole);
                 self.put(other, cx);
             }
@@ -609,12 +615,32 @@ impl MicApp {
         }
     }
 
+    /// Compare with a saved sound, or with the plain mic, and hear it at once.
+    pub(crate) fn compare_with(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        self.hear_plain(false, cx);
+        self.against = name;
+        self.hear_plain(true, cx);
+    }
+
+    /// The programs that hear the mic, each once, however many streams it opens.
+    pub(crate) fn hearing(&self) -> Vec<&str> {
+        let ours = self.state.listeners.iter().filter(|l| !matches!(l.hears, Hears::Other(_)));
+        let mut names: Vec<&str> = ours.map(|l| l.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    pub(crate) fn muted(&self) -> bool {
+        self.state.mic.as_ref().is_some_and(|m| m.muted)
+    }
+
     pub(crate) fn sound_names(&self) -> Vec<String> {
         let own = self.presets.keys().cloned();
         own.chain(settings::builtin_presets().map(|(name, _)| name.to_owned())).collect()
     }
 
-    fn saved(&self, name: &str) -> Option<Whole> {
+    pub(crate) fn saved(&self, name: &str) -> Option<Whole> {
         let own = self.presets.get(name).map(|p| Whole {
             sound: p.sound.clone(),
             studio: p.studio.clone().unwrap_or_else(|| self.studio.clone()),
@@ -642,6 +668,10 @@ impl MicApp {
 
     /// The sound in use, and whether it has been changed since it was saved.
     pub(crate) fn sound_name(&self) -> (String, bool) {
+        // The set-up listens to the plain mic for a moment, which is not a change of the sound.
+        if let (Some(Tune::Quiet { .. } | Tune::Speak { .. }), Some(name)) = (&self.state.tune, &self.base) {
+            return (name.clone(), false);
+        }
         let now = self.kept.clone().unwrap_or_else(|| self.whole());
         match self.base.as_ref().and_then(|name| Some((name, self.saved(name)?))) {
             Some((name, saved)) => (name.clone(), saved != now),
@@ -680,6 +710,8 @@ impl MicApp {
         change: impl FnOnce(&mut Band),
     ) {
         self.edit_studio(cx, |s| {
+            // Moving a point that is off asks for it.
+            s.eq.bands[band].on = true;
             change(&mut s.eq.bands[band]);
             studio_view::switch(s, |s| s.eq.on = true);
         });

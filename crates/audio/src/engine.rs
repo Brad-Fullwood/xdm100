@@ -289,6 +289,7 @@ impl MixEngine {
                 }
                 if let Some(check) = &mut self.check {
                     check.play(&mut bus, &self.studio, &effective_voice);
+                    meters.check = check.played();
                 }
             }
             if mix == Mix::Recording && self.recorder.is_recording() {

@@ -1,10 +1,13 @@
 //! Voice set-up: it listens to the room and to the voice, and says what it heard and changed.
 use crate::{
     app::MicApp,
-    controls::{Look, button, lamp, panel, title},
+    chart::{Frame, Row},
+    controls::{Look, about, button, icon, lamp, plate, title},
+    editors::level_marks,
+    history::{self, View},
     theme,
 };
-use gpui::{Context, Div, Role, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, FontWeight, Role, SharedString, canvas, div, prelude::*, px};
 use xdm100_core::{
     ipc::Request,
     studio::{Finding, Grade, Tune, TuneReport, TuneStep},
@@ -18,40 +21,67 @@ from me. Thanks for listening.";
 
 const LIGHTS: usize = 40;
 
-pub fn render(app: &MicApp, tune: &Tune, cx: &mut Context<MicApp>) -> Div {
+pub fn render(app: &MicApp, tune: &Tune, small: bool, cx: &mut Context<MicApp>) -> Div {
     match tune {
-        Tune::Quiet { left } => listening(
-            "Stay quiet for a moment",
-            "It listens to your room first: fans, the computer, the street.",
-            1.0 - left / 3.0,
-            None,
-            cx,
-        ),
-        Tune::Speak { heard } if *heard < 1.0 => listening(
-            "Now read this aloud",
-            "Sit where you sit on calls, and talk as loudly as you do there.",
-            *heard,
-            Some(TEXT),
-            cx,
-        ),
-        Tune::Speak { .. } => {
-            listening("Working out your sound", "This takes a second.", 1.0, None, cx)
+        Tune::Quiet { left } => {
+            let part = 1.0 - left / 3.0;
+            sheet(0, small, cx)
+                .child(says("Stay quiet for a moment", "It hears your room first: fans, the computer, the street.", small))
+                .child(lights("Listening to the room", part))
+                .child(levels(app, "The room, live", small))
         }
-        Tune::Done(report) => done(app, report, cx),
-        Tune::Failed(why) => panel()
-            .p_6()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(title("That did not work", 28.))
-            .child(div().text_size(px(17.)).child(why.clone()))
+        Tune::Speak { heard } if *heard < 1.0 => sheet(1, small, cx)
+            .child(says("Read this aloud", "Sit where you sit on calls, and talk as loudly as you do there.", small))
             .child(
                 div()
                     .flex()
+                    .flex_none()
+                    .rounded_md()
+                    .bg(theme::well())
+                    .border_2()
+                    .border_color(theme::ink())
+                    .text_color(theme::text())
+                    .map(|s| if small { s.p_3().text_size(px(17.)).line_height(px(25.)) } else { s.px_8().py_6().text_size(px(27.)).line_height(px(41.)) })
+                    .child(div().flex_1().min_w_0().max_w(px(1080.)).child(TEXT)),
+            )
+            .child(lights("How much of your voice it has", *heard))
+            .child(levels(app, "Your voice, live", small)),
+        Tune::Speak { .. } => sheet(2, small, cx)
+            .child(says("Working out your sound", "This takes a second.", small))
+            .child(lights("Working out your sound", 1.0))
+            .child(levels(app, "Your voice, live", small)),
+        Tune::Done(report) => done(app, report, small, cx),
+        Tune::Failed(why) => sheet(0, small, cx)
+            .child(says("That did not work", why.clone(), small))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
                     .gap_3()
-                    .child(button("tune-again", Some("refresh-cw"), "Try again", Look::Lit(theme::amber()), cx, start))
-                    .child(button("tune-close", None, "Close", Look::Quiet, cx, step(TuneStep::Close))),
-            ),
+                    .child(button("tune-again", Some("refresh-cw"), "Try again", Look::InkChosen, cx, start)),
+            )
+            .child(
+                div().flex().flex_none().gap_3().when(small, |s| s.flex_col()).children(
+                    [
+                        ("mic", "The mic is live", "Not muted here, and not by its own button."),
+                        ("volume-x", "Three quiet seconds", "Nobody talks and nothing plays when it starts."),
+                        ("captions", "Then read aloud", "About twenty seconds, as loudly as on a call."),
+                    ]
+                    .map(|(glyph, name, words)| {
+                        div()
+                            .flex()
+                            .flex_1()
+                            .gap_3()
+                            .p_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::ink().opacity(0.3))
+                            .child(icon(glyph, 24., theme::ink()).flex_none())
+                            .child(div().min_w_0().child(title(name, 19.)).child(about(words)))
+                    }),
+                ),
+            )
+            .child(levels(app, "What the mic hears now", small)),
     }
 }
 
@@ -64,104 +94,155 @@ pub fn start(app: &mut MicApp, _: &mut gpui::Window, _: &mut Context<MicApp>) {
     app.send(Request::Tune(TuneStep::Start));
 }
 
-fn listening(head: &'static str, about: &'static str, part: f32, text: Option<&'static str>, cx: &mut Context<MicApp>) -> Div {
-    let lit = (part.clamp(0.0, 1.0) * LIGHTS as f32).round() as usize;
-    let light = |i: usize| {
-        div().flex_1().h(px(10.)).rounded_full().bg(if i < lit { theme::live() } else { theme::well() })
+/// The plate, with how far along it is and a way out.
+fn sheet(at: usize, small: bool, cx: &mut Context<MicApp>) -> Div {
+    let mark = |i: usize, name: &'static str| {
+        let (now, past) = (i == at, i < at);
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(!now && !past, |s| s.opacity(0.55))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(26.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(theme::ink())
+                    .when(now, |s| s.bg(theme::ink()).text_color(theme::cream()))
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(if past { icon("check", 14., theme::ink()).into_any_element() } else { (i + 1).to_string().into_any_element() }),
+            )
+            .when(!small || now, |s| s.child(title(name, 18.)))
     };
-    panel()
-        .p_6()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_4()
-                .child(lamp(true, theme::live(), 16.))
-                .child(title(head, 32.).flex_1())
-                .child(button("tune-stop", Some("x"), "Stop", Look::Quiet, cx, step(TuneStep::Close))),
-        )
-        .child(div().text_size(px(16.)).text_color(theme::dim()).child(about))
-        .child(
-            div()
-                .id("tune-progress")
-                .role(Role::ProgressIndicator)
-                .aria_label(head)
-                .flex()
-                .gap(px(4.))
-                .children((0..LIGHTS).map(light)),
-        )
-        .children(text.map(|text| {
-            div()
-                .mt_2()
-                .p_6()
-                .rounded_lg()
-                .bg(theme::well())
-                .child(div().max_w(px(860.)).text_size(px(26.)).line_height(px(40.)).child(text))
-        }))
+    let mut row = div().flex().flex_none().items_center().gap_3();
+    for (i, name) in ["The room", "Your voice", "Your sound"].into_iter().enumerate() {
+        row = row.when(i > 0, |s| s.child(div().w(px(28.)).h(px(2.)).bg(theme::ink().opacity(0.35)))).child(mark(i, name));
+    }
+    let row = row
+        .child(div().flex_1())
+        .when(at < 2, |s| s.child(button("tune-stop", Some("x"), if small { "" } else { "Close, change nothing" }, Look::Ink, cx, step(TuneStep::Close))));
+    plate(theme::cream()).map(|s| if small { s.p_4().gap_3() } else { s.px(px(26.)).py(px(18.)).gap_4() }).child(row)
 }
 
-fn done(app: &MicApp, report: &TuneReport, cx: &mut Context<MicApp>) -> Div {
-    let poor = report.findings.iter().filter(|f| f.grade == Grade::Poor).count();
-    let head = if poor == 0 { "Your mic is set up for your voice" } else { "Set up, with something for you to change" };
-    panel()
-        .p_6()
+fn says(head: impl Into<SharedString>, words: impl Into<SharedString>, small: bool) -> Div {
+    div()
+        .flex_none()
+        .child(title(head, if small { 26. } else { 40. }))
+        .child(about(words).text_size(px(if small { 15. } else { 18. })).line_height(px(if small { 20. } else { 25. })))
+}
+
+/// How much it has heard of what it needs.
+fn lights(name: &'static str, part: f32) -> AnyElement {
+    let lit = (part.clamp(0.0, 1.0) * LIGHTS as f32).round() as usize;
+    div()
+        .id("tune-progress")
+        .role(Role::ProgressIndicator)
+        .aria_label(name)
         .flex()
-        .flex_col()
-        .gap_4()
-        .child(title(head, 32.))
+        .flex_none()
+        .gap(px(4.))
+        .p(px(5.))
+        .rounded_md()
+        .bg(theme::well())
+        .children((0..LIGHTS).map(|i| {
+            div().flex_1().h(px(12.)).rounded_sm().bg(if i < lit { theme::live() } else { theme::panel() })
+        }))
+        .into_any_element()
+}
+
+/// What the mic hears, so that a noise that is in the way can be seen.
+fn levels(app: &MicApp, name: &'static str, small: bool) -> Div {
+    let past = app.history.clone();
+    let view = View { levels: |r| [r.input; 2], colour: theme::live(), on: true };
+    let plot = div()
+        .relative()
+        .size_full()
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .children(report.findings.iter().enumerate().map(|(i, f)| row(i, f))),
+            canvas(|_, _, _| (), move |area, (), window, _| history::paint(area, &past.borrow(), &view, window))
+                .absolute()
+                .inset_0(),
         )
+        .into_any_element();
+    Frame {
+        keys: vec![(theme::live(), name.into())],
+        corner: None,
+        rows: vec![Row { left: level_marks(small), right: vec![], height: None, plot }],
+        below: vec![(0.0, "8 seconds ago".into()), (1.0, "Now".into())],
+    }
+    .build()
+    .map(|s| if small { s.flex_none().h(px(150.)) } else { s.flex_1().min_h(px(130.)) })
+}
+
+fn done(app: &MicApp, report: &TuneReport, small: bool, cx: &mut Context<MicApp>) -> Div {
+    let poor = report.findings.iter().filter(|f| f.grade == Grade::Poor).count();
+    let (head, words) = match poor {
+        0 => ("Your mic is set up for your voice", "The new sound is on now, for every app. This is what it heard and what it did."),
+        _ => ("Set up, with something for you to change", "The new sound is on now. What needs you is marked red."),
+    };
+    let row = |pair: &[Finding]| {
+        div()
+            .flex()
+            .flex_grow_1()
+            .flex_shrink_0()
+            .gap_3()
+            .children(pair.iter().map(|f| card(f)))
+            .when(pair.len() == 1 && report.findings.len() > 1, |s| s.child(div().flex_1()))
+    };
+    let across = if small { 1 } else { 2 };
+    sheet(2, small, cx)
+        .child(says(head, words, small))
+        .child(div().flex().flex_col().flex_grow_1().flex_shrink_0().gap_3().children(report.findings.chunks(across).map(row)))
         .child(
             div()
                 .flex()
+                .flex_none()
                 .flex_wrap()
                 .items_center()
                 .gap_3()
-                .child(button("tune-keep", Some("check"), "Keep this sound", Look::Lit(theme::live()), cx, step(TuneStep::Close)))
+                .child(button("tune-keep", Some("check"), "Keep this sound", Look::InkChosen, cx, step(TuneStep::Close)))
                 .when(app.state.check.is_none(), |s| {
-                    s.child(button("tune-hear", Some("mic"), "Hear myself", Look::Quiet, cx, |app, _, _| {
+                    s.child(button("tune-hear", Some("play"), "Hear yourself back", Look::Ink, cx, |app, _, _| {
                         app.send(Request::MicCheck(true))
                     }))
                 })
                 .when(report.can_undo, |s| {
-                    s.child(button("tune-undo", Some("undo-2"), "Put my old sound back", Look::Quiet, cx, step(TuneStep::Undo)))
+                    s.child(button("tune-undo", Some("undo-2"), "Put my old sound back", Look::Ink, cx, step(TuneStep::Undo)))
                 }),
         )
 }
 
-fn row(i: usize, found: &Finding) -> Div {
+fn card(found: &Finding) -> Div {
     let (colour, grade) = match found.grade {
         Grade::Good => (theme::live(), "Good"),
         Grade::Fair => (theme::amber(), "Could be better"),
         Grade::Poor => (theme::red(), "Needs you"),
     };
     div()
+        .flex_1()
+        .min_w_0()
         .flex()
-        .gap_4()
+        .flex_col()
+        .justify_center()
+        .gap_1()
+        .px_4()
         .py_3()
-        .when(i > 0, |s| s.border_t_1().border_color(theme::line()))
-        .child(div().pt(px(6.)).child(lamp(true, colour, 14.)))
+        .rounded_md()
+        .bg(theme::well())
+        .text_color(theme::text())
         .child(
             div()
-                .w(px(150.))
-                .flex_none()
-                .child(title(SharedString::from(found.what.clone()), 21.))
-                .child(div().text_size(px(13.5)).text_color(theme::dim()).child(grade)),
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(lamp(true, colour, 13.))
+                .child(title(SharedString::from(found.what.clone()), 21.).flex_1())
+                .child(div().text_size(px(13.5)).text_color(colour).child(grade)),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(16.))
-                .line_height(px(23.))
-                .child(found.heard.clone())
-                .child(div().text_color(theme::dim()).child(found.advice.clone())),
-        )
+        .child(div().text_size(px(16.)).line_height(px(22.)).child(found.heard.clone()))
+        .child(div().text_size(px(15.)).line_height(px(21.)).text_color(theme::dim()).child(found.advice.clone()))
 }

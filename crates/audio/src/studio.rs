@@ -118,7 +118,7 @@ impl StudioChain {
 
     fn equalise(&mut self, sound: &mut [f32], studio: &Studio) {
         for ((now, filter), want) in self.bands.iter_mut().zip(studio.eq.bands) {
-            let gain = if studio.on && studio.eq.on { want.gain } else { 0.0 };
+            let gain = if studio.on && studio.eq.on && want.on { want.gain } else { 0.0 };
             if now.gain.abs() < 0.01 {
                 if gain == 0.0 {
                     filter.reset();
@@ -133,6 +133,7 @@ impl StudioChain {
                     freq: now.freq * (want.freq / now.freq).powf(0.1),
                     gain: step(now.gain, gain),
                     q: step(now.q, want.q),
+                    on: true,
                 };
                 filter.set_coefficients(now.coefficients(SAMPLE_RATE as f64));
                 part.iter_mut().for_each(|s| *s = filter.process(*s));
@@ -186,7 +187,7 @@ impl Deesser {
                 self.shelf.reset();
                 continue;
             }
-            let shelf = Band { shape: Shape::HighShelf, freq: 5500.0, gain: -f64::from(self.cut), q: 0.8 };
+            let shelf = Band { shape: Shape::HighShelf, freq: 5500.0, gain: -f64::from(self.cut), q: 0.8, on: true };
             self.shelf.set_coefficients(shelf.coefficients(SAMPLE_RATE as f64));
             part.iter_mut().for_each(|s| *s = self.shelf.process(*s));
             most = most.max(self.cut);

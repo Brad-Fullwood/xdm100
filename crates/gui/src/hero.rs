@@ -1,12 +1,12 @@
 //! The microphone, lit by the voice, and the mic check.
 use crate::{
     app::MicApp,
-    controls::{Look, button, lamp, on_rack, panel, tip, title, toggle},
+    controls::{Look, button, choices, lamp, panel, tip, title},
     light::{self, Screen, picture},
-    recordings_view::muted_warning,
-    studio_view, theme,
+    recordings_view::{muted_warning, waveform},
+    theme,
 };
-use gpui::{Context, Div, Hsla, Img, ObjectFit, RenderImage, Window, div, img, prelude::*, px};
+use gpui::{Context, Div, Hsla, Img, ObjectFit, RenderImage, Role, Window, div, img, prelude::*, px};
 use image::{RgbaImage, imageops};
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 use xdm100_core::ipc::{CheckPhase, Request};
@@ -67,91 +67,125 @@ pub fn shown(kind: Layer, colour: Hsla, width: f32, window: &Window) -> Img {
 }
 
 /// Plays back what was said, again and again, while the dials are being turned.
-pub fn mic_check(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
+pub fn mic_check(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<Div> {
     let check = app.state.check.as_ref()?;
-    let row = div().flex().flex_wrap().items_center().gap_4();
-    let small = |text: String| {
-        div().text_size(px(14.)).line_height(px(18.)).text_color(theme::text().opacity(0.86)).child(text)
-    };
-    let muted = app.state.mic.as_ref().is_some_and(|m| m.muted);
+    let muted = app.muted();
     let (words, colour) = match (check.phase, check.level_db) {
         _ if muted => ("Unmute to go on", theme::red()),
         (CheckPhase::Waiting, None) => ("Say something", theme::live()),
-        (CheckPhase::Waiting, _) => ("Change a dial, or talk again", theme::live()),
+        (CheckPhase::Waiting, _) => ("Turn a dial, or talk again", theme::live()),
         (CheckPhase::Speaking, _) => ("Stop talking to hear it back", theme::red()),
         (CheckPhase::Playing, _) => ("This is what you sounded like", theme::amber()),
     };
-    let level = check.level_db.zip(check.raised_db).map(|(level, raised)| {
-        let words = match level {
-            l if l < -45 => "very quiet, so turn up the gain",
-            l if l < -32 => "a little quiet",
-            l if l < -14 => "a good level",
-            _ => "loud, so turn down the gain",
-        };
-        let played = match raised {
-            0 => String::new(),
-            r if r > 0 => format!(" Played {r} dB louder than it was, to make it easy to judge."),
-            r => format!(" Played {} dB quieter than it was.", -r),
-        };
-        format!("Your voice was {words} ({level} dB on average).{played}")
-    });
-    let studio = toggle(
-        "check-studio",
-        "Studio sound",
-        app.studio.on,
-        on_rack(theme::live()),
-        cx,
-        studio_view::flip_all,
-    )
-    .tooltip(tip("Flip this while it plays to compare with the plain mic."));
+    let level = match check.level_db {
+        None => "It plays a second after you stop.",
+        Some(l) if l < -45 => "Very quiet, so turn up the gain.",
+        Some(l) if l < -32 => "A little quiet.",
+        Some(l) if l < -14 => "A good level.",
+        Some(_) => "Loud, so turn down the gain.",
+    };
+    let hearing = app.hearing();
+    let others = match hearing.as_slice() {
+        [] => String::new(),
+        [one] => format!(" {one} hears you talk, not the playback."),
+        more => format!(" {} apps hear you talk, not the playback.", more.len()),
+    };
+    let heard = check.level_db.is_some();
+    let peaks: Vec<f32> = check.peaks.iter().map(|p| f32::from(*p) / 255.0).collect();
+    let wave = div()
+        .id("check-wave")
+        .debug_selector(|| "check-wave".into())
+        .role(Role::Button)
+        .aria_label("Play it again")
+        .flex_1()
+        .min_w(px(110.))
+        .h(px(44.))
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(theme::well())
+        .when(heard, |s| {
+            s.cursor_pointer()
+                .tooltip(tip(
+                    "Click to hear it again. Changes to the steps on this computer and to effects are heard at \
+                     once. The steps inside the mic need you to talk again.",
+                ))
+                .on_click(cx.listener(|app, _, _, _| app.send(Request::MicCheckReplay)))
+        })
+        .child(if heard && !peaks.is_empty() {
+            waveform(peaks, app.check_played, colour, vec![], vec![]).into_any_element()
+        } else {
+            // What is being said, as it comes in.
+            let talking = check.phase == CheckPhase::Speaking;
+            let levels: Vec<f32> = app.history.borrow().latest(90).into_iter().map(|v| if talking { v } else { v * 0.35 }).collect();
+            waveform(levels, None, colour.opacity(if talking { 1.0 } else { 0.5 }), vec![], vec![]).into_any_element()
+        });
+    let ways = [(false, "Straight".into()), (true, if small { "As a call" } else { "As a call sends it" }.into())];
+    let row = div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(
+            button("mic-check", Some("square"), "Stop", Look::Lit(theme::red()), cx, |app, _, _| {
+                app.send(Request::MicCheck(false))
+            })
+            .flex_none(),
+        )
+        .child(
+            div()
+                .flex_none()
+                .max_w(px(330.))
+                .child(div().flex().items_center().gap_2().child(lamp(true, colour, 12.)).child(title(words, 19.)))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(17.))
+                        .text_color(theme::text().opacity(0.86))
+                        .child(format!("{level}{others}")),
+                ),
+        );
+    let more = div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .flex_1()
+        .min_w_0()
+        .child(wave)
+        .when(heard, |s| {
+            s.child(
+                button("mic-check-again", Some("repeat"), "", Look::Quiet, cx, |app, _, _| app.send(Request::MicCheckReplay))
+                    .tooltip(tip("Play it again")),
+            )
+        })
+        .child(
+            choices("check-call", ways, &check.as_call, theme::cream(), cx, |app, to, cx| {
+                let Some(check) = &mut app.state.check else { return };
+                check.as_call = to;
+                app.send(Request::MicCheckAsCall(to));
+                cx.notify();
+            })
+            .flex_none()
+            .id("check-as")
+            .tooltip(tip(
+                "Straight is what leaves this computer. A call squeezes that to 32 kbit/s with Opus, where calls in \
+                 a browser start. Teams also cleans the sound in its own way, and that is not copied here.",
+            )),
+        );
     let bar = panel()
         .flex_none()
-        .gap_1()
+        .gap_2()
+        .px_3()
         .py_2()
-        .bg(theme::panel().opacity(0.92))
+        .bg(theme::panel().opacity(0.94))
         .border_1()
-        .border_color(colour)
-        .child(
-            row.child(button("mic-check", Some("square"), "Stop", Look::Lit(theme::red()), cx, |app, _, _| {
-                app.send(Request::MicCheck(false))
-            }))
-            .child(lamp(true, colour, 14.))
-            .child(title(words, 24.).flex_1().min_w(px(200.)))
-            .child(studio)
-            .child(
-                toggle("check-call", "Like a call", check.as_call, on_rack(theme::live()), cx, |app, cx| {
-                    let Some(check) = &mut app.state.check else { return };
-                    check.as_call = !check.as_call;
-                    let on = check.as_call;
-                    app.send(Request::MicCheckAsCall(on));
-                    cx.notify();
-                })
-                .tooltip(tip(
-                    "Plays your voice the way a call sends it: squeezed to 32 kbit/s with Opus, where calls \
-                     in a browser start. What survives this is what people hear. Teams also cleans the \
-                     sound in its own way, and that is not copied here.",
-                )),
-            )
-            .when(check.level_db.is_some(), |s| {
-                s.child(
-                    button("mic-check-again", Some("play"), "Play it again", Look::Quiet, cx, |app, _, _| {
-                        app.send(Request::MicCheckReplay)
-                    })
-                    .tooltip(tip(
-                        "Changes to studio sound and voice effects are heard at once, while it plays. \
-                         The modules inside the mic need you to talk again.",
-                    )),
-                )
-            }),
-        )
-        .child(if muted {
-            muted_warning("Your mic is muted, so nothing is heard.", cx)
-        } else {
-            div().child(small(level.unwrap_or_else(|| {
-                "It plays about a second after you stop. One go can be up to 20 seconds.".into()
-            })))
-        });
-    Some(bar)
+        .border_color(colour);
+    Some(if muted {
+        bar.child(row.child(muted_warning("Your mic is muted, so nothing is heard.", cx)))
+    } else if small {
+        bar.child(row).child(more)
+    } else {
+        bar.child(row.child(more))
+    })
 }
 
 pub type Shared<T> = Rc<RefCell<T>>;

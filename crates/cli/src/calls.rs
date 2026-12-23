@@ -54,6 +54,8 @@ pub enum Do {
     Notes(bool),
     List,
     Clear,
+    /// The past call that started then.
+    Forget(u64),
     Programs(Programs),
     /// Music players waiting for the end.
     Paused(Vec<String>),
@@ -368,6 +370,12 @@ impl Calls {
                 }
                 self.tell_past();
             }
+            Do::Forget(started) => {
+                if let Err(e) = forget(started) {
+                    self.tell(News::Error(format!("{e:#}")));
+                }
+                self.tell_past();
+            }
         }
     }
 
@@ -586,6 +594,21 @@ fn past() -> Result<Vec<PastCall>> {
     }
 }
 
+/// Everything but the call that started then. Lines that cannot be read stay as they are.
+fn without(text: &str, started: u64) -> String {
+    let stays = |line: &&str| serde_json::from_str::<PastCall>(line).map_or(true, |call| call.started_unix != started);
+    text.lines().filter(stays).flat_map(|line| [line, "\n"]).collect()
+}
+
+fn forget(started: u64) -> Result<()> {
+    let path = file("calls.jsonl")?;
+    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    // Written beside it first, so that a crash leaves one of the two whole.
+    let part = path.with_extension("part");
+    fs::write(&part, without(&text, started)).with_context(|| format!("write {}", part.display()))?;
+    fs::rename(&part, &path).with_context(|| format!("write {}", path.display()))
+}
+
 fn clear() -> Result<()> {
     file("calls.jsonl").and_then(remove)
 }
@@ -619,4 +642,17 @@ pub fn save_before(before: &Before) -> Result<()> {
 
 pub fn forget_before() -> Result<()> {
     file("before-call.json").and_then(remove)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_call_is_left_out_and_the_rest_stays_as_it_was() {
+        let line = |started_unix| serde_json::to_string(&PastCall { started_unix, ..PastCall::default() }).unwrap();
+        let text = format!("{}\nfrom a newer version\n{}\n", line(5), line(9));
+        assert_eq!(without(&text, 5), format!("from a newer version\n{}\n", line(9)));
+        assert_eq!(without(&text, 7), text);
+    }
 }
