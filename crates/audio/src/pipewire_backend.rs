@@ -2,7 +2,7 @@
 //! sinks and sources ONLY while the mixer is enabled, leaving the raw XDM-100 untouched.
 //! With the mixer off, the mic captures and the Monitor playback stream open only while something
 //! needs them, and close after `DEMAND_HOLD` of quiet.
-use crate::{check::MicCheck, dsp::SAMPLE_RATE, engine::MixEngine, filter::{FilterSound, Introductions, LINK_GROUP, Linked, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring, tune::{Heard, Listener}};
+use crate::{check::MicCheck, dsp::SAMPLE_RATE, engine::MixEngine, filter::{FilterSound, Introductions, LINK_GROUP, Linked, PULSE_STARTED, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring, tune::{Heard, Listener}};
 use anyhow::{Context, Result};
 use pipewire::{
     self as pw,
@@ -738,13 +738,13 @@ fn run_pipewire_loop(
 
     // Follow devices that are unplugged and plugged in again.
     let registry = core.get_registry_rc().context("follow PipeWire devices")?;
-    let mics = Rc::new(RefCell::new(HashMap::new()));
+    let bound = Rc::new(RefCell::new(HashMap::new()));
     let _registry_listener = registry
         .add_listener_local()
         .global({
             let state = state.clone();
             let core = core.clone();
-            let mics = mics.clone();
+            let bound = bound.clone();
             let registry = registry.downgrade();
             move |global| {
                 let prop = |key| global.props.and_then(|p| p.get(key));
@@ -757,8 +757,23 @@ fn run_pipewire_loop(
                     }
                     return;
                 }
-                if prop("client.api") == Some("pipewire-pulse") {
-                    state.borrow_mut().introductions.pulse_node(global.id);
+                let bind = || registry.upgrade()?.bind::<pw::node::Node, _>(global).ok();
+                if prop("client.api") == Some("pipewire-pulse") && prop("media.class") == Some("Stream/Input/Audio") {
+                    let (id, Some(node)) = (global.id, bind()) else { return };
+                    state.borrow_mut().introductions.pulse_node(id);
+                    let listener = node
+                        .add_listener_local()
+                        .info({
+                            let state = state.clone();
+                            move |info| {
+                                if info.props().is_some_and(|p| p.get(PULSE_STARTED).is_some()) {
+                                    state.borrow_mut().introductions.started(id);
+                                }
+                            }
+                        })
+                        .register();
+                    bound.borrow_mut().insert(id, (listener, node));
+                    return;
                 }
                 let (pw::types::ObjectType::Node, Some(name)) = (&global.type_, prop("node.name")) else {
                     return;
@@ -768,9 +783,7 @@ fn run_pipewire_loop(
                     return device_found(&core, &mut state.borrow_mut(), id, Device { name, channels: 2 });
                 }
                 // The channel count of a mic comes with its details.
-                let Some(Ok(node)) = registry.upgrade().map(|r| r.bind::<pw::node::Node, _>(global)) else {
-                    return;
-                };
+                let Some(node) = bind() else { return };
                 let listener = node
                     .add_listener_local()
                     .info({
@@ -787,14 +800,14 @@ fn run_pipewire_loop(
                         }
                     })
                     .register();
-                mics.borrow_mut().insert(id, (listener, node));
+                bound.borrow_mut().insert(id, (listener, node));
             }
         })
         .global_remove({
             let state = state.clone();
             let core = core.clone();
             move |id| {
-                mics.borrow_mut().remove(&id);
+                bound.borrow_mut().remove(&id);
                 let mut st = state.borrow_mut();
                 st.introductions.gone(id);
                 let Some(device) = st.nodes.remove(&id) else { return };
