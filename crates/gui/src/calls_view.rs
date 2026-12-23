@@ -235,7 +235,8 @@ fn live(app: &MicApp, call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div
                 .child(title(turn, 22.))
                 .child(title(duration(call.secs), 46.)),
         )
-        .child(filled(timeline(&call.talk, call.secs, true)).min_h(px(170.)))
+        // On a low window the band takes its height from the chart, so that the notes row stays in sight.
+        .child(filled(timeline(&call.talk, call.secs, true)).min_h(px(if small && call.other_mic.is_some() { 84. } else { 170. })))
         .child(side_by_side)
         .child(share(&call.talk).flex_none())
         .child(notes(app, call, small, cx).flex_none())
@@ -599,7 +600,8 @@ fn history(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
         _ => None,
     };
     let now = app.call.as_ref().filter(|_| !small || open.is_some()).map(|call| {
-        let muted = app.muted();
+        // On another microphone the call hears you whatever the XDM-100's mute says.
+        let muted = app.muted() && call.other_mic.is_none();
         div()
             .id("call-now")
             .debug_selector(|| "call-now".into())
@@ -625,7 +627,7 @@ fn history(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
                     .flex_1()
                     .min_w_0()
                     .child(title(format!("{} call", call.app), 18.))
-                    .child(div().text_size(px(13.)).text_color(theme::dim()).child(if muted { "You are muted" } else { "Going on now" })),
+                    .child(div().text_size(px(13.)).text_color(theme::dim()).child(if muted { "You are muted" } else { "Going on now" }).when(muted, |s| s.debug_selector(|| "call-now-muted".into()))),
             )
             .child(title(duration(call.secs), 21.))
     });

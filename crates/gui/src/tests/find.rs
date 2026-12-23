@@ -113,18 +113,35 @@ fn the_empty_box_shows_what_fits_now(cx: &mut TestAppContext) {
     assert!(is_open(&app, cx));
     assert!(on_screen(cx, "find-7") && !on_screen(cx, "find-8"));
     // Mute, notes, and then the sounds.
-    cx.simulate_keystrokes("down down enter");
+    cx.simulate_keystrokes("down down down enter");
     assert_eq!(app.read_with(cx, |app, _| app.base.clone()).as_deref(), Some("Late night"));
     requests(&sent);
+    // Enter alone does nothing: Ctrl+K and Enter by mistake must not mute the mic in a call.
     click(cx, "find-open");
-    cx.simulate_keystrokes("down up enter");
+    cx.simulate_keystrokes("enter");
+    assert!(is_open(&app, cx));
+    assert_eq!(requests(&sent), []);
+    cx.simulate_keystrokes("down down up enter");
     assert_eq!(requests(&sent), [Request::Mute(true)]);
     // A call that ends takes its row away, and the choice stays on what it was.
     click(cx, "find-open");
-    cx.simulate_keystrokes("down down");
+    cx.simulate_keystrokes("down down down");
     tell(&app, cx, Event::Call(None));
     cx.simulate_keystrokes("enter");
     assert_eq!(app.read_with(cx, |app, _| app.base.clone()).as_deref(), Some("Podcast"));
+}
+
+#[gpui::test]
+fn a_word_that_names_a_recording_and_a_sound_opens_the_recording(cx: &mut TestAppContext) {
+    let (app, sent, cx) = start(cx, Page::Calls);
+    tell(&app, cx, Event::Recordings(vec![recording("Podcast intro", 2)]));
+    requests(&sent);
+    quick(cx, "podcast");
+    assert!(!requests(&sent).iter().any(|r| matches!(r, Request::Set(_))), "the sound of the voice changed");
+    app.read_with(cx, |app, _| assert_eq!((app.page, app.base.as_deref() == Some("Podcast")), (Page::Recordings, false)));
+    // The sound is the next row, and its full name still finds it first.
+    quick(cx, "late");
+    assert!(last_settings(&sent).sound.enabled.contains(&Effect::Gate));
 }
 
 #[gpui::test]

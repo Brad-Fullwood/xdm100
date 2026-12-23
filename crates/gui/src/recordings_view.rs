@@ -32,7 +32,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let width = Width::of(window);
     let entry = app.recording();
     let main = match entry {
-        _ if app.state.recorder.recording => now(app, window, cx),
+        // A recording that was opened meanwhile is shown: the card beside it still counts and stops the new one.
+        _ if app.state.recorder.recording && !(app.beside_take && entry.is_some()) => now(app, window, cx),
         Some(entry) => panel()
             .gap_4()
             .child(head(app, Some(entry), window, cx))
@@ -47,7 +48,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .child(note("Press the red button, say something, and press it again. It shows up here.")),
     };
     // A copy of what is still being recorded cannot be made.
-    let share = entry.filter(|_| !app.state.recorder.recording).map(|entry| share(app, entry, width == Width::Middle, cx));
+    let share = entry.filter(|_| !app.state.recorder.recording || app.beside_take).map(|entry| share(app, entry, width == Width::Middle, cx));
     match width {
         Width::Small => page::stack().child(recorder(app, cx)).child(main).children(share).child(shelf(app, true, window, cx)),
         Width::Middle => page::columns()

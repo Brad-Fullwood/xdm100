@@ -125,3 +125,22 @@ fn review_odd_letters_can_be_searched(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 }
+
+#[gpui::test]
+fn a_recording_opened_while_one_is_made_is_shown(cx: &mut TestAppContext) {
+    let (app, _sent, cx) = open(cx, OLD, Page::Recordings);
+    tell(&app, cx, Event::Recordings(vec![recording("two", 2), recording("one", 1)]));
+    let recorder = |app: &Entity<MicApp>, cx: &mut VisualTestContext, recording: bool| {
+        let mut state = app.read_with(cx, |app, _| app.state.clone());
+        state.recorder = xdm100_core::recording::RecorderState { recording, ..Default::default() };
+        tell(app, cx, Event::State(state));
+    };
+    recorder(&app, cx, true);
+    assert!(!on_screen(cx, "wave"), "the one being made is shown");
+    click(cx, "recording-1");
+    assert!(on_screen(cx, "wave"), "the click on another recording did nothing");
+    assert!(on_screen(cx, "big-record"), "and the new one can still be stopped");
+    recorder(&app, cx, false);
+    recorder(&app, cx, true);
+    assert!(!on_screen(cx, "wave"), "the next recording is shown again");
+}

@@ -62,6 +62,8 @@ fn status(app: &MicApp) -> Status {
     match &app.state.mic {
         _ if !app.connected => status(theme::amber(), false, "Starting", "Waiting for the service"),
         None => status(theme::amber(), false, "No mic", "Plug it into USB"),
+        // The call does not use this mic, so its mute does not make you silent there.
+        Some(mic) if mic.muted && app.call_elsewhere() => status(theme::red(), true, "Muted", "Not the mic of the call"),
         Some(mic) if mic.muted => status(theme::red(), true, "Muted", "Click to be heard"),
         Some(_) => status(theme::live(), true, "Live", "Click to mute"),
     }
@@ -199,7 +201,7 @@ fn meter(app: &MicApp, live: bool, silent: bool) -> Stateful<Div> {
                     .px(px(12.))
                     .rounded_md()
                     .bg(theme::well().opacity(0.8))
-                    .child(title("Nobody can hear you", 22.).truncate()),
+                    .child(title(if app.call_elsewhere() { "The call hears another microphone" } else { "Nobody can hear you" }, 22.).truncate()),
             )
         })
 }
@@ -376,7 +378,9 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let there = app.connected && app.state.mic.is_some();
     // Someone in a call hears nothing, and that must be seen from any page.
     let lost = app.connected && !there && !app.hearing().is_empty();
-    let alarm = if muted { Some(theme::red()) } else { lost.then(theme::amber) };
+    // A call on another microphone still hears you, so the strip must not say in red that nobody does.
+    let elsewhere = app.call_elsewhere();
+    let alarm = if muted && !elsewhere { Some(theme::red()) } else { (lost || elsewhere).then(theme::amber) };
     let ground = alarm.map_or(theme::rail(), |colour| theme::mix(theme::rail(), colour, 0.34));
     let live = there && !muted;
     div()
@@ -515,7 +519,13 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
     let names = app.hearing();
     let call = app.call.as_ref();
     let (muted, there) = (app.muted(), app.state.mic.is_some());
+    let elsewhere = app.call_elsewhere();
     let (glyph, head, detail, colour) = match (call, names.as_slice()) {
+        (Some(call), _) if elsewhere => {
+            let time = duration(call.secs);
+            let (head, detail) = if small { (time, "Other mic".to_owned()) } else { (format!("{} call", call.app), format!("{time}, on another microphone")) };
+            ("phone", head, detail, Some(theme::amber()))
+        }
         (Some(call), _) => {
             let (long, short) = match (call.you_talking && !muted && there, call.them_talking) {
                 (true, true) => ("both talking", "Both talk"),
@@ -559,6 +569,7 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
         .rounded_md()
         .border_1()
         .border_color(match call {
+            Some(_) if elsewhere => theme::amber(),
             Some(_) if muted => theme::text().opacity(0.6),
             Some(_) if !there => theme::amber(),
             Some(_) => theme::live(),
@@ -572,7 +583,7 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
             app.step = Step::Out;
             app.open_page(to, cx);
         }))
-        .child(icon(glyph, 20., ink))
+        .child(div().flex_none().when(elsewhere, |s| s.debug_selector(|| "who-elsewhere".into())).child(icon(glyph, 20., ink)))
         .when(!small || call.is_some(), |s| {
             s.child(
                 div()

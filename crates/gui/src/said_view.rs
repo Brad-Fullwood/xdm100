@@ -106,7 +106,8 @@ impl MicApp {
         self.finding.opened = Some((dir, sentence.start));
         self.reading.go_to([sentence.start, sentence.end]);
         // Playback jumps over what was left out, and a recording that is being made would hear it.
-        if !sentence.left_out() && !self.state.recorder.recording {
+        // In a call the others would hear it through the microphone, and nobody asked for sound.
+        if !sentence.left_out() && !self.state.recorder.recording && self.call.is_none() {
             self.play_from(sentence.start);
         }
         if crate::header::narrow(window) {

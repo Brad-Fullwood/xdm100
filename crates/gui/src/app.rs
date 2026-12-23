@@ -288,6 +288,8 @@ pub struct MicApp {
     pub(crate) pad_sounds: BTreeMap<PathBuf, PadSound>,
     pub(crate) recordings: Vec<RecordingEntry>,
     pub(crate) selected_recording: Option<PathBuf>,
+    /// Another recording was opened while one is being made, so the Library shows that and not the one being made.
+    pub(crate) beside_take: bool,
     pub(crate) library_search: String,
     pub(crate) library_kind: recordings_view::Kind,
     /// What the search box finds in the words of all recordings.
@@ -445,6 +447,7 @@ impl MicApp {
             pad_sounds: BTreeMap::new(),
             recordings: Vec::new(),
             selected_recording: None,
+            beside_take: false,
             library_search: String::new(),
             library_kind: recordings_view::Kind::All,
             finding: Finding::new(),
@@ -567,6 +570,10 @@ impl MicApp {
                 }
                 let done = |tune: &Option<Tune>| matches!(tune, Some(Tune::Done(_)));
                 let ready = done(&state.tune) && !done(&self.state.tune);
+                // A recording that starts is shown, whatever was open.
+                if state.recorder.recording && !self.state.recorder.recording {
+                    self.beside_take = false;
+                }
                 self.state = state;
                 self.find_base();
                 // Whoever is in a call keeps hearing the old sound until the new one is wanted.
@@ -620,6 +627,8 @@ impl MicApp {
                     || !list.iter().any(|r| Some(&r.dir) == chosen)
                 {
                     self.select_recording(newest(&list), cx);
+                    // Nobody chose that one.
+                    self.beside_take = false;
                 }
                 self.recordings = list;
                 self.look_at_voice();
@@ -808,6 +817,11 @@ impl MicApp {
         names
     }
 
+    /// The call going on hears another microphone, so nothing of the XDM-100 reaches it.
+    pub(crate) fn call_elsewhere(&self) -> bool {
+        self.call.as_ref().is_some_and(|call| call.other_mic.is_some())
+    }
+
     pub(crate) fn muted(&self) -> bool {
         self.state.mic.as_ref().is_some_and(|m| m.muted)
     }
@@ -985,6 +999,7 @@ impl MicApp {
     }
 
     pub(crate) fn select_recording(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.beside_take = dir.is_some() && self.state.recorder.recording;
         self.selected_recording = dir;
         self.export_result = None;
         self.renaming = None;

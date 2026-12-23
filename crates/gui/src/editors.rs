@@ -994,6 +994,7 @@ fn out(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -> 
     };
     let (lit, words) = match apps.len() {
         _ if app.state.mic.is_none() => (theme::amber(), "Plug the mic in, and this is what apps get.".into()),
+        0 if app.call_elsewhere() => (theme::amber(), "The call uses another microphone, so it does not hear this. Open Calls to move it.".into()),
         0 if muted => (theme::red(), "You are muted.".into()),
         0 => (theme::live(), "No app listens now. This is what one would hear.".into()),
         1 if muted => (theme::red(), format!("You are muted, so {names} hears nothing.")),

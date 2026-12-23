@@ -214,6 +214,7 @@ impl Step {
             Self::Out => {
                 let after = if self.is_on(app) { app.trail.borrow().now() } else { 0.0 };
                 (match app.hearing().as_slice() {
+                    [] if app.call_elsewhere() => "Call on other mic".into(),
                     [] => "None listens".into(),
                     _ if app.muted() || app.state.mic.is_none() => "Hear nothing".into(),
                     [one] => format!("{one} hears"),
