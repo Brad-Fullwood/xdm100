@@ -632,7 +632,7 @@ fn chip(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Statef
                 .truncate()
                 .when(quiet, |s| s.text_color(theme::dim()))
                 // An app's name alone, as there is no room for more.
-                .child(now.trim_end_matches(" hears").to_owned()),
+                .child(now.trim_end_matches(" hears").replace("Cuts nothing", "Cuts 0 dB")),
         )
         .child(gauge(app, step, bar))
 }
@@ -848,7 +848,7 @@ fn sound_row(
         .flex_none()
         // The rows share the height of the window, up to where they would look empty.
         .flex_grow_1()
-        .max_h(px(if asks { 132. } else { 96. }))
+        .max_h(px(if asks { 132. } else { 112. }))
         .justify_center()
         .gap(px(3.))
         .px_3()

@@ -60,7 +60,7 @@ pub fn input(app: &MicApp, xdm: bool, small: bool, low: bool, cx: &mut Context<M
         _ => verdict(app),
     };
     let able = match (&app.assist, app.gain) {
-        (_, None) => on_paint(blocked("assist", "Set it for me", "Connect the mic first")),
+        _ if app.gain.is_none() || app.state.mic.is_none() => on_paint(blocked("assist", "Set it for me", "Connect the mic first")),
         _ if app.muted() => on_paint(blocked("assist", "Set it for me", "Unmute the mic first")),
         (Assist::Listening, _) => on_paint(blocked("assist", "Listening", "Keep talking")),
         _ => button("assist", Some("wand"), "Set it for me", Look::InkChosen, cx, |app, _, cx| {
@@ -265,7 +265,7 @@ pub fn hearers(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
         let other = matches!(first.hears, Hears::Other(_));
         let (what, colour) = match &first.hears {
             Hears::Other(mic) => (format!("Uses {mic}"), theme::amber()),
-            _ if !there => ("Hears nothing, no mic".into(), theme::amber()),
+            _ if !there => ("No mic".into(), theme::amber()),
             _ if muted => ("Hears nothing".into(), theme::red()),
             _ => ("Hears you now".into(), theme::live()),
         };

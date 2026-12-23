@@ -49,7 +49,7 @@ impl Module {
 const CURVES: [(&str, &str, [f64; 5]); 4] = [
     ("Flat", "Changes nothing.", [0.0; 5]),
     (
-        "Clear on calls",
+        "Calls",
         "Less boom, and every word easy to follow.",
         [-3.0, -3.0, -1.0, 3.0, 1.0],
     ),
@@ -141,11 +141,11 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, small: bool, cx: &mut Contex
         );
     let row = div().flex().flex_none().items_center().gap_5();
     let page = div().flex().flex_col().map(|s| if small { s.gap(px(6.)) } else { s.gap_3() });
-    let screen = screen(app, on, small, cx);
+    let screen = screen(app, on, small, starts.is_some(), cx);
     if small {
         return page.child(row.child(dials).child(chosen)).child(screen.flex_none().h(px(140.)));
     }
-    page.child(screen.flex_1().min_h(px(190.))).child(row.child(dials).child(chosen).children(starts.map(|s| s.flex_none().max_w(relative(0.52)))))
+    page.child(screen.flex_1().min_h(px(190.))).child(row.child(dials).child(chosen).children(starts.map(|s| s.flex_none().w(relative(0.46)))))
 }
 
 /// Change which modules run. When studio sound as a whole was off, only the changed one comes on, so
@@ -161,7 +161,7 @@ pub fn switch(studio: &mut Studio, change: impl FnOnce(&mut Studio)) {
     change(studio);
 }
 
-fn screen(app: &MicApp, on: bool, small: bool, cx: &mut Context<MicApp>) -> Div {
+fn screen(app: &MicApp, on: bool, small: bool, wide: bool, cx: &mut Context<MicApp>) -> Div {
     let bands = app.studio.eq.bands;
     let (before, after) = (app.studio_meters.before.clone(), app.studio_meters.after.clone());
     let (selected, tube) = (app.band, app.tube.clone());
@@ -203,7 +203,11 @@ fn screen(app: &MicApp, on: bool, small: bool, cx: &mut Context<MicApp>) -> Div 
                 .collect(),
             _ => vec![(theme::live(), "The plain mic".into())],
         },
-        corner: (!small).then(|| if on { "The line is what the equaliser adds or takes away" } else { "Off: the tone stays as it is" }.into()),
+        corner: match (small, on) {
+            (false, false) => Some("Off: the tone stays as it is".into()),
+            (false, true) if wide => Some("The line is what the equaliser adds or takes away".into()),
+            _ => None,
+        },
         rows: vec![Row {
             left: gains.iter().map(|g| (EQ_GAIN.position(*g) as f32, format!("{g:+.0}").replace("+0", "0 dB").into())).collect(),
             right: if small { vec![] } else { levels.into() },

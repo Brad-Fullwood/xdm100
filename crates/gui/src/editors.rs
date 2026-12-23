@@ -99,9 +99,12 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         Step::Steady => one_dial(app, step, Module::Steady, window, cx),
         Step::Equaliser => {
             let room = Room::of(window);
-            let starts = choose(studio_view::curves(app), room, cx);
-            let (above, below) = if small { (Some(starts), None) } else { (None, Some(starts)) };
-            sheet(app, step, "Shapes the tone. Drag a point up for more of it, down for less.", None, above, small, cx)
+            // Beside the three dials and the words about the point there is room only in a wide window.
+            let wide = room == Room::Cards;
+            let starts = choose(studio_view::curves(app), if wide { room } else { Room::Bare }, cx);
+            let (above, below) = if wide { (None, Some(starts)) } else { (Some(starts), None) };
+            let words = if wide { "Shapes the tone. Drag a point up for more of it, down for less." } else { "Drag a point up or down." };
+            sheet(app, step, words, None, above, small, cx)
                 .child(studio_view::equaliser(app, below, small, cx).flex_1().min_h_0())
         }
         Step::Effects => mic_view::pedals(app, small, matches!(Room::of(window), Room::Cards), cx),
@@ -161,6 +164,7 @@ fn sheet(app: &MicApp, step: Step, words: &'static str, meter: Option<Meter>, st
                     .child(div().text_size(px(13.)).line_height(px(16.)).text_right().child(m.words).child("dB, now"))
                     .child(m.face)
             }))
+            .children(starts)
             .child(switch),
     )
 }
