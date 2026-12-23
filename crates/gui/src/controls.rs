@@ -414,7 +414,7 @@ pub fn dial(
         .items_center()
         .w(px((diameter + 20.0).max(66.0)))
         .py_1()
-        .when(value.is_none(), |s| s.opacity(0.6))
+        .when(value.is_none(), |s| s.opacity(0.85))
         .child(
             canvas(|_, _, _| (), move |area, (), window, _| {
                 paint_dial(area, position, from, skin, window)

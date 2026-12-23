@@ -3,13 +3,14 @@
 use crate::{
     app::{Confirm, InputField, MicApp, SILENT},
     controls::{Look, button, choices, icon, lamp, led_row, note, panel, plate, tip, title},
+    editors, header,
     page::{self, Width, filled},
     recordings_view::muted_warning,
-    theme,
-    transcript_view::{copy_button, progress_bar},
+    sound_view, theme,
+    transcript_view::{always, copy_button, progress_bar},
     when,
 };
-use gpui::{Context, Div, FontWeight, Role, Stateful, Window, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Role, Stateful, Window, div, prelude::*, px, relative};
 use xdm100_core::{
     ipc::Request,
     words::{Dictation, Model},
@@ -23,14 +24,15 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     if app.state.words.model != Model::Ready {
         return page::stack().gap(px(20.)).child(get_model(app, cx)).child(what_for());
     }
-    let settings = [typing(app, cx), vocabulary(app, window, cx), shortcut(app, cx), model(app, cx)];
+    let settings = [typing(app, cx), vocabulary(app, window, cx), shortcut(app, cx), transcripts(app, cx)];
     match Width::of(window) {
-        Width::Small => page::stack().child(dictate(app, cx)).child(paper(app, true, cx)).children(settings),
+        Width::Small => page::stack().child(dictate(app, cx)).child(paper(app, 0.75, cx)).children(settings),
         width => page::columns()
             .child(
                 page::column("dictate-main", None)
                     .child(dictate(app, cx).flex_none())
-                    .child(filled(paper(app, false, cx))),
+                    .child(filled(paper(app, if header::huge(window) { 1.6 } else { 1.0 }, cx)))
+                    .when(sound_view::voice_below(window), |s| s.child(editors::voice(app).flex_none().h(px(420.)))),
             )
             .child(
                 page::column("dictate-settings", Some(if width == Width::Large { 440. } else { 380. }))
@@ -207,8 +209,8 @@ fn dictate(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         })
 }
 
-/// What was said, the newest first.
-fn paper(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
+/// What was said, the newest first. `scale`: a 4K window has room for steps that are read from across the desk.
+fn paper(app: &MicApp, scale: f32, cx: &mut Context<MicApp>) -> Div {
     let words = &app.state.words;
     let heard = words.last_words.trim();
     let on = words.dictation != Dictation::Off;
@@ -228,12 +230,15 @@ fn paper(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
                     .tooltip(tip("Forgets everything on this page. The text you already typed or pasted elsewhere stays.")),
             )
         });
+    let empty = heard.is_empty() && !on && words.earlier.is_empty();
     let now = div()
         .flex()
         .flex_col()
         .flex_none()
         .gap_2()
-        .child(
+        .child(if empty {
+            steps(app.state.words_settings.type_text, scale)
+        } else {
             div()
                 .debug_selector(|| "last-words".into())
                 .text_size(px(21.))
@@ -241,10 +246,10 @@ fn paper(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
                 .when(heard.is_empty(), |s| s.text_color(soft))
                 .child(match heard {
                     "" if on => "Go ahead, I am listening.".to_owned(),
-                    "" => "Your words are written here as you speak.".to_owned(),
+                    "" => "Press Start to say more.".to_owned(),
                     heard => heard.to_owned(),
-                }),
-        )
+                })
+        })
         .when(!heard.is_empty(), |s| {
             s.child(
                 div()
@@ -286,7 +291,8 @@ fn paper(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     }
     let sheet = div().flex().flex_col().gap_3().p_5().rounded_lg().bg(theme::cream()).text_color(theme::ink()).child(head);
     let hint = div().flex_none().text_color(soft).child("Kept in memory until you clear it or log out. Never written to disk.");
-    let words = div().id("words").flex().flex_col().gap_4().child(now).child(earlier);
+    let small = scale < 1.0;
+    let words = div().id("words").flex().flex_col().gap_4().when(empty && !small, |s| s.justify_center()).child(now).child(earlier);
     sheet.child(if small { words.max_h(px(420.)) } else { words.flex_1().min_h(px(200.)) }.overflow_y_scroll()).child(hint)
 }
 
@@ -317,6 +323,48 @@ fn typing(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         }))
         .child(say("new line", "starts a new line"))
         .child(say("new paragraph", "leaves an empty line first"))
+}
+
+/// What to do, for a page without words.
+fn steps(types: bool, scale: f32) -> Div {
+    let soft = theme::mix(theme::ink(), theme::cream(), 0.35);
+    let step = |n: &'static str, name: &'static str, story: &'static str| {
+        div()
+            .flex()
+            .flex_1()
+            .min_w(px(210. * scale))
+            .gap_4()
+            .child(title(n, 72. * scale).flex_none().line_height(relative(0.9)).text_color(theme::mix(theme::paint(7), theme::ink(), 0.25)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .min_w_0()
+                    .child(title(name, 24. * scale.max(1.)))
+                    .child(div().text_size(px(16. * scale.max(1.))).line_height(px(22. * scale.max(1.))).text_color(soft).child(story)),
+            )
+    };
+    let [second, third] = if types {
+        [
+            step("2", "Click where it goes", "A mail, a chat, a document. The words are typed into the window you are in."),
+            step("3", "Speak", "Words appear each time you pause. It stops by itself after a minute of silence."),
+        ]
+    } else {
+        [
+            step("2", "Speak", "Words appear here each time you pause. It stops by itself after a minute of silence."),
+            step("3", "Paste", "When you stop, everything you said is on the clipboard."),
+        ]
+    };
+    div()
+        .debug_selector(|| "dictate-steps".into())
+        .flex()
+        .flex_wrap()
+        .gap_6()
+        .py_4()
+        .child(step("1", "Press Start", "Or the key you gave it. You can speak right away, nothing is lost."))
+        .child(second)
+        .child(third)
 }
 
 fn vocabulary(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
@@ -365,20 +413,35 @@ fn shortcut(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         .child(line(HYPRLAND, copy_button(app, "copy-hyprland", "", Look::Quiet, cx, |_| HYPRLAND.into())))
 }
 
-fn model(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+/// Recordings and the speech model that writes them down.
+fn transcripts(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     let sure = app.confirm == Some(Confirm::DeleteModel);
-    let row = panel().child(
-        div().flex().items_center().gap_2().child(icon("check", 18., theme::live())).child(title("Speech model ready", 22.)),
-    );
+    let row = panel()
+        .child(title("Recordings as text", 22.))
+        .child(always(app, "always-transcribe", cx))
+        .child(div().flex_none().h(px(1.)).bg(theme::line()));
     if !sure {
-        return row
-            .child(note(format!(
-                "25 languages, and it hears which one you speak. It runs on this computer, so your voice goes nowhere. It uses {SIZE} of your disk."
-            )))
-            .child(div().flex().child(button("delete-model", Some("trash-2"), "Delete the model", Look::Quiet, cx, |app, _, cx| {
-                app.confirm = Some(Confirm::DeleteModel);
-                cx.notify();
-            })));
+        return row.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(icon("check", 20., theme::live()).flex_none())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("The speech model is ready"))
+                        .child(note(format!("25 languages, on this computer only, {SIZE}.")).text_size(px(13.5))),
+                )
+                .child(
+                    button("delete-model", Some("trash-2"), "", Look::Quiet, cx, |app, _, cx| {
+                        app.confirm = Some(Confirm::DeleteModel);
+                        cx.notify();
+                    })
+                    .tooltip(tip("Delete the speech model")),
+                ),
+        );
     }
     row.child(note("Delete it? Your transcripts stay. To dictate again you have to download it again."))
         .child(

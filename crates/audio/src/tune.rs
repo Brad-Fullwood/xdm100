@@ -510,20 +510,31 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
         .into_iter()
         .filter_map(|(how, band)| band.map(|(band, name)| format!("{how} {name} ({:+.1} dB)", band.gain)))
         .collect::<Vec<_>>();
+    // What the equaliser is about to put right, in the words of someone who listens.
+    let faults: Vec<_> = studio
+        .eq
+        .bands
+        .iter()
+        .zip([["thin", "heavy"], ["hollow", "boxy"], ["far away", "nasal"], ["dull", "hard"], ["closed in", "sharp at the top"]])
+        .filter(|(band, _)| band.gain.abs() >= 1.5)
+        .map(|(band, [little, much])| (band.gain.abs(), if band.gain > 0.0 { little } else { much }))
+        .collect();
+    let worst = faults.iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, fault)| *fault);
     let muffled = average(&usual, 2500.0, 5000.0) < -5.0;
     let boomy = average(&usual, 100.0, 400.0) > 6.0;
     findings.push(finding(
-        if muffled || boomy { Grade::Fair } else { Grade::Good },
+        if muffled || boomy || worst.is_some() { Grade::Fair } else { Grade::Good },
         "Tone",
-        match (muffled, boomy) {
-            (true, _) => "Your voice sounds a little muffled here.".into(),
-            (_, true) => "Your voice sounds a little boomy here.".into(),
+        match (muffled, boomy, worst) {
+            (true, ..) => "Your voice sounds a little muffled here.".into(),
+            (_, true, _) => "Your voice sounds a little boomy here.".into(),
+            (.., Some(fault)) => format!("Your voice sounds a little {fault} here."),
             _ => "Your voice sounds natural.".into(),
         },
         if tone.is_empty() {
             "The equaliser stays almost flat.".into()
         } else {
-            format!("To stand out more in a call, the equaliser gives it {}.", tone.join(" and "))
+            format!("The equaliser gives it {}.", tone.join(" and "))
         },
     ));
 

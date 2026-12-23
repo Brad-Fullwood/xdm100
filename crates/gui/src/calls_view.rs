@@ -7,8 +7,9 @@ use crate::{
         Look, button, choices, decibels, duration, icon, lamp, led_row, menu, note, on_rack, panel, plate, tip, title,
         toggle,
     },
+    editors,
     page::{self, Width, filled},
-    recordings_view, theme, transcript_view, when,
+    recordings_view, sound_view, theme, transcript_view, when,
 };
 use gpui::{
     Bounds, Context, Div, FontWeight, Hsla, Role, SharedString, Stateful, Window, canvas, div, fill,
@@ -30,11 +31,11 @@ const SHORTEST_LANE: usize = 60;
 /// Past calls shown before "Show all" is pressed: in a column of their own, and in a small window.
 const FEW: [usize; 2] = [40, 5];
 
-fn you() -> Hsla {
+pub fn you() -> Hsla {
     theme::compressor()
 }
 
-fn them() -> Hsla {
+pub fn them() -> Hsla {
     theme::big_bottom()
 }
 
@@ -79,17 +80,24 @@ impl MicApp {
 
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let width = Width::of(window);
+    let tall = sound_view::voice_below(window);
     let main = match shown(app) {
+        Shown::Live(call) if tall => page::stack()
+            .gap(px(16.))
+            .child(live(app, call, cx).flex_none().h(px(660.)))
+            .child(filled(editors::voice(app)).min_h(px(320.))),
         Shown::Live(call) => page::stack().child(filled(live(app, call, cx))),
-        Shown::Past(call) => opened(app, call, window, cx),
+        Shown::Past(call) => opened(app, call, width, window, cx),
         Shown::Nothing => page::stack().child(filled(idle(app))),
     };
     let list = history(app, width == Width::Small, cx);
-    let setup = panel()
-        .gap_5()
-        .child(options(app, cx))
-        .child(div().flex_none().h(px(1.)).bg(theme::line()))
-        .child(programs(app, window, cx));
+    let line = div().flex_none().bg(theme::line());
+    let (options, programs) = (options(app, cx), programs(app, window, cx));
+    let setup = if width == Width::Middle {
+        panel().flex_row().gap_5().child(options.flex_1().min_w_0()).child(line.w(px(1.))).child(programs.flex_1().min_w_0())
+    } else {
+        panel().gap_5().child(options).child(line.h(px(1.))).child(programs)
+    };
     match width {
         // The call going on now comes first, and past ones after their list.
         Width::Small => page::stack().child(main).child(list).child(setup),
@@ -296,6 +304,8 @@ fn lane(talk: &Talk) -> Div {
 /// You above the middle, they below it.
 fn bars(talk: &Talk, now: bool) -> impl IntoElement {
     let parts = talk.lane.clone();
+    // The busiest moment fills its half, so a quiet call is not a row of stubs.
+    let most = parts.iter().flatten().copied().max().unwrap_or(0).max(30);
     canvas(|_, _, _| (), move |area, (), window, _| {
         let pitch = area.size.width / parts.len().max(SHORTEST_LANE) as f32;
         let (middle, half) = (area.center().y, area.size.height / 2. - px(1.));
@@ -306,7 +316,7 @@ fn bars(talk: &Talk, now: bool) -> impl IntoElement {
         let width = (pitch * 0.8).max(px(1.));
         for (i, [above, below]) in parts.iter().enumerate() {
             let x = area.left() + pitch * i as f32;
-            let (up, down) = (half * (f32::from(*above) / 100.), half * (f32::from(*below) / 100.));
+            let (up, down) = (half * (f32::from(*above) / f32::from(most)), half * (f32::from(*below) / f32::from(most)));
             bar(x, middle - px(1.) - up, width, up, you());
             bar(x, middle + px(1.), width, down, them());
         }
@@ -546,14 +556,29 @@ fn history(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
         .flex_col()
         .flex_none()
         .gap_1()
-        .child(title("Past calls", 22.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(title("Past calls", 22.))
+                .when(!app.past_calls.is_empty() && app.confirm != Some(Confirm::ClearCalls), |s| {
+                    s.child(
+                        button("calls-clear", Some("trash-2"), "", Look::Quiet, cx, |app, _, cx| {
+                            app.confirm = Some(Confirm::ClearCalls);
+                            cx.notify();
+                        })
+                        .tooltip(tip("Forget all past calls")),
+                    )
+                }),
+        )
         .children(week(&app.past_calls).map(|text| note(text).text_size(px(13.5)).line_height(px(18.))));
     if app.past_calls.is_empty() {
         return page.child(head).child(note(
             "None yet. A call that lasts a minute or more is listed here, with who talked and for how long.",
         ));
     }
-    let clear = if app.confirm == Some(Confirm::ClearCalls) {
+    let clear = (app.confirm == Some(Confirm::ClearCalls)).then(|| {
         div()
             .flex()
             .flex_wrap()
@@ -569,12 +594,7 @@ fn history(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
                 app.confirm = None;
                 cx.notify();
             }))
-    } else {
-        div().flex().child(button("calls-clear", Some("trash-2"), "Forget all", Look::Quiet, cx, |app, _, cx| {
-            app.confirm = Some(Confirm::ClearCalls);
-            cx.notify();
-        }))
-    };
+    });
     let few = if app.all_calls { usize::MAX } else { FEW[usize::from(small)] };
     let mut list = div().flex().flex_col().gap_1();
     let mut day = String::new();
@@ -589,6 +609,7 @@ fn history(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
         list = list.child(row(i, call, open == Some(call.started_unix), cx));
     }
     page.child(head)
+        .children(clear)
         .child(list)
         .when(app.past_calls.len() > few, |s| {
             let all = format!("Show all {}", app.past_calls.len());
@@ -597,8 +618,6 @@ fn history(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
                 cx.notify();
             })))
         })
-        .child(div().flex_1())
-        .child(clear)
 }
 
 /// The last seven days in one sentence.
@@ -666,8 +685,78 @@ fn row(i: usize, call: &PastCall, open: bool, cx: &mut Context<MicApp>) -> State
         .child(div().flex().justify_between().child(small().child(spoken(call.secs))).child(small().child(share)))
 }
 
+/// How the last calls compare: a column for each, as high as the call was long, split by who talked.
+fn trend(app: &MicApp, open: u64, cx: &mut Context<MicApp>) -> Div {
+    const MOST: usize = 24;
+    let calls = &app.past_calls[..app.past_calls.len().min(MOST)];
+    let longest = calls.iter().map(|c| c.secs).fold(60.0, f64::max);
+    let mut row = div().flex().flex_1().min_h_0().gap_2();
+    for (i, call) in calls.iter().enumerate().rev() {
+        let id = call.started_unix;
+        let mine = call.talk.your_share();
+        let part = |share: f64, colour: Hsla| div().w_full().h(relative(share as f32)).bg(colour);
+        let share = mine.map_or(String::new(), |s| format!(". You did {:.0}% of the talking", s * 100.0));
+        row = row.child(
+            div()
+                .id(("call-column", i))
+                .debug_selector(move || format!("call-column-{i}"))
+                .role(Role::Button)
+                .tab_index(0)
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .max_w(px(110.))
+                .gap_1()
+                .p_1()
+                .rounded_md()
+                .cursor_pointer()
+                .when(id == open, |s| s.bg(theme::raised()))
+                .hover(|s| s.bg(theme::raised()))
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .focus_visible(|s| s.border_color(theme::text()))
+                .tooltip(tip(format!("{}, {}, {}{share}.", call.app, when::day(id), spoken(call.secs))))
+                .on_click(cx.listener(move |app, _, _, cx| app.choose_call(Some(id), cx)))
+                .child(
+                    div().flex_1().min_h_0().flex().flex_col().justify_end().child(
+                        div()
+                            .w_full()
+                            .h(relative((call.secs / longest).max(0.03) as f32))
+                            .rounded_sm()
+                            .overflow_hidden()
+                            .bg(theme::raised())
+                            .children(mine.map(|s| part(s, you())))
+                            .children(mine.map(|s| part(1.0 - s, them()))),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_center()
+                        .text_size(px(13.))
+                        .line_height(px(16.))
+                        .text_color(if id == open { theme::text() } else { theme::dim() })
+                        .child(div().truncate().child(when::short_day(id)))
+                        .child(div().truncate().child(duration(call.secs))),
+                ),
+        );
+    }
+    panel()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .child(title("Your last calls", 21.))
+                .child(note("A higher column is a longer call. Click one to open it.").text_size(px(13.5))),
+        )
+        .child(row)
+}
+
 /// The call picked from the list.
-fn opened(app: &MicApp, call: &PastCall, window: &Window, cx: &mut Context<MicApp>) -> Div {
+fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let fact = |name: &'static str, value: f64| {
         div().flex_1().min_w(px(110.)).child(title(duration(value), 28.)).child(div().text_size(px(14.)).child(name))
     };
@@ -747,6 +836,7 @@ fn opened(app: &MicApp, call: &PastCall, window: &Window, cx: &mut Context<MicAp
                 .child(fact("Both at once", talk.both_secs))
                 .child(fact("Your longest turn", talk.longest_you_secs)),
         );
+    let read = entry.is_some_and(|entry| app.selected_recording.as_ref() == Some(&entry.dir));
     let notes = match entry {
         Some(entry) if app.selected_recording.as_ref() == Some(&entry.dir) => panel()
             .child(recordings_view::listen(app, entry, 84., cx))
@@ -765,7 +855,15 @@ fn opened(app: &MicApp, call: &PastCall, window: &Window, cx: &mut Context<MicAp
             "Press Take notes while a call goes on. Afterwards you can play the call here and read what was said.",
         )),
     };
-    page::stack().gap(px(16.)).child(filled(facts)).child(notes.flex_none())
+    let page = page::stack().gap(px(16.));
+    if width == Width::Small {
+        return page.child(facts).child(notes);
+    }
+    if read {
+        // The text is what the page is for.
+        return page.child(facts.flex_none()).child(filled(notes));
+    }
+    page.child(filled(facts).max_h(px(620.))).child(notes.flex_none()).child(filled(trend(app, id, cx)).min_h(px(230.)))
 }
 
 #[cfg(test)]

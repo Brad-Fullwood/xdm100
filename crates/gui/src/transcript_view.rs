@@ -3,8 +3,9 @@
 use crate::{
     app::{InputField, MicApp, Page},
     controls::{
-        Look, blocked, button, duration, icon, menu, note, on_rack, tip, title, toggle,
+        Look, button, duration, icon, menu, note, on_rack, tip, title, toggle,
     },
+    page::{Width, filled},
     theme,
 };
 use gpui::{
@@ -448,7 +449,7 @@ pub fn render(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Co
     match &reading.transcript {
         Some(transcript) if !reading.rows.is_empty() => {
             let shown = pane(app, entry, transcript, window, cx);
-            section.children(failed).child(shown)
+            section.map(filled).children(failed).child(filled(shown))
         }
         _ if !reading.known => section.child(title("What was said", 21.)).child(note("Looking for a transcript")),
         empty => {
@@ -540,17 +541,24 @@ fn pane(
         );
     let scrolls = reading.list.max_offset_for_scrollbar().y > px(0.);
     // Room for a short text only. A guess on the high side: a list knows its height after it is drawn.
+    let small = Width::of(window) == Width::Small;
     let height = 24. + reading.rows.iter().map(|r| 12. + 24. * r.text.len().div_ceil(95) as f32).sum::<f32>();
     let text = div()
         .debug_selector(|| "transcript".into())
-        // The rest of the page beside it needs about this much.
-        .h(px(height.min(HEIGHT.max(f32::from(window.viewport_size().height) - 640.))))
+        .map(|s| match small {
+            // The rest of the page beside it needs about this much.
+            true => s.h(px(height.min(HEIGHT.max(f32::from(window.viewport_size().height) - 640.)))),
+            false => filled(s).min_h(px(height.min(240.))),
+        })
         // Without this the page scrolls along with the text.
         .when(scrolls, |s| s.occlude())
         .p_3()
         .rounded_md()
         .bg(theme::well())
-        .child(list(reading.list.clone(), cx.processor(|app, i, _, cx| row(app, i, cx).into_any_element())).size_full());
+        .relative()
+        .child(div().absolute().inset(px(12.)).child(
+            list(reading.list.clone(), cx.processor(|app, i, _, cx| row(app, i, cx).into_any_element())).size_full(),
+        ));
     tools(app, transcript, length, cx)
         .into_iter()
         .fold(div().flex().flex_col().gap_3().child(top).child(text), |s, row| s.child(row))
@@ -602,19 +610,18 @@ fn tools(app: &MicApp, transcript: &Transcript, length: f64, cx: &mut Context<Mi
     };
     let seconds = |parts: &[[f64; 2]]| parts.iter().map(|[a, b]| b - a).sum::<f64>();
     let edits = line()
-        .child(match reading.pauses.len() {
-            0 => blocked("cut-pauses", "No long pauses", "Every pause of more than 1.5 seconds is already left out, or there are none."),
-            n => button("cut-pauses", Some("scissors"), format!("Remove {} ({:.0} s)", counted(n, "long pause", "long pauses"), seconds(&reading.pauses)), Look::Quiet, cx, |app, _, cx| {
+        .when(!reading.pauses.is_empty(), |s| {
+            let found = counted(reading.pauses.len(), "long pause", "long pauses");
+            s.child(button("cut-pauses", Some("scissors"), format!("Remove {found} ({:.0} s)", seconds(&reading.pauses)), Look::Quiet, cx, |app, _, cx| {
                 let parts = app.reading.pauses.clone();
                 app.leave_out(&parts, cx);
-            }).tooltip(tip("Shortens every silence of more than 1.5 seconds.")),
+            }).tooltip(tip("Shortens every silence of more than 1.5 seconds.")))
         })
-        .child(match reading.fillers.len() {
-            0 => blocked("cut-fillers", "No um or uh", "None are in the text. The speech model often skips them by itself, so you may still hear some."),
-            n => button("cut-fillers", Some("scissors"), format!("Remove um and uh ({n})"), Look::Quiet, cx, |app, _, cx| {
+        .when(!reading.fillers.is_empty(), |s| {
+            s.child(button("cut-fillers", Some("scissors"), format!("Remove um and uh ({})", reading.fillers.len()), Look::Quiet, cx, |app, _, cx| {
                 let parts = app.reading.fillers.clone();
                 app.leave_out(&parts, cx);
-            }),
+            }))
         })
         .when(!reading.undo.is_empty(), |s| {
             s.child(button("undo-cut", Some("undo-2"), "Undo", Look::Quiet, cx, |app, _, cx| {
@@ -632,7 +639,10 @@ fn tools(app: &MicApp, transcript: &Transcript, length: f64, cx: &mut Context<Mi
                 cx.notify();
             })))
         });
-    let mut rows = vec![selection, edits];
+    let mut rows = vec![selection];
+    if !(reading.pauses.is_empty() && reading.fillers.is_empty() && reading.undo.is_empty() && transcript.cuts.is_empty()) {
+        rows.push(edits);
+    }
     if !transcript.cuts.is_empty() {
         rows.push(
             line().child(format!(
@@ -715,6 +725,7 @@ fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
     });
     div()
         .flex()
+        .w_full()
         .gap_3()
         .pb_3()
         .child(div().flex_none().w(px(58.)).text_size(px(13.)).text_color(theme::dim()).child(clock(said.start())))

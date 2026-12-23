@@ -182,6 +182,8 @@ pub enum Confirm {
     /// The past call that started then.
     ForgetCall(u64),
     ForgetSound(String),
+    /// The voice set-up, while an app hears it.
+    TuneInCall,
     /// Stop taking notes and throw them away.
     DropNotes,
     Install,
@@ -449,13 +451,26 @@ impl MicApp {
         let taken = |[before, after]: [Peak; 2]| {
             if before.level < -60.0 { 0.0 } else { (before.level - after.level).max(0.0) }
         };
-        let (n, studio) = (&mut self.needles, &self.studio_meters);
+        let studio = &self.studio_meters;
+        let to = if self.sound_of == Source::Xdm100 {
+            // Where the words and the picture of the step stand too.
+            let past = self.history.borrow();
+            Step::ALL.map(|step| step.did(&past))
+        } else {
+            let mut to = [0.0; 10];
+            to[..2].copy_from_slice(&[taken(self.gate), taken(self.compressor)]);
+            to[4] = studio.clean;
+            to[5] = studio.deess;
+            to[7] = studio.steady;
+            to
+        };
+        let n = &mut self.needles;
         for (needle, to) in [
-            (&mut n.gate, taken(self.gate)),
-            (&mut n.compressor, taken(self.compressor)),
-            (&mut n.clean, studio.clean),
-            (&mut n.deess, studio.deess),
-            (&mut n.steady, studio.steady),
+            (&mut n.gate, to[0]),
+            (&mut n.compressor, to[1]),
+            (&mut n.clean, to[4]),
+            (&mut n.deess, to[5]),
+            (&mut n.steady, to[7]),
         ] {
             *needle += (to - *needle) * part;
         }
@@ -510,7 +525,7 @@ impl MicApp {
                 }
                 let [before, after] = meters.studio.peaks;
                 self.trail.borrow_mut().hear(before, after);
-                if self.page == Page::Mic {
+                if matches!(self.page, Page::Mic | Page::Calls | Page::Dictation) {
                     self.live_land.borrow_mut().hear(&meters.studio);
                 }
                 if self.page == Page::Voice {
@@ -801,9 +816,14 @@ impl MicApp {
         });
     }
 
-    /// The spectra cost some work, so the service sends them only to the page that draws them.
+    /// The spectra cost some work, so the service sends them only to the pages that draw them.
     pub(crate) fn watch_sound(&self) {
-        self.send(Request::Spectrum(self.page == Page::Mic || (self.page == Page::Voice && self.lab.live)));
+        let drawn = match self.page {
+            Page::Mic | Page::Calls | Page::Dictation => true,
+            Page::Voice => self.lab.live,
+            Page::Mixer | Page::Pads | Page::Recordings | Page::Firmware => false,
+        };
+        self.send(Request::Spectrum(drawn));
     }
 
     pub(crate) fn edit_mixer(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Mixer)) {

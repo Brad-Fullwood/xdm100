@@ -15,7 +15,7 @@ impl Width {
     pub fn of(window: &Window) -> Self {
         match f32::from(window.viewport_size().width) {
             _ if crate::header::narrow(window) => Self::Small,
-            w if w < 1480.0 => Self::Middle,
+            w if w < 1700.0 => Self::Middle,
             _ => Self::Large,
         }
     }

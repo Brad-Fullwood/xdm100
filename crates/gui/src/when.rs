@@ -16,6 +16,11 @@ pub fn day(unix: u64) -> String {
     day_from(&local(unix), &Zoned::now())
 }
 
+/// "Tue 22".
+pub fn short_day(unix: u64) -> String {
+    local(unix).strftime("%a %-d").to_string()
+}
+
 fn day_from(at: &Zoned, now: &Zoned) -> String {
     let same = |other: &Zoned| at.date() == other.date();
     if same(now) {

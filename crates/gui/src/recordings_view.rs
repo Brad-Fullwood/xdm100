@@ -46,7 +46,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .child(note("Press the red button, say something, and press it again. It shows up here.")),
     };
     // A copy of what is still being recorded cannot be made.
-    let share = entry.filter(|_| !app.state.recorder.recording).map(|entry| share(app, entry, cx));
+    let share = entry.filter(|_| !app.state.recorder.recording).map(|entry| share(app, entry, width == Width::Middle, cx));
     match width {
         Width::Small => page::stack().child(recorder(app, cx)).child(main).children(share).child(shelf(app, true, window, cx)),
         Width::Middle => page::columns()
@@ -55,7 +55,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         Width::Large => page::columns()
             .child(library_column(app, window, cx))
             .child(page::column("library-main", None).child(filled(main)))
-            .children(share.map(|share| page::column("library-share", Some(330.)).child(filled(share)))),
+            .children(share.zip(entry).map(|(share, entry)| {
+                page::column("library-share", Some(330.)).child(share.flex_none()).child(filled(about(entry, cx)))
+            })),
     }
 }
 
@@ -478,8 +480,48 @@ fn file_kind(format: ExportFormat) -> &'static str {
     }
 }
 
-/// Save a copy at the loudness a service expects.
-fn share(app: &MicApp, entry: &RecordingEntry, cx: &mut Context<MicApp>) -> Div {
+/// What is known about a recording, for the column beside it.
+fn about(entry: &RecordingEntry, cx: &mut Context<MicApp>) -> Div {
+    let fact = |name: &'static str, value: String, why: Option<String>| {
+        div()
+            .flex()
+            .flex_col()
+            .child(div().text_size(px(13.5)).text_color(theme::dim()).child(name))
+            .child(title(value, 19.))
+            .children(why.map(|why| note(why).text_size(px(13.5)).line_height(px(18.))))
+    };
+    let files = match entry.track_files.len() {
+        0 => "One, with everything in it".into(),
+        n => format!("{}, one for each channel too", n + 1),
+    };
+    let levelled = entry.levelled_db.filter(|db| db.abs() >= 0.5).map(|db| {
+        format!("{} by {:.0} dB after you stopped, so it is not too quiet or too loud.", if db > 0.0 { "Raised" } else { "Lowered" }, db.abs())
+    });
+    let started = format!("{}, {}", when::day(entry.created_unix), when::clock(entry.created_unix));
+    panel()
+        .gap_4()
+        .child(title("About this recording", 22.))
+        .child(fact("Recorded", started, None))
+        .children(entry.loudness.map(|l| fact("Loudness", if l < -60.0 { "Silent".into() } else { format!("{l:.0} LUFS") }, levelled)))
+        .child(fact("Files", files, None))
+        .child(fact("Quality", format!("{:.0} kHz, 24 bit", f64::from(entry.sample_rate) / 1000.0), None))
+        .when(entry.voice_file.is_some(), |s| {
+            s.child(div().flex_none().h(px(1.)).bg(theme::line())).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .child(note("Your plain voice is kept too, so you can hear this recording with another sound."))
+                    .child(button("try-sound", Some("audio-lines"), "Try another sound", Look::Quiet, cx, |app, _, cx| {
+                        app.open_page(Page::Voice, cx)
+                    })),
+            )
+        })
+}
+
+/// Save a copy at the loudness a service expects. `strip` puts everything beside each other.
+fn share(app: &MicApp, entry: &RecordingEntry, strip: bool, cx: &mut Context<MicApp>) -> Div {
     let (loudness, peak) = app.export_preset.loudness();
     let custom = ExportPreset::Custom {
         target_lufs: loudness,
@@ -493,33 +535,42 @@ fn share(app: &MicApp, entry: &RecordingEntry, cx: &mut Context<MicApp>) -> Div 
     let skin = on_rack(theme::compressor());
     let field = |name: &'static str| div().flex().flex_col().gap_1().child(div().text_size(px(13.5)).text_color(theme::dim()).child(name));
     let length = duration(crate::transcript_view::left_over(app.reading.cuts(), entry.duration_secs));
-    panel()
-        .gap_4()
-        .child(title("Save a copy to share", 22.))
-        .child(
-            field("Where it goes")
-                .child(menu(app, "export-for", service(app.export_preset), for_items, cx, move |app, i, cx| {
-                    app.export_preset = presets[i];
-                    cx.notify();
-                }))
-                .child(note(format!("Set to {loudness:.0} LUFS, the loudness it wants.")).text_size(px(13.5))),
-        )
-        .when(is_custom, |s| {
-            s.child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(dial(Control::ExportLoudness, Some(loudness), 64., skin, cx))
-                    .child(dial(Control::ExportPeak, Some(peak), 64., skin, cx)),
-            )
-        })
-        .child(field("Kind of file").child(menu(app, "export-as", file_kind(app.export_format), as_items, cx, move |app, i, cx| {
-            app.export_format = formats[i];
+    let goes = field("Where it goes")
+        .child(menu(app, "export-for", service(app.export_preset), for_items, cx, move |app, i, cx| {
+            app.export_preset = presets[i];
             cx.notify();
-        })))
-        .child(field("Length").child(title(length, 21.)).when(!app.reading.cuts().is_empty(), |s| {
-            s.child(note("Without the parts you left out of the text.").text_size(px(13.5)))
         }))
+        .child(note(format!("Set to {loudness:.0} LUFS, the loudness it wants.")).text_size(px(13.5)));
+    let kind = field("Kind of file").child(menu(app, "export-as", file_kind(app.export_format), as_items, cx, move |app, i, cx| {
+        app.export_format = formats[i];
+        cx.notify();
+    }));
+    let long = field("Length").child(title(length, 21.)).when(!app.reading.cuts().is_empty(), |s| {
+        s.child(note("Without the parts you left out of the text.").text_size(px(13.5)))
+    });
+    let dials = is_custom.then(|| {
+        div()
+            .flex()
+            .gap_3()
+            .child(dial(Control::ExportLoudness, Some(loudness), 64., skin, cx))
+            .child(dial(Control::ExportPeak, Some(peak), 64., skin, cx))
+    });
+    let page = panel().gap_4().child(title("Save a copy to share", 22.));
+    let page = if strip {
+        page.child(
+            div()
+                .flex()
+                .items_start()
+                .gap_5()
+                .child(goes.flex_1().min_w_0())
+                .children(dials)
+                .child(kind.flex_1().min_w_0())
+                .child(long.flex_none().min_w(px(90.))),
+        )
+    } else {
+        page.child(goes).children(dials).child(kind).child(long)
+    };
+    page
         .child(if app.exporting {
             blocked("export", "Saving", "This takes a few seconds").into_any_element()
         } else {

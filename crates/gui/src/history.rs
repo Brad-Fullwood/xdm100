@@ -33,7 +33,12 @@ pub struct Reading {
 #[derive(Default)]
 pub struct History {
     readings: VecDeque<Reading>,
+    /// The loudest level in dB of each half second of the last minute, with when it began.
+    minute: VecDeque<(Instant, f32)>,
 }
+
+/// How many half seconds are kept.
+pub const HALVES: usize = 120;
 
 /// What a step took off between two levels, in dB. Nothing is taken off silence.
 pub fn taken([before, after]: [f32; 2]) -> f32 {
@@ -73,6 +78,14 @@ impl History {
             deess: studio.deess,
             steady: studio.steady,
         });
+        let level = decibels(meters.output);
+        match self.minute.back_mut() {
+            Some((began, loudest)) if began.elapsed() < Duration::from_millis(500) => *loudest = loudest.max(level),
+            _ => self.minute.push_back((now, level)),
+        }
+        if self.minute.len() > HALVES {
+            self.minute.pop_front();
+        }
         while self.readings.front().is_some_and(|r| now.saturating_duration_since(r.at) > Duration::from_secs_f32(SPAN + 1.0)) {
             self.readings.pop_front();
         }
@@ -84,11 +97,38 @@ impl History {
         self.readings.iter().skip(from).map(|r| 10f32.powf(r.input / 20.0)).collect()
     }
 
+    /// The loudest level of each half second of the last minute, the newest last.
+    pub fn minute(&self) -> Vec<f32> {
+        self.minute.iter().map(|(_, level)| *level).collect()
+    }
+
     /// The most that a step did in the last moment. It stands long enough to be read, and agrees with the picture.
-    pub fn most(&self, of: impl Fn(&Reading) -> f32) -> f32 {
-        let since = Duration::from_millis(1200);
+    pub fn most(&self, secs: f32, of: impl Fn(&Reading) -> f32) -> f32 {
+        let since = Duration::from_secs_f32(secs);
         let recent = self.readings.iter().rev().take_while(|r| r.at.elapsed() < since);
         recent.map(of).fold(0.0, |most, now| if now.abs() > most.abs() { now } else { most })
+    }
+
+    /// The level that `part` of the readings on screen stay under, in dB. `None` without sound.
+    pub fn under(&self, part: f32, of: impl Fn(&Reading) -> f32) -> Option<f32> {
+        let mut levels: Vec<f32> = self.readings.iter().filter(|r| r.input > -90.0).map(of).collect();
+        levels.sort_by(f32::total_cmp);
+        levels.get((levels.len() as f32 * part) as usize).copied()
+    }
+
+    /// How far louder and quieter words are apart, in dB. The pauses between them do not count.
+    pub fn spread(&self, of: impl Fn(&Reading) -> f32) -> Option<f32> {
+        let [loud, _] = self.loudness(SPAN)?;
+        let mut words: Vec<f32> = self.readings.iter().filter(|r| r.input > loud - 24.0).map(of).collect();
+        words.sort_by(f32::total_cmp);
+        let at = |part: f32| words.get((words.len() as f32 * part) as usize);
+        Some(at(0.9)? - at(0.2)?)
+    }
+
+    /// How many times a step went over 1.5 dB in the seconds on screen.
+    pub fn catches(&self, of: impl Fn(&Reading) -> f32) -> usize {
+        let over: Vec<bool> = self.readings.iter().map(|r| of(r) > 1.5).collect();
+        over.windows(2).filter(|w| !w[0] && w[1]).count()
     }
 
     /// The deepest that a step went in all the seconds on screen, in dB.

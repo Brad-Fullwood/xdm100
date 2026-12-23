@@ -1,7 +1,7 @@
 //! Voice set-up: it listens to the room and to the voice, and says what it heard and changed.
 use crate::{
-    app::{InputField, MicApp},
-    chart::{Frame, Row},
+    app::{Confirm, InputField, MicApp},
+    chart::{Frame, Row, key},
     controls::{Look, about, button, choices, icon, lamp, plate, tip, title},
     editors::level_marks,
     history::{self, View},
@@ -63,7 +63,7 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, cx: &mut Conte
                     .flex()
                     .flex_none()
                     .gap_3()
-                    .child(button("tune-again", Some("refresh-cw"), "Try again", Look::InkChosen, cx, start)),
+                    .child(button("tune-again", Some("refresh-cw"), "Try again", Look::InkChosen, cx, |app, _, _| begin(app))),
             )
             .child(
                 div().flex().flex_none().gap_3().when(small, |s| s.flex_col()).children(
@@ -94,7 +94,18 @@ fn step(step: TuneStep) -> impl Fn(&mut MicApp, &mut gpui::Window, &mut Context<
     move |app, _, _| app.send(Request::Tune(step))
 }
 
-pub fn start(app: &mut MicApp, _: &mut gpui::Window, _: &mut Context<MicApp>) {
+/// Whoever is in a call hears the set-up, so with an app listening it asks first.
+pub fn start(app: &mut MicApp, _: &mut gpui::Window, cx: &mut Context<MicApp>) {
+    if app.hearing().is_empty() {
+        begin(app);
+    } else {
+        app.confirm = Some(Confirm::TuneInCall);
+        cx.notify();
+    }
+}
+
+pub fn begin(app: &mut MicApp) {
+    app.confirm = None;
     app.before_tune = Some(app.kept.clone().unwrap_or_else(|| app.whole()));
     app.send(Request::MicCheck(false));
     app.send(Request::Tune(TuneStep::Start));
@@ -225,7 +236,7 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, cx: &mut Con
             .flex_grow_1()
             .flex_shrink_0()
             .gap_3()
-            .children(pair.iter().map(|f| card(f)))
+            .children(pair.iter().map(|f| card(app, f)))
     };
     let across = if small { 1 } else if wide { 3 } else { 2 };
     let next = div()
@@ -246,7 +257,7 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, cx: &mut Con
             s.child(
                 choices(
                     "tune-compare",
-                    [(true, "Before".into()), (false, "After".into())],
+                    [(true, "Old sound".into()), (false, "New sound".into())],
                     &app.kept.is_some(),
                     theme::amber(),
                     cx,
@@ -292,7 +303,7 @@ fn keep(app: &MicApp, cx: &mut Context<MicApp>) -> Vec<gpui::Stateful<Div>> {
     into.into_iter().chain([new]).collect()
 }
 
-fn card(found: &Finding) -> Div {
+fn card(app: &MicApp, found: &Finding) -> Div {
     let (colour, grade) = match found.grade {
         Grade::Good => (theme::live(), "Good"),
         // What the new sound takes care of asks nothing of anyone.
@@ -322,4 +333,17 @@ fn card(found: &Finding) -> Div {
         )
         .child(div().text_size(px(16.)).line_height(px(22.)).child(found.heard.clone()))
         .child(div().text_size(px(15.)).line_height(px(21.)).text_color(theme::dim()).child(found.advice.clone()))
+        // What was done to the tone is easier seen than read.
+        .when(found.what == "Tone" && app.studio.eq.on, |s| {
+            let old = app.before_tune.as_ref().map(|w| &w.studio).filter(|s| s.on && s.eq.on);
+            s.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .pt_1()
+                    .child(crate::studio_view::small_curve(old.map(|s| s.eq.bands), app.studio.eq.bands).flex_1().min_w_0().h(px(52.)))
+                    .child(div().flex_none().child(key(theme::text().opacity(0.45), "Old")).child(key(theme::live(), "New"))),
+            )
+        })
 }

@@ -101,7 +101,7 @@ impl Frame {
                         None => s.flex_1().min_h_0(),
                     })
                     .child(gutter(row.left, row.tints[0], LEFT, true))
-                    .child(div().relative().flex_1().min_w_0().h_full().children(row.plot))
+                    .child(div().relative().flex_1().min_w_0().children(row.plot))
                     .child(gutter(row.right, row.tints[1], right, false))
             }))
             .child(

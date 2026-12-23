@@ -6,6 +6,7 @@ use crate::{
         Control, Look, about, blocked, button, choices, dial, lamp, menu, note, on_plate,
         panel, plate, tip, title, toggle,
     },
+    editors::{Choice, Starts},
     history, theme,
     voice::{Pedal, ROOMS},
     workers::{GainRequest, LISTEN},
@@ -13,7 +14,7 @@ use crate::{
 use gpui::{Context, Div, FontWeight, Hsla, div, prelude::*, px, relative};
 use xdm100_core::{
     ipc::{Hears, Listener, Request},
-    mixer::{Mix, Voice},
+    mixer::{Echo, Megaphone, Mix, Reverb, Robot, Room, Voice},
     protocol::Firmware,
     settings::{ButtonMode, HighPass},
 };
@@ -175,6 +176,10 @@ fn verdict(app: &MicApp) -> (String, Hsla) {
         Some([loudest, _]) if loudest > -4.0 => ("Close to the limit. A little less gain is safer", theme::amber()),
         Some([_, most]) if most < -36.0 => ("Very quiet. Come closer, or turn the gain up", theme::red()),
         Some([_, most]) if most < -28.0 => ("A little quiet. A hand's width from the mic is best", theme::amber()),
+        // The set-up says the same of it.
+        Some(_) if app.gain.is_some_and(|db| db > xdm100_core::gain::MAX_DB - 0.5) => {
+            ("Loud enough, with no gain left. Come a little closer", theme::amber())
+        }
         Some(_) => ("A good level", theme::live()),
     };
     (words.into(), colour)
@@ -192,7 +197,7 @@ pub fn headphones(app: &MicApp, low: bool, cx: &mut Context<MicApp>) -> Div {
     } else {
         div().id("monitoring-needs-update").child("Needs firmware 1.1.0")
     };
-    let turn = dial(Control::MonitorLevel, level, if low { 44. } else { 72. }, on_plate().lit(on), cx);
+    let turn = dial(Control::MonitorLevel, level, if low { 52. } else { 72. }, on_plate().lit(on), cx);
     let plate = plate(theme::mix(theme::phones(), theme::cream(), if on { 0.1 } else { 0.8 })).px(px(18.)).py(px(if low { 6. } else { 12. }));
     if low {
         return plate.child(
@@ -201,11 +206,10 @@ pub fn headphones(app: &MicApp, low: bool, cx: &mut Context<MicApp>) -> Div {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_3()
                 .tooltip(tip(words))
-                .child(title("Headphones", 21.))
-                .child(turn)
-                .child(switch),
+                .child(div().child(title("Headphones", 21.)).child(note("You, with no delay").text_color(theme::ink().opacity(0.8))).child(switch))
+                .child(turn),
         );
     }
     plate
@@ -233,6 +237,7 @@ pub fn knob_press(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
 /// The six effects as the editor of their step.
 pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context<MicApp>) -> Div {
     let (wide, below) = (crate::editors::wide(window), crate::sound_view::voice_below(window));
+    let (low, huge) = (crate::header::low(window), crate::header::huge(window));
     let gap = px(if small { 10. } else { 12. });
     // A line each, and with room for two beside each other the live voice stands under them. A laptop has the height for
     // boxes only.
@@ -258,11 +263,11 @@ pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context
         .flex_none()
         .items_center()
         .gap_4()
-        .min_h(px(if small { 34. } else { 50. }))
+        .min_h(px(if small || low { 34. } else { 50. }))
         .child(
-            div().flex_1().min_w_0().child(title("Effects", if small { 21. } else { 28. })).when(!small, |s| {
+            div().flex_1().min_w_0().child(title("Effects", if small { 21. } else { 28. })).when(!small && !low, |s| {
                 s.child(note(if wide {
-                    "For fun, and heard by every app, calls too. A yellow button at the top turns them off again."
+                    "For fun, and heard by every app, calls too. While one is on, a yellow button at the top of every page turns it off."
                 } else {
                     "For fun. Every app hears them, calls too."
                 }))
@@ -280,6 +285,7 @@ pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context
         .gap(gap)
         .map(|s| if small { s.p_3() } else { s.px(px(22.)).py(px(14.)) })
         .child(head)
+        .when(!small && !huge, |s| s.child(crate::editors::choose(scenes(app), Starts::Line, cx).flex_none()))
         .map(|s| {
             let grid = div().grid().gap(gap).grid_cols(match (lines, wide) {
                 (true, true) => 2,
@@ -294,6 +300,76 @@ pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context
                 s.child(grid.map(|s| if lines { s.flex_none() } else { s.flex_1() }).children(boxes))
             }
         })
+        .when(huge, |s| s.child(scene_cards(app, cx)))
+}
+
+/// Several effects at once, to start from.
+fn scenes(app: &MicApp) -> Vec<Choice> {
+    let hall = |mix| Reverb { room: Room::LargeHall, mix, ..Reverb::default() };
+    let echo = |delay, mix| Echo { delay, mix, ..Echo::default() };
+    let scenes: [(&str, &str, Voice); 6] = [
+        ("Great hall", "A church or a theatre around you.", Voice { reverb: Some(hall(0.45)), ..Voice::default() }),
+        ("Old phone", "Thin, as down a long line.", Voice { megaphone: Some(Megaphone { mix: 1.0, drive: 0.15 }), ..Voice::default() }),
+        ("Stadium", "Over the speakers, with the echo of the stands.", Voice {
+            megaphone: Some(Megaphone { mix: 0.7, drive: 0.35 }),
+            echo: Some(echo(0.38, 0.4)),
+            reverb: Some(hall(0.3)),
+            ..Voice::default()
+        }),
+        ("Giant", "Very deep, in a cave.", Voice { pitch: Some(-6.0), reverb: Some(hall(0.35)), ..Voice::default() }),
+        ("Alien", "Metal, with a short echo.", Voice {
+            robot: Some(Robot { kind: 2, mix: 0.8 }),
+            echo: Some(echo(0.09, 0.45)),
+            ..Voice::default()
+        }),
+        ("Helium", "High and quick, as from a balloon.", Voice { pitch: Some(6.0), ..Voice::default() }),
+    ];
+    scenes
+        .into_iter()
+        .map(|(name, words, voice)| Choice {
+            id: format!("scene-{}", name.to_lowercase().replace(' ', "-")),
+            name,
+            words,
+            chosen: app.mixer.voice == voice,
+            pick: Box::new(move |app, cx| app.edit_voice(false, cx, |v| *v = voice.clone())),
+        })
+        .collect()
+}
+
+/// The same with their words in sight, for a large monitor.
+fn scene_cards(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let cards = scenes(app).into_iter().map(|Choice { id, name, words, chosen, pick }| {
+        let selector = id.clone();
+        let ink = if chosen { theme::ink() } else { theme::text() };
+        div()
+            .id(gpui::SharedString::from(id))
+            .debug_selector(move || selector)
+            .role(gpui::Role::Button)
+            .aria_label(name)
+            .tab_index(0)
+            .flex_1()
+            .min_w_0()
+            .px_4()
+            .py_3()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(if chosen { theme::phones() } else { theme::raised() })
+            .text_color(ink)
+            .hover(|s| s.border_color(theme::text()))
+            .border_1()
+            .border_color(theme::line())
+            .focus_visible(|s| s.border_color(theme::amber()))
+            .on_click(cx.listener(move |app, _, _, cx| pick(app, cx)))
+            .child(title(name, 22.))
+            .child(div().text_size(px(15.)).line_height(px(20.)).opacity(0.85).child(words))
+    });
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_2()
+        .child(title("Start from", 20.))
+        .child(div().flex().gap_3().children(cards))
 }
 
 /// Programs that use a microphone, each one row however many streams it opens. With the mixer on, each has a choice of
@@ -330,7 +406,8 @@ pub fn hearers(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             .flex()
             .flex_1()
             .min_w(px(270.))
-            .max_w(px(440.))
+            // One alone has the whole row.
+            .when(programs.len() > 1, |s| s.max_w(px(440.)))
             .items_center()
             .gap_2()
             .px_3()
@@ -477,7 +554,10 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
     let colour = theme::mix(colour, theme::cream(), 0.22);
     let plate = plate(if on { colour } else { theme::faded(colour) });
     if line {
-        let words = (pedal.params().len() < 5).then(|| about(pedal.about()));
+        // Five dials leave room for a few words.
+        let words = about(if pedal == Pedal::Echo { "Repeats what you say." } else { pedal.about() });
+        // Without dials its choice stands where they are.
+        let (kind, choice) = if pedal.params().is_empty() { (None, kind) } else { (kind, None) };
         return plate
             .flex_row()
             .items_center()
@@ -485,7 +565,11 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
             .h(px(86.))
             .px(px(14.))
             .child(switch)
-            .child(div().flex_1().min_w_0().child(title(pedal.label(), 21.)).children(words.filter(|_| kind.is_none())).children(kind.map(|k| div().flex().pt(px(3.)).child(k))))
+            .child(div().flex_1().min_w_0().child(title(pedal.label(), 21.)).map(|s| match kind {
+                Some(kind) => s.child(div().flex().pt(px(3.)).child(kind)),
+                None => s.child(words),
+            }))
+            .children(choice)
             .child(dials.flex_none());
     }
     plate

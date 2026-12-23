@@ -83,7 +83,7 @@ const CEILING: f32 = -6.0;
 
 struct Point5(usize);
 
-fn band_colour(band: usize) -> Hsla {
+pub fn band_colour(band: usize) -> Hsla {
     theme::paint([6, 2, 5, 8, 1][band])
 }
 
@@ -190,19 +190,19 @@ fn screen(app: &MicApp, on: bool, small: bool, wide: bool, tight: bool, cx: &mut
             .absolute()
             .inset_0(),
         );
+    plot = plot.children(crate::editors::rumble(app));
     for (i, band) in bands.iter().enumerate() {
         plot = plot.child(handle(i, band, i == selected, on, tight, cx));
     }
     // Something is only taken out while one of these works.
     let takes = app.studio.on
         && (app.studio.clean.on || app.studio.deess.on || (on && bands.iter().any(|b| b.on && b.gain < 0.0)));
-    let levels = [-20.0, -40.0, -60.0].map(|db: f32| (spectrum_height(db), SharedString::from(format!("{db:.0} dB"))));
     let gains: &[f64] = if small { &[12.0, 0.0, -12.0] } else { &[12.0, 6.0, 0.0, -6.0, -12.0] };
     Frame {
         keys: match (small, app.studio.on) {
             (true, _) => vec![],
             (_, true) => std::iter::once((theme::live(), "What apps hear".into()))
-                .chain(takes.then(|| (theme::exciter(), "Taken out on this computer".into())))
+                .chain(takes.then(|| (gone(), "Taken out on this computer".into())))
                 .collect(),
             _ => vec![(theme::live(), "The plain mic".into())],
         },
@@ -213,7 +213,7 @@ fn screen(app: &MicApp, on: bool, small: bool, wide: bool, tight: bool, cx: &mut
         },
         rows: vec![Row {
             left: gains.iter().map(|g| (EQ_GAIN.position(*g) as f32, format!("{g:+.0}").replace("+0", "0 dB").into())).collect(),
-            right: if small { vec![] } else { levels.into() },
+            right: if small { vec![] } else { level_scale() },
             tints: [None, Some(theme::live())],
             height: None,
             plot: Some(plot.into_any_element()),
@@ -374,11 +374,50 @@ fn paint_line(area: Bounds<Pixels>, heights: &[f32], width: f32, colour: Hsla, w
     }
 }
 
+/// What a step took out of the voice: grey like the plain voice in every other picture, and like none of the points.
+fn gone() -> Hsla {
+    theme::mix(theme::text(), theme::dim(), 0.35)
+}
+
+/// How loud a height of the spectrum is.
+pub fn level_scale() -> crate::chart::Marks {
+    [-20.0, -40.0, -60.0].map(|db: f32| (spectrum_height(db), SharedString::from(format!("{db:.0} dB")))).into()
+}
+
+pub fn band_name(i: usize) -> &'static str {
+    BANDS[i].0
+}
+
+/// The tone from before and the one now, without a scale.
+pub fn small_curve(old: Option<[Band; 5]>, new: [Band; 5]) -> Div {
+    let line = |bands: Option<[Band; 5]>| bands.map_or_else(|| vec![0.5; 2], |bands| gains(&bands));
+    let (old, new) = (line(old), line(Some(new)));
+    div().child(
+        canvas(|_, _, _| (), move |area, (), window, _| {
+            paint_line(area, &old, 1.6, theme::text().opacity(0.45), window);
+            paint_line(area, &new, 2.4, theme::live(), window);
+        })
+        .size_full(),
+    )
+}
+
+/// What points do to every pitch, as heights in the picture.
+fn gains(bands: &[Band]) -> Vec<f32> {
+    (0..SPECTRUM * 2 - 1)
+        .map(|half| {
+            let (low, high) = (spectrum_freq(half / 2), spectrum_freq(half.div_ceil(2)));
+            let freq = (low * high).sqrt();
+            let sum: f64 = bands.iter().map(|b| b.gain_at(freq, RATE)).sum();
+            EQ_GAIN.position(sum) as f32
+        })
+        .collect()
+}
+
 /// Levels as light, behind everything else on the screen.
 pub fn paint_spectra(area: Bounds<Pixels>, before: &[f32], after: &[f32], tube: &Shared<Screen>, window: &mut Window) {
     // The tube reaches to the edge of the screen, the scale does not.
     let heights = |levels: &[f32]| levels.iter().map(|db| spectrum_height(*db)).collect::<Vec<_>>();
-    let colours = [theme::exciter(), theme::live(), theme::paint(7)].map(light::rgb);
+    let colours = [gone(), theme::live(), theme::paint(7)].map(light::rgb);
     light::paint_tube(area, &heights(before), &heights(after), colours, tube, window);
 }
 
@@ -407,16 +446,6 @@ fn paint_curves(area: Bounds<Pixels>, bands: &[Band; 5], on: bool, selected: usi
             theme::line().opacity(strength),
         ));
     }
-    let gains = |bands: &[Band]| -> Vec<f32> {
-        (0..SPECTRUM * 2 - 1)
-            .map(|half| {
-                let (low, high) = (spectrum_freq(half / 2), spectrum_freq(half.div_ceil(2)));
-                let freq = (low * high).sqrt();
-                let sum: f64 = bands.iter().map(|b| b.gain_at(freq, RATE)).sum();
-                EQ_GAIN.position(sum) as f32
-            })
-            .collect()
-    };
     let strength = if on { 1.0 } else { 0.45 };
     paint_area(area, &gains(&bands[selected..=selected]), 0.5, band_colour(selected).opacity(0.28 * strength), window);
     let whole = gains(bands);

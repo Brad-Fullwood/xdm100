@@ -349,7 +349,15 @@ fn text_width(text: &SharedString, points: f32, window: &Window) -> f32 {
 }
 
 /// What the edges of a live land mean.
-pub fn paint_edges(land: &Land, window: &mut Window, cx: &mut App) {
+/// `part`: the pitches to mark along the edge of the newest sound, with their colour.
+pub fn paint_edges(land: &Land, part: Option<(Hsla, [f64; 2])>, window: &mut Window, cx: &mut App) {
+    if let (Some((colour, part)), Some(camera)) = (part, land.camera) {
+        let ends = part.map(|freq| {
+            let [x, y] = camera.point(1.0, (EQ_FREQ.position(freq) as f32).clamp(0.0, 1.0), 0.0);
+            land.area.origin + point(px(x + 5.0), px(y))
+        });
+        crate::history::stroke(&ends, 6.0, colour, window);
+    }
     paint_words(land, &[], true, 0.0, 1.0, window, cx);
 }
 
@@ -372,18 +380,21 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from
     }
     let mut rows = [f32::MIN; 2];
     if live {
-        // How loud a height is, over the corner at the back where the newest sound stands.
-        let mut under = on(1.0, EQ_FREQ.position(100.0) as f32, 0.0)[1];
+        // How loud a height is, over the corner at the back. On the other side than the pitches, so that nobody reads
+        // the two as one scale.
+        let mut under = f32::MAX;
         for db in [-50.0, -35.0, -20.0] {
-            let [x, y] = on(1.0, 0.0, crate::landscape::rise(db));
-            if under - y < 20.0 {
+            let [x, y] = on(0.0, 0.0, crate::landscape::rise(db));
+            // The heading stands in this corner.
+            if under - y < 20.0 || y < top + 82.0 {
                 continue;
             }
             under = y;
-            let clear = (on(1.0, 0.97, 0.0)[0].max(x) + 12.0).min(f32::from(land.area.right()) - 92.0);
-            let line = Bounds::new(point(px(x + 6.0), px(y)), size(px((clear - x - 12.0).max(0.0)), px(1.)));
-            window.paint_quad(fill(line, theme::text().opacity(0.13)));
-            paint_text(format!("{db:.0} dB").into(), 13.0, theme::dim(), [clear, y - 8.0], window, cx);
+            let text = SharedString::from(format!("{db:.0} dB"));
+            let wide = text_width(&text, 13.0, window);
+            let line = Bounds::new(point(px(x - 26.0), px(y)), size(px(22.), px(1.)));
+            window.paint_quad(fill(line, theme::text().opacity(0.3)));
+            paint_text(text, 13.0, theme::dim(), [x - 32.0 - wide, y - 8.0], window, cx);
         }
         let [x, y] = on(1.0, 1.0, 0.0);
         let text: SharedString = "Now".into();
