@@ -874,6 +874,7 @@ fn inside(app: &MicApp, name: &str, cx: &mut Context<MicApp>) -> Div {
 pub fn purpose(app: &MicApp, name: &str) -> String {
     match name {
         "RØDE factory" if !app.presets.contains_key(name) => "As it left the factory".into(),
+        "No typing noise" if !app.presets.contains_key(name) => "RØDE's sound, without keys and noise".into(),
         _ => {
             let own_studio = app.presets.get(name).is_some_and(|p| p.studio.is_some());
             app.saved(name).map(|w| about_sound(&w, own_studio)).unwrap_or_default()
@@ -1079,6 +1080,6 @@ fn sound_row(
 }
 
 fn sound_called(app: &MicApp, name: &str) -> Option<settings::Sound> {
-    let built_in = || settings::builtin_presets().into_iter().find(|(n, _)| *n == name).map(|(_, s)| s);
+    let built_in = || settings::builtin_presets().into_iter().find(|(n, _)| *n == name).map(|(_, p)| p.sound);
     app.presets.get(name).map(|p| p.sound.clone()).or_else(built_in)
 }

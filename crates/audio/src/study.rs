@@ -195,9 +195,9 @@ fn portrait(sound: &[f32]) -> (Portrait, Option<Studio>) {
 
 /// The sound as the chain gives it when it has been running for a while, without its delay.
 pub(crate) fn through(sound: &[f32], studio: &Studio) -> Vec<f32> {
-    let mut chain = StudioChain::default();
+    let mut chain = StudioChain::offline();
     // Steady level and the noise remover first get used to the voice.
-    chain.process(&mut sound.to_vec(), studio);
+    chain.process(&mut sound[..sound.len().min(5 * RATE)].to_vec(), studio);
     let mut out = sound.to_vec();
     out.resize(sound.len() + DELAY, 0.0);
     chain.process(&mut out, studio);

@@ -114,7 +114,7 @@ impl StudioFilter {
             .add_local_listener_with_user_data(())
             .process({
                 let source = source.clone();
-                let mut chain = StudioChain::default();
+                let mut chain = StudioChain::prepared();
                 let mut pedals = VoiceFxProcessor::new(SAMPLE_RATE);
                 let mut now = FilterSound::default();
                 let mut mono = Vec::with_capacity(MOST);

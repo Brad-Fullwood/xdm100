@@ -28,7 +28,7 @@ SOFTWARE.
 
 [zbus](https://github.com/z-galaxy/zbus) 6.8, by Zeeshan Ali Khan, MIT License. The service uses it to pause music players and to show notifications.
 
-[nnnoiseless](https://github.com/jneem/nnnoiseless) 0.5 removes noise in the studio sound and tells speech from other sounds. It is a Rust version of [RNNoise](https://gitlab.xiph.org/xiph/rnnoise) and holds its trained network, under this licence:
+[nnnoiseless](https://github.com/jneem/nnnoiseless) 0.5 tells speech from other sounds in the studio sound. It is a Rust version of [RNNoise](https://gitlab.xiph.org/xiph/rnnoise) and holds its trained network, under this licence:
 
 Copyright (c) 2020, Joe Neeman
 Copyright (c) 2017, Mozilla
@@ -62,6 +62,28 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+[DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) 3, by Hendrik Schröter, removes noise in the studio sound. The crate `deep_filter` and its trained network are built into the service, under the MIT License or the Apache License 2.0. The MIT License:
+
+The MIT License (MIT)
+Copyright (c) 2021 Hendrik Schröter
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 [Opus](https://opus-codec.org), built into the service through the crates `opus` (MIT or Apache License 2.0) and `opusic-sys` (BSD-3-Clause), plays the mic check like a call, under this licence:
 

@@ -33,6 +33,7 @@ use xdm100_core::{
     protocol::{self, Command, DeviceParam, Effect, Refused, Stage},
     recording,
     settings::{self, ButtonMode, Settings},
+    studio::Studio,
     study::{Study, StudyRequest},
 };
 
@@ -395,7 +396,11 @@ impl Service {
         let preset = wanted.preset.and_then(|name| {
             let mut presets = settings::presets().unwrap_or_default();
             let own = settings::builtin_presets().into_iter().find(|(n, _)| *n == name);
-            let own = own.map(|(_, sound)| settings::Preset { sound, studio: None });
+            // As in the window: one without studio sound switches it off, and its dials stay as they are.
+            let own = own.map(|(_, p)| {
+                let studio = p.studio.filter(|s| s.on).unwrap_or_else(|| Studio { on: false, ..self.state.studio.clone() });
+                settings::Preset { studio: Some(studio), ..p }
+            });
             let found = presets.remove(&name).or(own);
             missing = found.is_none().then(|| format!("The sound {name} for calls is gone. Choose another."));
             found

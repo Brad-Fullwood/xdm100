@@ -49,7 +49,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 cx,
                 crate::studio_view::flip_all,
             ))
-            .child(note("They run for every app and delay your voice by 0.02 seconds, which nobody notices on a call.")),
+            .child(note("They run for every app and delay your voice by 0.06 seconds, which nobody notices on a call.")),
     )
 }
 

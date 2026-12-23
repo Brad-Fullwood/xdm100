@@ -33,7 +33,7 @@ impl Taster {
         Self {
             part,
             pos: 0,
-            chain: StudioChain::default(),
+            chain: StudioChain::live(),
             dry: vec![0.0; DELAY].into(),
             wet: if taste.processed { 1.0 } else { 0.0 },
             speaker: Speaker::new(taste.through),
@@ -186,12 +186,12 @@ mod tests {
         let part = Part { sound: tone(500.0, 1.0).into(), gains: [1.0; 2] };
         let mut taster = Taster::new(part, taste(false, Through::Plain));
         let sound = heard(&mut taster, 0.5);
-        assert!((taster.position() - 0.48).abs() < 0.03, "{}", taster.position());
+        assert!((taster.position() - 0.44).abs() < 0.03, "{}", taster.position());
         assert!((rms(&sound[12_000..]) - 0.141).abs() < 0.01);
         // The gap, and then the start again.
         let sound = heard(&mut taster, 0.95);
         assert!(rms(&sound[30_000..40_000]) < 0.001);
-        assert!(heard(&mut taster, 0.5).iter().any(|s| s.abs() > 0.19));
+        assert!(heard(&mut taster, 0.6).iter().any(|s| s.abs() > 0.19));
     }
 
     #[test]

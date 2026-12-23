@@ -2,7 +2,7 @@
 use crate::{
     calls::CallSettings,
     protocol::{Command, DeviceParam, ENABLED, Effect, Firmware},
-    studio::Studio,
+    studio::{Amount, Studio},
     values,
     words::WordsSettings,
 };
@@ -238,8 +238,8 @@ pub fn save(settings: &Settings) -> Result<()> {
     write(&folder()?.join("settings.json"), settings)
 }
 
-/// RØDE's factory sound, and none at all.
-pub fn builtin_presets() -> [(&'static str, Sound); 2] {
+/// None at all, RØDE's factory sound, and that one without the keyboard.
+pub fn builtin_presets() -> [(&'static str, Preset); 3] {
     let factory = [
         (Param::CompressorThreshold, -20.0),
         (Param::CompressorGain, 2.0),
@@ -253,9 +253,12 @@ pub fn builtin_presets() -> [(&'static str, Sound); 2] {
         enabled: [Effect::Compressor, Effect::Exciter, Effect::BigBottom].into(),
         values: factory.into(),
     };
+    let plain = |sound: Sound| Preset { sound: sound.complete(), studio: Some(Studio::default()) };
+    let quiet = Studio { on: true, clean: Amount { on: true, amount: 100.0 }, ..Studio::default() };
     [
-        ("Clean", Sound::default().complete()),
-        ("RØDE factory", factory.complete()),
+        ("Clean", plain(Sound::default())),
+        ("RØDE factory", plain(factory.clone())),
+        ("No typing noise", Preset { studio: Some(quiet), ..plain(factory) }),
     ]
 }
 

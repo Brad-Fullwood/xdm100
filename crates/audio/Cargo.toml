@@ -7,9 +7,13 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# From its repository: the release on crates.io has no network in it. MIT or Apache-2.0.
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "978576aa8400552a4ce9730838c635aa30db5e61", features = ["tract", "default-model"] }
 hound = "3.5"
 libc = "0.2"
 midir = "0.10"
+# The version in the interface of deep_filter.
+ndarray = "0.15"
 nnnoiseless = { version = "0.5.2", default-features = false }
 # Builds its own libopus 1.6.1, so that the release needs no Opus package.
 opus = "0.4"

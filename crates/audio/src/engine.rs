@@ -59,7 +59,7 @@ impl MixEngine {
             xdm_sound: Sound::default(),
             xdm_firmware: None,
             studio: Studio::default(),
-            chain: StudioChain::default(),
+            chain: StudioChain::live(),
             pads: PadEngine::new(),
             recorder: Recorder::new(),
             check: None,

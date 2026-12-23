@@ -1,30 +1,45 @@
 //! Studio sound: noise removal, de-esser, equaliser, steady level and a limiter, for one voice.
 //!
-//! It works in blocks of 10 ms, because the noise remover does, and delays the sound by [`DELAY`]
+//! It works in blocks of 10 ms, because the networks do, and delays the sound by [`DELAY`]
 //! whichever modules are on. So a module can be switched while somebody listens.
-use crate::dsp::{Biquad, SAMPLE_RATE, db_to_lin, lin_to_db};
+use crate::{
+    denoise::{self, Denoiser},
+    dsp::{Biquad, SAMPLE_RATE, db_to_lin, lin_to_db},
+};
 use nnnoiseless::DenoiseState;
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex32};
 use std::{collections::VecDeque, sync::Arc};
 use xdm100_core::studio::{Amount, Band, SPECTRUM, Shape, Studio, StudioMeters, spectrum_freq};
 
-const BLOCK: usize = DenoiseState::FRAME_SIZE;
+const BLOCK: usize = denoise::BLOCK;
+const _: () = assert!(BLOCK == DenoiseState::FRAME_SIZE);
 /// Filters follow their dials in steps of this many frames.
 const STEP: usize = 48;
-/// One block is collected, the noise remover is one block late, and the limiter looks ahead.
-pub const DELAY: usize = 2 * BLOCK + AHEAD;
-/// The noise remover counts in the range of 16-bit sound.
+/// One block is collected, the noise remover is late, and the limiter looks ahead.
+pub const DELAY: usize = BLOCK + denoise::DELAY + AHEAD;
+/// Blocks that wait for the noise remover.
+const PAST: usize = denoise::DELAY / BLOCK;
+/// Blocks that the noise remover hears before it is heard itself. It takes everything for noise at first.
+const WARM: usize = 40;
+/// RNNoise counts in the range of 16-bit sound.
 const INT16: f32 = 32_768.0;
 
 pub struct StudioChain {
     input: Vec<f32>,
     output: VecDeque<f32>,
-    /// The block before, which is what the noise remover returns now.
-    dry: [f32; BLOCK],
-    net: Box<DenoiseState<'static>>,
+    /// The last blocks, each with how much it is a voice, and which of them is the oldest.
+    past: [([f32; BLOCK], f32); PAST],
+    oldest: usize,
+    /// RNNoise, for its knowledge of what is a voice.
+    ear: Box<DenoiseState<'static>>,
+    denoiser: Option<Denoiser>,
+    /// Blocks that it has heard since it was switched on.
+    warm: usize,
+    /// What it left of the last block, for a block that it is too late with.
+    kept: f32,
+    live: bool,
     /// Part of the untouched sound in the result, from 0 to 1.
     dry_part: f32,
-    voice: f32,
     deesser: Deesser,
     bands: [(Band, Biquad); 5],
     steady: Steady,
@@ -36,15 +51,30 @@ pub struct StudioChain {
     after: Spectrum,
 }
 
-impl Default for StudioChain {
-    fn default() -> Self {
+impl StudioChain {
+    /// For sound that is heard at this moment.
+    pub fn live() -> Self {
+        Self { live: true, ..Self::offline() }
+    }
+
+    /// [`StudioChain::live`] for PipeWire's real-time thread, where the noise remover cannot be started later.
+    pub fn prepared() -> Self {
+        Self { denoiser: Some(Denoiser::new(true)), ..Self::live() }
+    }
+
+    /// For sound that can wait, so that not a block is missed.
+    pub fn offline() -> Self {
         Self {
             input: Vec::with_capacity(BLOCK * 2),
             output: [0.0; BLOCK].into(),
-            dry: [0.0; BLOCK],
-            net: DenoiseState::new(),
+            past: [([0.0; BLOCK], 0.0); PAST],
+            oldest: 0,
+            ear: DenoiseState::new(),
+            denoiser: None,
+            warm: 0,
+            kept: 1.0,
+            live: false,
             dry_part: 1.0,
-            voice: 0.0,
             deesser: Deesser::default(),
             bands: Studio::default().eq.bands.map(|band| (Band { gain: 0.0, ..band }, Biquad::bypass())),
             steady: Steady::default(),
@@ -55,9 +85,7 @@ impl Default for StudioChain {
             after: Spectrum::default(),
         }
     }
-}
 
-impl StudioChain {
     pub fn meters(&self) -> StudioMeters {
         let mut meters = self.meters.clone();
         if self.watched {
@@ -85,26 +113,38 @@ impl StudioChain {
 
     fn block(&mut self, sound: &mut [f32; BLOCK], studio: &Studio) {
         let amount = |module: Amount| if studio.on && module.on { module.amount as f32 / 100.0 } else { 0.0 };
-        let input = std::mem::replace(&mut self.dry, *sound);
-        self.voice = self.net.process_frame(sound, &self.dry.map(|s| s * INT16));
+        let heard = self.ear.process_frame(&mut [0.0; BLOCK], &sound.map(|s| s * INT16));
+        let (input, voice) = std::mem::replace(&mut self.past[self.oldest], (*sound, heard));
+        self.oldest = (self.oldest + 1) % PAST;
         let clean = amount(studio.clean);
-        let to = if clean > 0.0 { db_to_lin(-40.0 * clean) } else { 1.0 };
+        // It works only when it is needed, and until it has faded out.
+        let wet = if clean > 0.0 || self.dry_part < 1.0 {
+            self.warm += 1;
+            self.denoiser.get_or_insert_with(|| Denoiser::new(self.live)).process(sound)
+        } else {
+            self.warm = 0;
+            None
+        };
+        let to = if clean > 0.0 && self.warm > WARM { db_to_lin(-40.0 * clean) } else { 1.0 };
         let from = std::mem::replace(&mut self.dry_part, to);
         let (mut power, mut kept) = (1e-12, 1e-12);
         for (i, (s, dry)) in sound.iter_mut().zip(input).enumerate() {
             let part = from + (to - from) * i as f32 / BLOCK as f32;
-            let wet = *s / INT16;
+            let wet = wet.map_or(dry * self.kept, |wet| wet[i]);
             *s = wet + (dry - wet) * part;
             power += dry * dry;
             kept += *s * *s;
         }
+        if wet.is_some() {
+            self.kept = (kept / power).sqrt().min(1.0);
+        }
         // Silence from a muted mic says nothing about noise.
         self.meters.clean = if power > 1e-9 { (10.0 * (power / kept).log10()).clamp(0.0, 40.0) } else { 0.0 };
-        self.meters.voice = self.voice;
+        self.meters.voice = voice;
 
         self.meters.deess = self.deesser.process(sound, amount(studio.deess));
         self.equalise(sound, studio);
-        self.meters.steady = self.steady.process(sound, amount(studio.steady), self.voice);
+        self.meters.steady = self.steady.process(sound, amount(studio.steady), voice);
         self.limiter.process(sound);
         for (peak, sound) in self.meters.peaks.iter_mut().zip([&input, &*sound]) {
             // A reader looks every 50 ms, and must not miss a peak between two looks.
@@ -396,7 +436,7 @@ mod tests {
         let sound = tone(440.0, 0.3, 1.0);
         for block in [64, 256, 480, 1000, 1024] {
             for studio in [Studio::default(), on(|_| {})] {
-                let out = run(&mut StudioChain::default(), &sound, &studio, block);
+                let out = run(&mut StudioChain::offline(), &sound, &studio, block);
                 let worst = out[DELAY..].iter().zip(&sound).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
                 assert!(worst < 1e-4, "{block} frames: {worst}");
             }
@@ -416,10 +456,35 @@ mod tests {
             .collect();
         for (amount, least, most) in [(100.0, 25.0, 90.0), (50.0, 15.0, 22.0)] {
             let studio = on(|s| s.clean = Amount { on: true, amount });
-            let out = run(&mut StudioChain::default(), &sound, &studio, 256);
+            let out = run(&mut StudioChain::offline(), &sound, &studio, 256);
             let less = db(&sound) - db(&out[RATE * 2..]);
             assert!((least..most).contains(&less), "{amount} %: {less} dB");
         }
+    }
+
+    #[test]
+    fn keys_are_removed() {
+        // Short knocks of noise over a quiet room, six in a second.
+        let mut sound = noise(0.0005, 4.0);
+        for knock in sound.chunks_mut(RATE / 6) {
+            let hit = noise(0.1, 0.02);
+            knock.iter_mut().zip(&hit).enumerate().for_each(|(i, (s, h))| *s += h * (-(i as f32) / 200.0).exp());
+        }
+        let studio = on(|s| s.clean = FULL);
+        let out = run(&mut StudioChain::offline(), &sound, &studio, 256);
+        let less = db(&sound[RATE * 2..]) - db(&out[RATE * 2..]);
+        assert!(less > 20.0, "{less} dB");
+    }
+
+    #[test]
+    fn live_sound_goes_on_when_the_noise_remover_is_late() {
+        // Faster than any computer can clean it, so most blocks are late.
+        let sound = tone(300.0, 0.2, 3.0);
+        let studio = on(|s| s.clean = Amount { on: true, amount: 50.0 });
+        let out = run(&mut StudioChain::live(), &sound, &studio, 256);
+        assert_eq!(out.len(), sound.len());
+        let jump = out[DELAY + 1..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(jump < 0.1, "{jump}");
     }
 
     #[test]
@@ -430,7 +495,7 @@ mod tests {
         });
         for (freq, gain) in [(3500.0, 6.0), (100.0, 0.0)] {
             let sound = tone(freq, 0.1, 1.0);
-            let out = run(&mut StudioChain::default(), &sound, &studio, 256);
+            let out = run(&mut StudioChain::offline(), &sound, &studio, 256);
             let change = db(&out[RATE / 2..]) - db(&sound[RATE / 2..]);
             assert!((change - gain).abs() < 0.3, "{freq} Hz: {change} dB");
         }
@@ -476,7 +541,7 @@ mod tests {
 
     #[test]
     fn the_spectrum_shows_a_tone_where_it_is() {
-        let mut chain = StudioChain { watched: true, ..StudioChain::default() };
+        let mut chain = StudioChain { watched: true, ..StudioChain::offline() };
         run(&mut chain, &tone(1000.0, 0.1, 0.5), &Studio::default(), 256);
         let meters = chain.meters();
         let top = (0..SPECTRUM).max_by(|a, b| meters.before[*a].total_cmp(&meters.before[*b])).unwrap();
@@ -488,15 +553,15 @@ mod tests {
 
     #[test]
     fn a_module_can_be_switched_without_a_click() {
-        let sound = tone(200.0, 0.2, 1.0);
-        let mut chain = StudioChain::default();
+        let sound = tone(200.0, 0.2, 4.0);
+        let mut chain = StudioChain::offline();
         let everything = on(|s| {
             (s.clean, s.deess, s.steady) = (FULL, FULL, Amount::default());
             s.eq.on = true;
             s.eq.bands[0].gain = 6.0;
         });
         let mut out = vec![];
-        for (i, part) in sound.chunks(4800).enumerate() {
+        for (i, part) in sound.chunks(RATE * 7 / 10).enumerate() {
             let studio = if i % 2 == 0 { Studio::default() } else { everything.clone() };
             out.extend(run(&mut chain, part, &studio, 256));
         }

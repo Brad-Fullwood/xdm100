@@ -3,6 +3,7 @@ pub mod capture;
 pub mod call_codec;
 pub mod check;
 pub mod compare;
+mod denoise;
 pub mod dsp;
 pub mod engine;
 pub mod export;
@@ -158,12 +159,13 @@ mod tests {
         }
     }
 
+    fn after(blocks: usize, engine: &mut MixEngine, inputs: &HashMap<Source, Vec<[f32; 2]>>) -> crate::engine::MixOutputs {
+        (0..blocks).map(|_| engine.process(256, inputs)).last().unwrap()
+    }
+
     /// The mic comes a little later than the rest, see `studio::DELAY`.
     fn settle(engine: &mut MixEngine, inputs: &HashMap<Source, Vec<[f32; 2]>>) -> crate::engine::MixOutputs {
-        for _ in 0..8 {
-            engine.process(256, inputs);
-        }
-        engine.process(256, inputs)
+        after(crate::studio::DELAY / 256 + 4, engine, inputs)
     }
 
     #[test]
@@ -286,7 +288,8 @@ mod tests {
         engine.pads.press(0);
         let mut silent_inputs = HashMap::new();
         silent_inputs.insert(Source::Xdm100, vec![[0.0; 2]; 256]);
-        let out_pad = settle(&mut engine, &silent_inputs);
+        // A pad does not wait for the mic, and this one is short.
+        let out_pad = after(9, &mut engine, &silent_inputs);
         assert!(rms(&out_pad.mixes[&Mix::Stream]) > 0.2);
         engine.pads.press(0); // Toggle off
 
@@ -320,12 +323,9 @@ mod tests {
         duck_in.insert(Source::Xdm100, sine(440.0, 0.3, 256));
         duck_in.insert(Source::Virtual(Virtual::Music), sine(330.0, 0.4, 256));
         // Monitor only hears Music (mic is off in Monitor), so we directly observe Music ducking!
-        let before = rms(&settle(&mut engine, &duck_in).mixes[&Mix::Monitor]);
-        let mut after = before;
-        for _ in 0..30 {
-            after = rms(&settle(&mut engine, &duck_in).mixes[&Mix::Monitor]);
-        }
-        assert!(after < before * 0.5, "expected ducking: before={before} after={after}");
+        let before = rms(&after(9, &mut engine, &duck_in).mixes[&Mix::Monitor]);
+        let ducked = rms(&after(300, &mut engine, &duck_in).mixes[&Mix::Monitor]);
+        assert!(ducked < before * 0.5, "expected ducking: before={before} after={ducked}");
 
         // 7. Firmware 1.0.0 software gate fallback engages only on 1.0.0.
         let mut gate_sound = Sound::default().complete();

@@ -78,7 +78,7 @@ impl Default for MicCheck {
             gain_db: 0.0,
             peaks: vec![],
             tenths: 0,
-            studio: StudioChain::default(),
+            studio: StudioChain::live(),
             voice: VoiceFxProcessor::new(SAMPLE_RATE),
             call: None,
         }

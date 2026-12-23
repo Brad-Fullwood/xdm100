@@ -756,10 +756,11 @@ impl MicApp {
             sound: p.sound.clone(),
             studio: p.studio.clone().unwrap_or_else(|| self.studio.clone()),
         });
-        // The built-in ones say what the mic does, and leave studio sound out.
         own.or_else(|| {
-            let (_, sound) = settings::builtin_presets().into_iter().find(|(n, _)| *n == name)?;
-            Some(Whole { sound, studio: Studio { on: false, ..self.studio.clone() } })
+            let (_, p) = settings::builtin_presets().into_iter().find(|(n, _)| *n == name)?;
+            // Without studio sound its dials stay as they are, for when it is switched on again.
+            let studio = p.studio.filter(|s| s.on).unwrap_or_else(|| Studio { on: false, ..self.studio.clone() });
+            Some(Whole { sound: p.sound, studio })
         })
     }
 

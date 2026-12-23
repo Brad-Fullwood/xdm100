@@ -539,7 +539,7 @@ fn with_compare(app: &Entity<MicApp>, cx: &mut VisualTestContext, compare: Compa
 
 fn a_take(cuts: &str) -> CompareState {
     let heard = |lost| Heard { lufs: -20.0, room: -60.0, lost, shape: vec![90; 240] };
-    let ready = ["Not saved yet", "Clean", "RØDE factory"].map(|name| (name.to_owned(), heard(if name == cuts { 0.2 } else { 0.0 })));
+    let ready = ["Not saved yet", "Clean", "RØDE factory", "No typing noise"].map(|name| (name.to_owned(), heard(if name == cuts { 0.2 } else { 0.0 })));
     CompareState { take: Some(Take { secs: 8.0, at: 1, heard: heard(0.0) }), ready: ready.into(), ..CompareState::default() }
 }
 
@@ -551,7 +551,7 @@ fn one_take_is_heard_through_every_sound(cx: &mut TestAppContext) {
     click(cx, "compare-sounds");
     let wanted = last_comparing(&sent).unwrap();
     let names: Vec<_> = wanted.sounds.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!((names, wanted.now.as_str(), wanted.playing), (vec!["Not saved yet", "Clean", "RØDE factory"], "Not saved yet", false));
+    assert_eq!((names, wanted.now.as_str(), wanted.playing), (vec!["Not saved yet", "Clean", "RØDE factory", "No typing noise"], "Not saved yet", false));
     assert!(wanted.sounds[0].sound.enabled.contains(&Effect::Gate));
     // Talk, stop with the space bar, and it plays at once.
     click(cx, "take");
