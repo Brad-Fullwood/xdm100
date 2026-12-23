@@ -1,1 +1,622 @@
-//! Finds calls, watches who talks, and does what the user wants at the start and end of one.
+//! Knows when a call is on and who talks in it. One thread owns the call. It hears of programs from
+//! PipeWire, and tells the service what happens.
+mod before;
+mod find;
+mod hear;
+
+use crate::desktop::{self, Ask};
+use anyhow::{Context, Result};
+pub use before::Before;
+use find::{Found, data_folder, find};
+use hear::{Ear, Echo, FRAMES, SILENCE, Slot, Unhold, follow};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{ErrorKind, Write},
+    path::PathBuf,
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use xdm100_audio::{
+    programs::{self, Programs},
+    recorder::{Recorder, default_recording_name},
+};
+use xdm100_core::{
+    calls::{Call, CallSettings, PastCall, SLOT, Talk, TalkLog},
+    ipc::Event,
+    mixer::Tracks,
+    recording::data_dir,
+    settings,
+};
+
+const SLOT_TIME: Duration = Duration::from_millis((SLOT * 1000.0) as u64);
+/// A program that has recorded for this long is in a call. Setup pages open the mic for a moment.
+const START: Duration = Duration::from_secs(3);
+/// A call goes on when its program records again within this time.
+const PAUSE: Duration = Duration::from_secs(6);
+/// The same, for a program that waits for a microphone or after a restart of the service.
+const LONG_PAUSE: Duration = Duration::from_secs(30);
+/// Shorter calls are not worth a place in the history.
+const SHORTEST: f64 = 60.0;
+const SHOWN: usize = 200;
+
+/// Your mic is off: at its knob, or in the mixer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Muted {
+    pub knob: bool,
+    pub mixer: bool,
+}
+
+pub enum Do {
+    Settings(CallSettings),
+    Muted(Muted),
+    Notes(bool),
+    List,
+    Clear,
+    Programs(Programs),
+    /// Music players waiting for the end.
+    Paused(Vec<String>),
+}
+
+pub enum News {
+    /// `often` comes ten times a second.
+    Tell { event: Box<Event>, often: bool },
+    Started,
+    Ended,
+    /// The recording being made for notes.
+    Recording(Option<PathBuf>),
+    Error(String),
+}
+
+pub fn start(settings: CallSettings) -> Result<(Sender<Do>, Receiver<News>)> {
+    let (tx, rx) = channel();
+    let (news, told) = channel();
+    let (seen, programs) = channel();
+    programs::follow(seen)?;
+    let desktop = desktop::start({
+        let tx = tx.clone();
+        move |paused| drop(tx.send(Do::Paused(paused)))
+    })?;
+    thread::spawn({
+        let tx = tx.clone();
+        move || programs.into_iter().try_for_each(|p| tx.send(Do::Programs(p)))
+    });
+    thread::Builder::new()
+        .name("xdm100-calls".into())
+        .spawn(move || Calls::new(settings, news, desktop).run(&rx))
+        .context("start a thread")?;
+    Ok((tx, told))
+}
+
+/// The call on disk, for the service to go on with after a restart.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Saved {
+    app: String,
+    started_unix: u64,
+    saved_unix: u64,
+    log: TalkLog,
+    /// How loud you and they are, in dB.
+    usual: [Option<f32>; 2],
+    paused: Vec<String>,
+    notes: Option<PathBuf>,
+}
+
+struct Live {
+    saved: Saved,
+    found: Option<Found>,
+    /// Since when it does not record, and what was heard since. That counts if it goes on.
+    lost: Option<Instant>,
+    meanwhile: Vec<[bool; 2]>,
+    since: Instant,
+    /// It has gone on long enough to be a call.
+    is_call: bool,
+    next_slot: Instant,
+    slots: u64,
+    you: Option<Ear>,
+    them: Vec<Ear>,
+    retry: Instant,
+    unhold: [Unhold; 2],
+    echo: Echo,
+    recorder: Option<Recorder>,
+    nudged: bool,
+    now: [Slot; 2],
+    /// Taken up after a restart, and its program not seen since.
+    restarted: bool,
+}
+
+impl Live {
+    fn new(saved: Saved) -> Self {
+        let now = Instant::now();
+        Self {
+            echo: Echo::new(saved.usual[0]),
+            saved,
+            found: None,
+            lost: None,
+            meanwhile: vec![],
+            since: now,
+            is_call: false,
+            next_slot: now + SLOT_TIME,
+            slots: 0,
+            you: None,
+            them: vec![],
+            retry: now,
+            unhold: Default::default(),
+            recorder: None,
+            nudged: false,
+            now: [SILENCE; 2],
+            restarted: false,
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        let pause = if self.found.is_some() || self.restarted { LONG_PAUSE } else { PAUSE };
+        self.lost.is_some_and(|since| !self.is_call || since.elapsed() >= pause)
+    }
+
+    fn event(&self) -> Event {
+        let [you, them] = self.now;
+        Event::Call(Some(Call {
+            app: title(&self.saved.app),
+            listener: self.found.as_ref().map(|f| f.stream),
+            started_unix: self.saved.started_unix,
+            secs: self.saved.log.secs(),
+            talk: self.saved.log.talk(),
+            you_talking: you.talking,
+            them_talking: them.talking,
+            your_turn_secs: self.saved.log.turn_secs(),
+            you_level: you.peak.min(1.0),
+            them_level: them.peak.min(1.0),
+            notes: self.recorder.is_some(),
+        }))
+    }
+
+    /// Listen to what the program is linked to now.
+    fn listen(&mut self) {
+        let Some(found) = &self.found else {
+            self.you = None;
+            self.them.clear();
+            return;
+        };
+        self.you.take_if(|ear| ear.ended() || Some(&ear.target) != found.mic.as_ref());
+        self.them.retain(|ear| !ear.ended() && found.playback.contains(&ear.target));
+        if Instant::now() < self.retry {
+            return;
+        }
+        let mut open = |target: &str, channels| {
+            Ear::open(target, channels)
+                .inspect_err(|e| {
+                    eprintln!("listen to a call: {e:#}");
+                    self.retry = Instant::now() + Duration::from_secs(1);
+                })
+                .ok()
+        };
+        if self.you.is_none()
+            && let Some(mic) = &found.mic
+        {
+            self.you = open(mic, 1);
+        }
+        for playback in &found.playback {
+            if !self.them.iter().any(|ear| ear.target == *playback) {
+                self.them.extend(open(playback, 2));
+            }
+        }
+    }
+
+    fn slot(&mut self, muted: Muted) {
+        let keep = self.recorder.is_some();
+        let silent = || (SILENCE, vec![]);
+        let is_muted = self.found.as_ref().is_some_and(|f| f.xdm100 && (muted.knob || f.mixed && muted.mixer));
+        let (you, mut your_sound) = self.you.as_ref().map_or_else(silent, |ear| ear.slot(keep));
+        let you = if is_muted { SILENCE } else { you };
+        if is_muted {
+            your_sound.clear();
+        }
+        let (mut them, mut their_sound) = (SILENCE, vec![]);
+        for ear in &self.them {
+            let (slot, sound) = ear.slot(keep);
+            them = them.with(slot);
+            add(&mut their_sound, &sound, 1.0);
+        }
+        self.slots += 1;
+        if let Some(recorder) = &mut self.recorder {
+            let gain = match self.saved.usual {
+                [Some(you), Some(them)] => 10f32.powf((them - you) / 20.0).clamp(1.0, 16.0),
+                _ => 1.0,
+            };
+            let mut tracks = [vec![0.0; FRAMES], vec![0.0; FRAMES]];
+            add(&mut tracks[0], &your_sound, gain);
+            add(&mut tracks[1], &their_sound, 1.0);
+            write(recorder, &tracks);
+        }
+        let (Some(you), Some(them)) = (self.unhold[0].add(you), self.unhold[1].add(them)) else { return };
+        let is_you = self.echo.is_you(you, them.talking);
+        self.now = [Slot { talking: is_you, ..you }, them];
+        self.saved.usual[0] = self.echo.usual;
+        if them.talking {
+            self.saved.usual[1] = Some(follow(self.saved.usual[1], them.level));
+        }
+        self.meanwhile.push([is_you, them.talking]);
+        if self.lost.is_none() {
+            self.meanwhile.drain(..).for_each(|[you, them]| self.saved.log.add(you, them));
+        }
+    }
+}
+
+fn add(to: &mut Vec<f32>, sound: &[f32], gain: f32) {
+    if to.len() < sound.len() {
+        to.resize(sound.len(), 0.0);
+    }
+    to.iter_mut().zip(sound).for_each(|(a, b)| *a += b * gain);
+}
+
+fn write(recorder: &mut Recorder, tracks: &[Vec<f32>; 2]) {
+    let stereo = |sound: &[f32]| sound.iter().map(|s| [*s; 2]).collect::<Vec<_>>();
+    // Half of each, so that both at once fit. The finished mix is levelled.
+    let mix: Vec<f32> = tracks[0].iter().zip(&tracks[1]).map(|(a, b)| (a + b) / 2.0).collect();
+    recorder.push_track("you", &stereo(&tracks[0]));
+    recorder.push_track("them", &stereo(&tracks[1]));
+    recorder.push_mix(&stereo(&mix));
+}
+
+struct Calls {
+    settings: CallSettings,
+    muted: Muted,
+    programs: Programs,
+    live: Option<Live>,
+    news: Sender<News>,
+    desktop: Sender<Ask>,
+    /// Your level from the last call.
+    usual: Option<f32>,
+}
+
+impl Calls {
+    fn new(settings: CallSettings, news: Sender<News>, desktop: Sender<Ask>) -> Self {
+        Self {
+            settings,
+            muted: Muted::default(),
+            programs: Programs::default(),
+            live: None,
+            news,
+            desktop,
+            usual: None,
+        }
+    }
+
+    fn run(mut self, todo: &Receiver<Do>) {
+        self.go_on();
+        loop {
+            let wait = self.live.as_ref().map_or(Duration::from_secs(3600), |live| {
+                live.next_slot.saturating_duration_since(Instant::now())
+            });
+            match todo.recv_timeout(wait) {
+                Ok(what) => self.handle(what),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            self.pass_time();
+        }
+    }
+
+    /// Take up the call that a restart cut off.
+    fn go_on(&mut self) {
+        let saved = file("call.json").and_then(|f| settings::read::<Saved>(&f)).unwrap_or_else(|e| {
+            eprintln!("read the call from before: {e:#}");
+            None
+        });
+        let Some(mut saved) = saved else { return self.tell(News::Ended) };
+        let _ = self.desktop.send(Ask::Paused(saved.paused.clone()));
+        let away = Duration::from_secs(now_unix().saturating_sub(saved.saved_unix));
+        let notes = saved.notes.take();
+        let mut live = Live::new(saved);
+        live.is_call = true;
+        live.lost = Some(Instant::now());
+        live.restarted = true;
+        let missed = (away.min(LONG_PAUSE).as_secs_f64() / SLOT) as usize;
+        live.meanwhile = vec![[false; 2]; missed];
+        if let Some(dir) = notes {
+            let mut recorder = Recorder::new();
+            recorder.voice_tracks = true;
+            match recorder.resume(&dir) {
+                Ok(()) => {
+                    (0..missed).for_each(|_| write(&mut recorder, &[vec![0.0; FRAMES], vec![0.0; FRAMES]]));
+                    live.saved.notes = Some(dir.clone());
+                    live.recorder = Some(recorder);
+                    self.tell(News::Recording(Some(dir)));
+                }
+                Err(e) => self.tell(News::Error(format!("The notes of this call stopped: {e:#}"))),
+            }
+        }
+        self.live = Some(live);
+    }
+
+    fn tell(&self, news: News) {
+        let _ = self.news.send(news);
+    }
+
+    fn handle(&mut self, what: Do) {
+        match what {
+            Do::Settings(settings) => {
+                self.settings = settings;
+                self.look();
+            }
+            Do::Programs(programs) => {
+                self.programs = programs;
+                self.look();
+            }
+            Do::Muted(muted) => self.muted = muted,
+            Do::Paused(players) => {
+                if let Some(live) = self.live.as_mut().filter(|l| l.is_call) {
+                    live.saved.paused = players;
+                    self.save();
+                }
+            }
+            Do::Notes(on) => {
+                if let Err(e) = self.notes(on) {
+                    self.tell(News::Error(format!("{e:#}")));
+                }
+                self.tell_call();
+            }
+            Do::List => {
+                self.tell_call();
+                self.tell_past();
+            }
+            Do::Clear => {
+                if let Err(e) = clear() {
+                    self.tell(News::Error(format!("{e:#}")));
+                }
+                self.tell_past();
+            }
+        }
+    }
+
+    /// See whether a call starts, changes or stops.
+    fn look(&mut self) {
+        let app = self.live.as_ref().map(|l| l.saved.app.as_str());
+        let found = find(&self.programs, &self.settings, app, data_folder);
+        let Some(live) = &mut self.live else {
+            if let Some(found) = found.filter(|f| f.recording) {
+                let saved = Saved {
+                    app: found.app.clone(),
+                    started_unix: now_unix(),
+                    usual: [self.usual, None],
+                    ..Default::default()
+                };
+                let mut live = Live::new(saved);
+                live.found = Some(found);
+                live.listen();
+                self.live = Some(live);
+            }
+            return;
+        };
+        if found.as_ref().is_some_and(|f| f.recording) {
+            live.lost = None;
+            live.restarted = false;
+        } else {
+            live.lost.get_or_insert(Instant::now());
+        }
+        live.found = found;
+        live.listen();
+    }
+
+    fn pass_time(&mut self) {
+        loop {
+            let Some(live) = &mut self.live else { return };
+            let now = Instant::now();
+            if live.is_over() {
+                self.end();
+                // Another program may be in a call too.
+                self.look();
+                continue;
+            }
+            if live.next_slot > now {
+                return;
+            }
+            live.next_slot += SLOT_TIME;
+            live.slot(self.muted);
+            let (slots, second) = (live.slots, live.slots.is_multiple_of(10));
+            if second {
+                live.listen();
+            }
+            if !live.is_call && now - live.since >= START {
+                live.is_call = true;
+                self.begin();
+            }
+            if self.live.as_ref().is_some_and(|l| l.is_call) {
+                self.nudge();
+                let event = self.live.as_ref().expect("a call").event();
+                self.tell(News::Tell { event: Box::new(event), often: !second });
+                if slots.is_multiple_of(50) {
+                    self.save();
+                }
+            }
+        }
+    }
+
+    fn begin(&mut self) {
+        // Before the sound changes, so that a restart knows there is something to put back.
+        self.save();
+        self.tell(News::Started);
+        let Some(live) = &self.live else { return };
+        if self.settings.pause_music {
+            let settings = self.settings.clone();
+            let _ = self.desktop.send(Ask::Pause {
+                pids: live.found.as_ref().map_or(vec![], |f| f.pids.clone()),
+                is_call: Box::new(move |player| settings.is_call_app(player)),
+            });
+        }
+    }
+
+    fn end(&mut self) {
+        let Some(mut live) = self.live.take() else { return };
+        self.usual = live.saved.usual[0].or(self.usual);
+        if !live.is_call {
+            return;
+        }
+        let _ = self.desktop.send(Ask::Resume);
+        let recorded = live.recorder.as_mut().map(|r| r.stop(true));
+        let recording = match recorded {
+            Some(Ok(entry)) => entry.map(|e| e.dir),
+            Some(Err(e)) => {
+                self.tell(News::Error(format!("The notes of this call: {e:#}")));
+                None
+            }
+            None => None,
+        };
+        let secs = live.saved.log.secs();
+        if secs >= SHORTEST {
+            let past = PastCall {
+                app: title(&live.saved.app),
+                started_unix: live.saved.started_unix,
+                secs,
+                talk: live.saved.log.talk(),
+                recording,
+            };
+            if let Err(e) = remember(&past) {
+                self.tell(News::Error(format!("{e:#}")));
+            }
+        }
+        if let Err(e) = file("call.json").and_then(remove) {
+            eprintln!("{e:#}");
+        }
+        self.tell(News::Recording(None));
+        self.tell(News::Ended);
+        self.tell_call();
+        self.tell_past();
+    }
+
+    fn notes(&mut self, on: bool) -> Result<()> {
+        let live = self.live.as_mut().filter(|l| l.is_call).context("There is no call to take notes of.")?;
+        if on && live.recorder.is_none() {
+            let mut recorder = Recorder::new();
+            recorder.voice_tracks = true;
+            let name = format!("{} call, {}", title(&live.saved.app), default_recording_name(now_unix()));
+            recorder.start(Tracks::Multi, Some(name), &["you".into(), "them".into()])?;
+            live.saved.notes = recorder.dir().map(Into::into);
+            live.recorder = Some(recorder);
+        } else if !on && let Some(mut recorder) = live.recorder.take() {
+            live.saved.notes = None;
+            recorder.discard()?;
+        }
+        let dir = live.saved.notes.clone();
+        self.save();
+        self.tell(News::Recording(dir));
+        Ok(())
+    }
+
+    /// Once in each long turn.
+    fn nudge(&mut self) {
+        let Some(live) = &mut self.live else { return };
+        let turn = live.saved.log.turn_secs();
+        live.nudged &= turn > 0.0;
+        let Some(minutes) = self.settings.nudge_minutes.filter(|m| *m > 0) else { return };
+        if !live.nudged && turn >= f64::from(minutes) * 60.0 {
+            live.nudged = true;
+            let minutes = if minutes == 1 { "a minute".into() } else { format!("{minutes} minutes") };
+            let _ = self.desktop.send(Ask::Notify {
+                title: format!("You have talked for {minutes}"),
+                text: "A pause or a question gives the others a turn.".into(),
+            });
+        }
+    }
+
+    fn save(&mut self) {
+        let Some(live) = &mut self.live else { return };
+        live.saved.saved_unix = now_unix();
+        if let Err(e) = file("call.json").and_then(|f| settings::write(&f, &live.saved)) {
+            eprintln!("save the call: {e:#}");
+        }
+    }
+
+    fn tell_call(&self) {
+        let event = self.live.as_ref().filter(|l| l.is_call).map_or(Event::Call(None), Live::event);
+        self.tell(News::Tell { event: Box::new(event), often: false });
+    }
+
+    fn tell_past(&self) {
+        match past() {
+            Ok(past) => self.tell(News::Tell { event: Box::new(Event::PastCalls(past)), often: false }),
+            Err(e) => self.tell(News::Error(format!("{e:#}"))),
+        }
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// "teams" to "Teams".
+fn title(app: &str) -> String {
+    let mut chars = app.chars();
+    chars.next().map_or(String::new(), |first| first.to_uppercase().chain(chars).collect())
+}
+
+fn file(name: &str) -> Result<PathBuf> {
+    Ok(data_dir()?.join(name))
+}
+
+fn remove(path: PathBuf) -> Result<()> {
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e).with_context(|| format!("delete {}", path.display())),
+        _ => Ok(()),
+    }
+}
+
+/// Add a call to the history: one line of JSON.
+fn remember(call: &PastCall) -> Result<()> {
+    let path = file("calls.jsonl")?;
+    fs::create_dir_all(data_dir()?)?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("write {}", path.display()))?;
+    file.write_all((serde_json::to_string(call)? + "\n").as_bytes())?;
+    Ok(())
+}
+
+fn past() -> Result<Vec<PastCall>> {
+    let path = file("calls.jsonl")?;
+    match fs::read_to_string(&path) {
+        // A line cut off by a crash is left out.
+        Ok(text) => Ok(text.lines().rev().filter_map(|l| serde_json::from_str(l).ok()).take(SHOWN).collect()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn clear() -> Result<()> {
+    file("calls.jsonl").and_then(remove)
+}
+
+/// One line for the terminal.
+pub fn describe(app: &str, started_unix: u64, secs: f64, talk: &Talk) -> String {
+    let time = |secs: f64| {
+        let secs = secs.round() as u64;
+        format!("{}:{:02}", secs / 60, secs % 60)
+    };
+    let share = talk.your_share().map_or("not much said".into(), |s| format!("{:.0}% you", s * 100.0));
+    format!(
+        "{}  {app}  {} long, {share}, you {}, them {}, both {}, longest turn {}",
+        default_recording_name(started_unix),
+        time(secs),
+        time(talk.you_secs),
+        time(talk.them_secs),
+        time(talk.both_secs),
+        time(talk.longest_you_secs),
+    )
+}
+
+/// The sound from before the call going on now.
+pub fn load_before() -> Result<Option<Before>> {
+    settings::read(&file("before-call.json")?)
+}
+
+pub fn save_before(before: &Before) -> Result<()> {
+    settings::write(&file("before-call.json")?, before)
+}
+
+pub fn forget_before() -> Result<()> {
+    file("before-call.json").and_then(remove)
+}

@@ -96,6 +96,13 @@ impl Service {
     }
 
     /// End the listening and put the settings from before back.
+    /// A call swaps the sound, and must find the real one and not the plain one used to listen.
+    pub(super) fn tune_gives_way(&mut self, why: &str) {
+        if self.setup.listening {
+            self.stop_tune(Some(why.into()));
+        }
+    }
+
     fn stop_tune(&mut self, failed: Option<String>) {
         self.setup.listening = false;
         self.setup.turn += 1;

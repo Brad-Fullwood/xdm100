@@ -7,6 +7,7 @@ pub mod export;
 pub mod filter;
 pub mod pads;
 pub mod pipewire_backend;
+pub mod programs;
 pub mod recorder;
 mod ring;
 pub mod studio;

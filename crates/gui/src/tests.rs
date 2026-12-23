@@ -13,6 +13,7 @@ use gpui::{
 };
 use std::sync::mpsc::{Receiver, channel};
 use xdm100_core::{
+    calls::{Call, CallSettings, PastCall, Talk},
     ipc::{AppStream, CheckPhase, CheckState, Event, Hears, Listener, MicState, Request, State},
     mixer::{Mix, Mixer, MixerAction, PadAction, Send, Source, Virtual},
     protocol::{Effect, Firmware},
@@ -737,4 +738,132 @@ fn each_stop_on_the_voices_path_opens(cx: &mut TestAppContext) {
     }
     click(cx, "stage-3");
     app.update(cx, |app, _| assert_eq!(app.stage, Stage::Apps));
+}
+
+fn last_calls(sent: &Sent) -> CallSettings {
+    let sets = sent.service.try_iter().filter_map(|r| match r {
+        Request::SetCalls(calls) => Some(calls),
+        _ => None,
+    });
+    sets.last().expect("a SetCalls request")
+}
+
+fn tell(app: &Entity<MicApp>, cx: &mut VisualTestContext, event: Event) {
+    app.update(cx, |app, cx| app.receive(Update::Service(event), cx));
+    cx.run_until_parked();
+}
+
+fn talk() -> Talk {
+    Talk { you_secs: 60.0, them_secs: 40.0, lane: vec![[80, 0], [0, 90]], ..Talk::default() }
+}
+
+#[gpui::test]
+fn what_happens_in_a_call_is_chosen(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    click(cx, "call-music");
+    assert!(last_calls(&sent).pause_music);
+    click(cx, "call-pedals");
+    assert!(!last_calls(&sent).no_pedals);
+    click(cx, "call-nudge-2");
+    assert_eq!(last_calls(&sent).nudge_minutes, Some(3));
+    click(cx, "call-nudge-0");
+    assert_eq!(last_calls(&sent).nudge_minutes, None);
+    click(cx, "call-sound");
+    click(cx, "call-sound-1");
+    assert_eq!(last_calls(&sent).preset.as_deref(), Some("Clean"));
+    click(cx, "call-sound");
+    click(cx, "call-sound-0");
+    assert_eq!(last_calls(&sent).preset, None);
+    // What the service says does not take the change back.
+    app.read_with(cx, |app, _| assert!(app.calls.pause_music));
+}
+
+#[gpui::test]
+fn programs_are_added_and_removed(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    click(cx, "call-app-zoom");
+    assert!(!last_calls(&sent).apps.contains("zoom"));
+    let listeners = ["Brave", "Teams"].map(|name| Listener { id: 1, name: name.into(), hears: Hears::Xdm100 });
+    tell(&app, cx, Event::State(State { listeners: listeners.into(), ..State::default() }));
+    assert!(!on_screen(cx, "call-add-Teams"));
+    // The program in the call going on may use another name.
+    tell(&app, cx, Event::Call(Some(Call { listener: Some(1), ..Call::default() })));
+    assert!(!on_screen(cx, "call-add-Brave"));
+    tell(&app, cx, Event::Call(None));
+    click(cx, "call-add-Brave");
+    assert!(last_calls(&sent).is_call_app("Brave"));
+    assert!(!on_screen(cx, "call-add-Brave"));
+    click(cx, "call-app-name");
+    cx.simulate_input("Jitsi");
+    click(cx, "call-app-add");
+    assert!(last_calls(&sent).apps.contains("jitsi"));
+    click(cx, "call-app-name");
+    cx.simulate_input("Mumble");
+    cx.simulate_keystrokes("enter");
+    assert!(last_calls(&sent).apps.contains("mumble"));
+}
+
+#[gpui::test]
+fn notes_are_thrown_away_only_after_a_yes(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    assert!(!on_screen(cx, "notes"));
+    let call = Call { app: "Teams".into(), secs: 100.0, talk: talk(), ..Call::default() };
+    tell(&app, cx, Event::Call(Some(call.clone())));
+    click(cx, "notes");
+    assert_eq!(requests(&sent), [Request::CallNotes(true)]);
+    tell(&app, cx, Event::Call(Some(Call { notes: true, ..call })));
+    click(cx, "notes-stop");
+    click(cx, "notes-keep");
+    assert_eq!(requests(&sent), []);
+    click(cx, "notes-stop");
+    click(cx, "notes-drop");
+    assert_eq!(requests(&sent), [Request::CallNotes(false)]);
+    // The next call does not start with the question open.
+    click(cx, "notes-stop");
+    tell(&app, cx, Event::Call(None));
+    app.read_with(cx, |app, _| assert_eq!(app.confirm, None));
+}
+
+#[gpui::test]
+fn past_calls_open_and_are_forgotten_after_a_yes(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    let past = |started_unix, recording: Option<&str>| PastCall {
+        app: "Teams".into(),
+        started_unix,
+        secs: 100.0,
+        talk: talk(),
+        recording: recording.map(Into::into),
+    };
+    let folder = std::env::temp_dir();
+    let kept = past(5, folder.to_str());
+    tell(&app, cx, Event::PastCalls(vec![kept.clone(), past(4, Some("/not/there"))]));
+    // The call that just ended is open, so only the other one is a row.
+    assert!(!on_screen(cx, "call-0"));
+    click(cx, "call-1");
+    assert!(on_screen(cx, "call-0") && !on_screen(cx, "call-recording"));
+    click(cx, "call-0");
+    click(cx, "calls-clear");
+    click(cx, "calls-clear-no");
+    assert_eq!(requests(&sent), []);
+    click(cx, "calls-clear");
+    click(cx, "calls-clear-yes");
+    assert_eq!(requests(&sent), [Request::ClearCalls]);
+    click(cx, "call-recording");
+    // Its recording opens, not the newest one.
+    let entry = RecordingEntry { dir: folder, ..recording("call", 5) };
+    tell(&app, cx, Event::Recordings(vec![recording("newer", 9), entry]));
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.page, Page::Recordings);
+        assert_eq!(app.recording().unwrap().name, "call");
+    });
+}
+
+#[gpui::test]
+fn a_long_history_starts_short(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Calls);
+    let calls = (0..9).rev().map(|started_unix| PastCall { started_unix, ..PastCall::default() });
+    tell(&app, cx, Event::PastCalls(calls.collect()));
+    assert!(on_screen(cx, "call-6") && !on_screen(cx, "call-7"));
+    click(cx, "calls-all");
+    assert!(on_screen(cx, "call-8") && !on_screen(cx, "calls-all"));
 }

@@ -17,7 +17,9 @@ use std::{
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use xdm100_core::{
     mixer::Tracks,
-    recording::{Marker, PEAKS, RecorderState, RecordingEntry, recordings_dir, save_recording_meta},
+    recording::{
+        Marker, PEAKS, RecorderState, RecordingEntry, delete_recording, recordings_dir, save_recording_meta,
+    },
 };
 
 enum RecMsg {
@@ -33,8 +35,56 @@ struct ActiveSession {
     frames_written: u64,
 }
 
+type Wav = WavWriter<BufWriter<File>>;
+
+impl ActiveSession {
+    fn new(entry: RecordingEntry, mut mix: Wav, mut tracks: BTreeMap<String, Wav>) -> Self {
+        let frames_written = u64::from(mix.duration());
+        let (tx, rx) = sync_channel::<RecMsg>(256);
+        let worker = thread::spawn(move || {
+            let write_frames = |w: &mut Wav, frames: &[[f32; 2]]| {
+                let spec = w.spec();
+                let full = ((1i64 << (spec.bits_per_sample - 1)) - 1) as f32;
+                for frame in frames {
+                    for s in &frame[..usize::from(spec.channels)] {
+                        let _ = w.write_sample((s.clamp(-1.0, 1.0) * full) as i32);
+                    }
+                }
+            };
+            let mut unsaved = 0;
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    RecMsg::Mix(frames) => {
+                        write_frames(&mut mix, &frames);
+                        unsaved += frames.len();
+                    }
+                    RecMsg::Track(key, frames) => {
+                        if let Some(w) = tracks.get_mut(&key) {
+                            write_frames(w, &frames);
+                        }
+                    }
+                    RecMsg::Stop => break,
+                }
+                // A crash loses no more than the last second.
+                if unsaved >= SAMPLE_RATE as usize {
+                    unsaved = 0;
+                    let _ = mix.flush();
+                    tracks.values_mut().for_each(|w| drop(w.flush()));
+                }
+            }
+            let _ = mix.finalize();
+            for (_, w) in tracks {
+                let _ = w.finalize();
+            }
+        });
+        Self { entry, tx, worker, frames_written }
+    }
+}
+
 pub struct Recorder {
     active: Option<ActiveSession>,
+    /// Tracks are voices: one channel of 16 bits, a third of the size.
+    pub voice_tracks: bool,
     pub audition: Option<AuditionPlayer>,
 }
 
@@ -48,6 +98,7 @@ impl Recorder {
     pub fn new() -> Self {
         Self {
             active: None,
+            voice_tracks: false,
             audition: None,
         }
     }
@@ -88,47 +139,23 @@ impl Recorder {
         std::fs::create_dir(&dir)?;
 
         let mix_file = dir.join("mix.wav");
-        let spec = WavSpec {
-            channels: 2,
+        let spec = |channels, bits_per_sample| WavSpec {
+            channels,
             sample_rate: SAMPLE_RATE as u32,
-            bits_per_sample: 24,
+            bits_per_sample,
             sample_format: SampleFormat::Int,
         };
-        let mut mix_writer = WavWriter::create(&mix_file, spec)?;
-        let mut track_writers: BTreeMap<String, WavWriter<BufWriter<File>>> = BTreeMap::new();
+        let mix_writer = WavWriter::create(&mix_file, spec(2, 24))?;
+        let mut track_writers = BTreeMap::new();
         let mut track_files = vec![];
         if tracks == Tracks::Multi {
+            let spec = if self.voice_tracks { spec(1, 16) } else { spec(2, 24) };
             for key in channel_keys {
                 let path = dir.join(format!("{key}.wav"));
                 track_writers.insert(key.clone(), WavWriter::create(&path, spec)?);
                 track_files.push(path);
             }
         }
-
-        let (tx, rx) = sync_channel::<RecMsg>(256);
-        let worker = thread::spawn(move || {
-            let write_frames = |w: &mut WavWriter<BufWriter<File>>, frames: &[[f32; 2]]| {
-                for &[l, r] in frames {
-                    let _ = w.write_sample((l.clamp(-1.0, 1.0) * 8_388_607.0) as i32);
-                    let _ = w.write_sample((r.clamp(-1.0, 1.0) * 8_388_607.0) as i32);
-                }
-            };
-            while let Ok(msg) = rx.recv() {
-                match msg {
-                    RecMsg::Mix(frames) => write_frames(&mut mix_writer, &frames),
-                    RecMsg::Track(key, frames) => {
-                        if let Some(w) = track_writers.get_mut(&key) {
-                            write_frames(w, &frames);
-                        }
-                    }
-                    RecMsg::Stop => break,
-                }
-            }
-            let _ = mix_writer.finalize();
-            for (_, w) in track_writers {
-                let _ = w.finalize();
-            }
-        });
 
         let entry = RecordingEntry {
             id,
@@ -146,13 +173,35 @@ impl Recorder {
             peaks: vec![],
         };
         save_recording_meta(&entry)?;
-        self.active = Some(ActiveSession {
-            entry,
-            tx,
-            worker,
-            frames_written: 0,
-        });
+        self.active = Some(ActiveSession::new(entry, mix_writer, track_writers));
         Ok(())
+    }
+
+    /// Go on with a recording that was cut off, for example by a restart.
+    pub fn resume(&mut self, dir: &Path) -> Result<()> {
+        let saved = std::fs::read_to_string(dir.join("recording.json"))?;
+        let entry: RecordingEntry = serde_json::from_str(&saved)?;
+        let mix_writer = WavWriter::append(&entry.mix_file)?;
+        let mut track_writers = BTreeMap::new();
+        for path in &entry.track_files {
+            let key = path.file_stem().context("name of a track")?.to_string_lossy().into_owned();
+            track_writers.insert(key, WavWriter::append(path)?);
+        }
+        self.active = Some(ActiveSession::new(entry, mix_writer, track_writers));
+        Ok(())
+    }
+
+    /// Stop and delete what was recorded.
+    pub fn discard(&mut self) -> Result<()> {
+        let Some(session) = self.active.take() else { return Ok(()) };
+        let _ = session.tx.send(RecMsg::Stop);
+        let _ = session.worker.join();
+        delete_recording(&session.entry.dir)
+    }
+
+    /// The folder of the recording being made.
+    pub fn dir(&self) -> Option<&Path> {
+        self.active.as_ref().map(|s| s.entry.dir.as_path())
     }
 
     pub fn add_marker(&mut self, label: String) {
@@ -280,7 +329,7 @@ pub fn analysis_generation() -> u64 {
 
 /// Names a new recording by its local start time, such as "22 Dec 19:05". Uses `date` because
 /// no date crate is a dependency. Falls back to the unix time when `date` fails.
-fn default_recording_name(unix_secs: u64) -> String {
+pub fn default_recording_name(unix_secs: u64) -> String {
     std::process::Command::new("date")
         .args(["-d", &format!("@{unix_secs}"), "+%-d %b %H:%M"])
         .output()

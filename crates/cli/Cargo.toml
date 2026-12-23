@@ -13,3 +13,5 @@ serde_json.workspace = true
 xdm100-audio.workspace = true
 xdm100-core.workspace = true
 xdm100-firmware.workspace = true
+# The same version that ashpd brings into the window. Without a runtime of our own.
+zbus = { version = "6.8", default-features = false, features = ["default-rt"] }

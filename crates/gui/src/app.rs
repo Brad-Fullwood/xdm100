@@ -24,6 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 use xdm100_core::{
+    calls::{Call, CallSettings, PastCall},
     ipc::{Event, Request, State},
     mixer::{FADER, Mix, Mixer, MixerAction, Pad, PadAction, Pads, Sample, Send, Source, Tracks, Voice},
     protocol::Firmware,
@@ -94,6 +95,7 @@ pub enum InputField {
     PadName,
     MarkerLabel,
     RecordingName,
+    CallApp,
 }
 
 /// Something that needs a second click.
@@ -102,6 +104,9 @@ pub enum Confirm {
     DeleteRecording(PathBuf),
     ClearPad(u8),
     ResetMixer,
+    ClearCalls,
+    /// Stop taking notes and throw them away.
+    DropNotes,
     Install,
 }
 
@@ -152,6 +157,14 @@ pub struct MicApp {
     mixer_edited: Option<Instant>,
     pub(crate) pads: Pads,
     pads_edited: Option<Instant>,
+    pub(crate) calls: CallSettings,
+    calls_edited: Option<Instant>,
+    pub(crate) call: Option<Call>,
+    pub(crate) past_calls: Vec<PastCall>,
+    /// The past call that is open, by when it started.
+    pub(crate) selected_call: Option<u64>,
+    pub(crate) all_calls: bool,
+    call_app: String,
     pub(crate) page: Page,
     pub(crate) stage: Stage,
     pub(crate) active_mix: Mix,
@@ -258,6 +271,13 @@ impl MicApp {
             mixer_edited: None,
             pads: Pads::new(),
             pads_edited: None,
+            calls: CallSettings::default(),
+            calls_edited: None,
+            call: None,
+            past_calls: Vec::new(),
+            selected_call: None,
+            all_calls: false,
+            call_app: String::new(),
             page: Page::Mic,
             stage: Stage::Mic,
             active_mix: Mix::Stream,
@@ -350,6 +370,9 @@ impl MicApp {
                 if !recent(self.pads_edited) {
                     self.pads = state.pads.clone();
                 }
+                if !recent(self.calls_edited) {
+                    self.calls = state.calls.clone();
+                }
                 self.state = state;
             }
             Update::Service(Event::Meters(meters)) => {
@@ -373,7 +396,7 @@ impl MicApp {
                 let newest = |list: &[RecordingEntry]| list.first().map(|r| r.dir.clone());
                 let chosen = self.selected_recording.as_ref();
                 // A recording that just finished is the one to look at.
-                if newest(&list) != newest(&self.recordings)
+                if (!self.recordings.is_empty() && newest(&list) != newest(&self.recordings))
                     || !list.iter().any(|r| Some(&r.dir) == chosen)
                 {
                     self.select_recording(newest(&list), cx);
@@ -387,7 +410,21 @@ impl MicApp {
                     (_, error) => Err(error.unwrap_or_else(|| "no file was written".into())),
                 });
             }
-            Update::Service(Event::Call(_) | Event::PastCalls(_) | Event::Transcript { .. }) => {}
+            Update::Service(Event::Call(call)) => {
+                if call.is_none() && self.confirm == Some(Confirm::DropNotes) {
+                    self.confirm = None;
+                }
+                self.call = call;
+            }
+            Update::Service(Event::PastCalls(calls)) => {
+                let newest = |calls: &[PastCall]| calls.first().map(|c| c.started_unix);
+                // A call that just ended is the one to look at.
+                if newest(&calls) != newest(&self.past_calls) {
+                    self.selected_call = newest(&calls);
+                }
+                self.past_calls = calls;
+            }
+            Update::Service(Event::Transcript { .. }) => {}
             Update::Gain(gain) => {
                 if !recent(self.gain_edited) {
                     self.gain = gain;
@@ -470,6 +507,13 @@ impl MicApp {
         cx.notify();
     }
 
+    pub(crate) fn edit_calls(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut CallSettings)) {
+        change(&mut self.calls);
+        self.calls_edited = Some(Instant::now());
+        self.send(Request::SetCalls(self.calls.clone()));
+        cx.notify();
+    }
+
     pub(crate) fn sound(&self) -> &Sound {
         if self.sound_of == Source::Xdm100 {
             &self.settings.sound
@@ -519,6 +563,7 @@ impl MicApp {
         self.watch_sound();
         self.menu = None;
         self.confirm = None;
+        self.all_calls = false;
         match page {
             Page::Mixer => self.send(Request::ListDevices),
             Page::Recordings => self.send(Request::ListRecordings),
@@ -812,6 +857,7 @@ impl MicApp {
                 .unwrap_or_default(),
             InputField::MarkerLabel => self.marker_label.clone(),
             InputField::RecordingName => self.renaming.clone().unwrap_or_default(),
+            InputField::CallApp => self.call_app.clone(),
         }
     }
 
@@ -821,6 +867,7 @@ impl MicApp {
             InputField::PadName => self.edit_pad(cx, |pad| pad.name = value),
             InputField::MarkerLabel => self.marker_label = value,
             InputField::RecordingName => self.renaming = Some(value),
+            InputField::CallApp => self.call_app = value,
         }
     }
 
@@ -858,6 +905,14 @@ impl MicApp {
                 }
             }
             InputField::PadName => self.active_input = None,
+            InputField::CallApp => {
+                self.call_app.clear();
+                if !text.is_empty() {
+                    self.edit_calls(cx, |c| {
+                        c.apps.insert(text.to_lowercase());
+                    });
+                }
+            }
         }
         cx.notify();
     }
@@ -974,7 +1029,7 @@ impl Render for MicApp {
         }
         let page = match self.page {
             Page::Mic => mic_view::render(self, window, cx),
-            Page::Calls => calls_view::render(self, cx),
+            Page::Calls => calls_view::render(self, window, cx),
             Page::Dictation => dictation_view::render(self, cx),
             Page::Mixer => mixer_view::render(self, cx),
             Page::Pads => pads_view::render(self, window, cx),

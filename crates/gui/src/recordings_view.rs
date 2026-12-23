@@ -187,7 +187,7 @@ fn describe_loudness(entry: &RecordingEntry) -> Option<String> {
     })
 }
 
-fn age(created: u64) -> String {
+pub(crate) fn age(created: u64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());

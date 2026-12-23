@@ -209,7 +209,8 @@ fn folder() -> Result<PathBuf> {
     Ok(base.join("xdm100"))
 }
 
-fn read<T: for<'a> Deserialize<'a>>(path: &Path) -> Result<Option<T>> {
+/// `None` when there is no such file.
+pub fn read<T: for<'a> Deserialize<'a>>(path: &Path) -> Result<Option<T>> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(
             serde_json::from_str(&text).with_context(|| format!("read {}", path.display()))?,
@@ -219,7 +220,7 @@ fn read<T: for<'a> Deserialize<'a>>(path: &Path) -> Result<Option<T>> {
     }
 }
 
-fn write(path: &Path, value: &impl Serialize) -> Result<()> {
+pub fn write(path: &Path, value: &impl Serialize) -> Result<()> {
     fs::create_dir_all(path.parent().expect("the settings folder"))?;
     // A crash part way through leaves the old file whole.
     let part = path.with_extension("part");

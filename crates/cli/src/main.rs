@@ -1,5 +1,6 @@
 //! `xdm100d`: the service that owns the XDM-100 + UNIFY audio engine, and its CLI client.
 mod calls;
+mod desktop;
 mod service;
 mod words;
 
@@ -41,6 +42,8 @@ const USAGE: &str = "usage: xdm100d <command>
   record stop
   record marker <label>
   record list
+  calls                             list the call going on and past calls, and who talked how much
+  call notes on|off                 keep the sound of this call as a recording, or throw it away
   export <src.wav> <out> <spotify|apple|youtube|soundcloud|twitch|broadcast> [wav24|wav16|flac|mp3]
   firmware inspect <image.bin>      validate a firmware image and print its version and SHA-256
   firmware simulate <image.bin>     run full simulated upgrade + fault-recovery verification (no hardware touched)
@@ -117,6 +120,8 @@ fn main() -> Result<()> {
         ["record", "marker", label @ ..] => {
             print_state(&ask(Request::RecordMarker(label.join(" ")))?)
         }
+        ["calls"] => print_calls(),
+        ["call", "notes", on @ ("on" | "off")] => call_notes(*on == "on"),
         ["record", "list"] => {
             let list = recording::list_recordings()?;
             println!("{}", serde_json::to_string_pretty(&list)?);
@@ -294,6 +299,50 @@ fn gain_source() -> Result<gain::Source> {
 
 fn connect() -> Result<Client> {
     Client::connect().context("the xdm100 service is not running (systemctl --user start xdm100)")
+}
+
+fn print_calls() -> Result<()> {
+    let mut client = connect()?;
+    client.send(&Request::ListCalls)?;
+    loop {
+        match client.wait()? {
+            Event::Call(Some(call)) => {
+                println!("Now  {}", calls::describe(&call.app, call.started_unix, call.secs, &call.talk));
+            }
+            Event::PastCalls(past) => {
+                if past.is_empty() {
+                    println!("No past calls.");
+                }
+                for call in past {
+                    println!("{}", calls::describe(&call.app, call.started_unix, call.secs, &call.talk));
+                    if let Some(dir) = call.recording {
+                        println!("     recording {}", dir.display());
+                    }
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn call_notes(on: bool) -> Result<()> {
+    let mut client = connect()?;
+    client.send(&Request::CallNotes(on))?;
+    let mut others = 0;
+    loop {
+        match client.wait()? {
+            Event::Call(Some(call)) if call.notes == on => {
+                println!("{}", if on { "The sound of this call is kept." } else { "The sound is thrown away." });
+                return Ok(());
+            }
+            Event::Call(None) => bail!("there is no call"),
+            // The call is also told once a second, so the first ones can be from before.
+            Event::Call(Some(_)) if others == 3 => bail!("it did not work, see the error in xdm100d status"),
+            Event::Call(Some(_)) => others += 1,
+            _ => {}
+        }
+    }
 }
 
 fn ask(request: Request) -> Result<State> {

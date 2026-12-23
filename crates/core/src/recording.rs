@@ -155,12 +155,16 @@ pub struct RecorderState {
 }
 
 pub fn recordings_dir() -> Result<PathBuf> {
+    Ok(data_dir()?.join("recordings"))
+}
+
+pub fn data_dir() -> Result<PathBuf> {
     let base = match env::var_os("XDG_DATA_HOME") {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(env::var_os("HOME").context("HOME is not set")?)
             .join(".local/share"),
     };
-    Ok(base.join("xdm100/recordings"))
+    Ok(base.join("xdm100"))
 }
 
 pub fn list_recordings() -> Result<Vec<RecordingEntry>> {

@@ -24,6 +24,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## Programming libraries
+
+[zbus](https://github.com/z-galaxy/zbus) 6.8, by Zeeshan Ali Khan, MIT License. The service uses it to pause music players and to show notifications.
+
 ## Fonts
 
 Barlow and Barlow Condensed in `crates/gui/assets/fonts`, Copyright 2017 The Barlow Project Authors, are under the SIL Open Font License 1.1. The licence is in `crates/gui/assets/fonts/OFL.txt`.
