@@ -31,6 +31,7 @@ use xdm100_core::{
 
 mod followup;
 mod marks;
+mod other_mic;
 mod said;
 
 struct Sent {

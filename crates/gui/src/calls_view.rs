@@ -7,7 +7,7 @@ use crate::{
         Look, button, choices, decibels, duration, icon, lamp, led_row, menu, note, on_rack, panel, plate, tip, title,
         toggle,
     },
-    editors,
+    editors, other_mic_view,
     page::{self, Width, filled},
     recordings_view, sound_view, theme, transcript_view, when,
 };
@@ -189,7 +189,8 @@ fn idle(app: &MicApp) -> Div {
 }
 
 fn live(app: &MicApp, call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div {
-    let muted = app.muted();
+    // Another microphone is not muted with the XDM-100, so they do hear you.
+    let muted = app.muted() && call.other_mic.is_none();
     let turn = match call.your_turn_secs {
         _ if muted => "They cannot hear you".into(),
         secs if secs >= 5.0 => format!("Your turn for {}", duration(secs)),
@@ -198,7 +199,7 @@ fn live(app: &MicApp, call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div
         _ if call.them_talking => "They are talking".into(),
         _ => "Nobody is talking".into(),
     };
-    let sound = app.sound_name().0;
+    let with = if call.other_mic.is_some() { "on another microphone".into() } else { format!("with the sound {}", app.sound_name().0) };
     let side_by_side = div()
         .flex()
         .flex_none()
@@ -211,6 +212,7 @@ fn live(app: &MicApp, call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div
         .px_6()
         .py_5()
         .gap_4()
+        .children(other_mic_view::band(call, cx))
         .child(
             div()
                 .flex()
@@ -223,7 +225,7 @@ fn live(app: &MicApp, call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div
                         .flex_1()
                         .min_w_0()
                         .child(title(if muted { "You are muted".into() } else { format!("{} call", call.app) }, 32.))
-                        .child(div().child(format!("Since {}, with the sound {sound}", when::clock(call.started_unix)))),
+                        .child(div().child(format!("Since {}, {with}", when::clock(call.started_unix)))),
                 )
                 .when(muted, |s| {
                     s.child(button("unmute-call", Some("mic"), "Unmute", Look::InkChosen, cx, |app, _, _| {
@@ -495,7 +497,7 @@ fn option(control: impl IntoElement, why: &'static str) -> Div {
     div().flex().flex_col().gap_1().child(control).child(note(why).text_size(px(13.5)).line_height(px(18.)))
 }
 
-fn warning(text: String) -> Div {
+pub fn warning(text: String) -> Div {
     div()
         .flex()
         .items_center()

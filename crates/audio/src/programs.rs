@@ -18,6 +18,8 @@ pub struct Node {
     pub class: String,
     /// `node.name`
     pub name: String,
+    /// `node.description`: the name people know a microphone by.
+    pub description: String,
     /// `application.name`
     pub app: String,
     /// `application.process.binary`
@@ -125,6 +127,7 @@ fn listen(to: &Sender<Programs>) -> Result<()> {
                         serial: prop("object.serial").into(),
                         class: class.into(),
                         name: prop("node.name").into(),
+                        description: prop("node.description").into(),
                         app: prop("application.name").into(),
                         ..Default::default()
                     },
@@ -145,6 +148,7 @@ fn listen(to: &Sender<Programs>) -> Result<()> {
                                 let prop = |key| props.get(key).unwrap_or_default().to_owned();
                                 node.serial = prop("object.serial");
                                 node.name = prop("node.name");
+                                node.description = prop("node.description");
                                 node.app = prop("application.name");
                                 node.binary = prop("application.process.binary");
                                 node.pid = prop("application.process.id").parse().ok();

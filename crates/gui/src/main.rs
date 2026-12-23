@@ -19,6 +19,7 @@ mod light;
 mod material;
 mod mic_view;
 mod mixer_view;
+mod other_mic_view;
 mod pads_view;
 mod page;
 mod recordings_view;

@@ -15,6 +15,8 @@ pub struct Found {
     pub mic: Option<String>,
     /// That is the XDM-100.
     pub xdm100: bool,
+    /// The microphone it records from in place of an XDM-100 that is there. Empty when it has no name.
+    pub other_mic: Option<String>,
     /// The program gets it through the mixer.
     pub mixed: bool,
     /// Serials of its playback streams.
@@ -59,10 +61,12 @@ pub fn find(
     // Through the mixer you may come with music and pads, so listen to the microphone itself.
     let direct = programs.nodes.values().find(|n| own(n) && is_mic(n)).filter(|_| mixed);
     let mic = direct.or(linked);
+    let there = programs.nodes.values().any(|n| own(n) && is_mic(n));
     Some(Found {
         recording,
         stream: id,
         xdm100: mic.is_some_and(own),
+        other_mic: mic.filter(|n| recording && there && !own(n) && !n.is_ours()).map(|n| n.description.clone()),
         mic: mic.map(|n| n.serial.clone()),
         mixed,
         playback: programs
@@ -95,6 +99,7 @@ mod tests {
             serial: format!("s-{name}"),
             class: class.into(),
             name: name.into(),
+            description: format!("About {name}"),
             app: app.into(),
             binary: "electron".into(),
             pid: Some(pid),
@@ -163,5 +168,20 @@ mod tests {
         let laptop = node("Audio/Source", "alsa_input.pci", "", 0);
         let call = any(&programs(vec![laptop, zoom(), xdm()], &[[0, 1]])).unwrap();
         assert_eq!((call.mic.as_deref(), call.xdm100), (Some("s-alsa_input.pci"), false));
+    }
+
+    #[test]
+    fn another_mic_is_named_only_while_the_xdm100_is_there_and_not_used() {
+        let zoom = || node(IN, "x", "zoom", 1);
+        let laptop = || node("Audio/Source", "laptop", "", 0);
+        let other = |nodes, links: &[[u32; 2]]| any(&programs(nodes, links)).unwrap().other_mic;
+        assert_eq!(other(vec![laptop(), zoom(), xdm()], &[[0, 1]]).as_deref(), Some("About laptop"));
+        assert_eq!(other(vec![laptop(), zoom()], &[[0, 1]]), None, "the XDM-100 is unplugged");
+        assert_eq!(other(vec![laptop(), zoom(), xdm()], &[[2, 1]]), None);
+        assert_eq!(other(vec![laptop(), zoom(), xdm()], &[]), None, "it waits for a microphone");
+        // Through the mixer, or through the studio sound.
+        for class in ["Audio/Source/Virtual", "Audio/Source/Internal"] {
+            assert_eq!(other(vec![node(class, "unify_x", "XDM-100", 2), zoom(), xdm()], &[[0, 1]]), None);
+        }
     }
 }

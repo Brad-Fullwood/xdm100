@@ -3,12 +3,14 @@
 mod before;
 mod find;
 mod hear;
+mod other;
 
 use crate::desktop::{self, Ask};
 use anyhow::{Context, Result};
 pub use before::Before;
 use find::{Found, data_folder, find};
 use hear::{Ear, Echo, FRAMES, SILENCE, Slot, Unhold, follow};
+use other::OtherMic;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -104,6 +106,8 @@ struct Saved {
     usual: [Option<f32>; 2],
     paused: Vec<String>,
     notes: Option<PathBuf>,
+    /// The user knows that it uses another microphone.
+    told_other_mic: bool,
 }
 
 struct Live {
@@ -124,6 +128,7 @@ struct Live {
     echo: Echo,
     recorder: Option<Recorder>,
     nudged: bool,
+    other: OtherMic,
     now: [Slot; 2],
     /// Taken up after a restart, and its program not seen since.
     restarted: bool,
@@ -148,6 +153,7 @@ impl Live {
             unhold: Default::default(),
             recorder: None,
             nudged: false,
+            other: OtherMic::default(),
             now: [SILENCE; 2],
             restarted: false,
         }
@@ -175,6 +181,7 @@ impl Live {
             notes: self.recorder.is_some(),
             marks,
             last_mark_unix,
+            other_mic: self.other.name(),
         }))
     }
 
@@ -443,6 +450,7 @@ impl Calls {
             }
             if self.live.as_ref().is_some_and(|l| l.is_call) {
                 self.nudge();
+                self.warn_of_other_mic(now);
                 let event = self.live.as_ref().expect("a call").event();
                 self.tell(News::Tell { event: Box::new(event), often: !second });
                 if slots.is_multiple_of(50) {
@@ -541,6 +549,18 @@ impl Calls {
                 title: format!("You have talked for {minutes}"),
                 text: "A pause or a question gives the others a turn.".into(),
             });
+        }
+    }
+
+    /// Once in each call.
+    fn warn_of_other_mic(&mut self, now: Instant) {
+        let Some(live) = &mut self.live else { return };
+        live.other.look(live.found.as_ref().and_then(|f| f.other_mic.as_deref()), now);
+        if let Some(mic) = live.other.name()
+            && !live.saved.told_other_mic
+        {
+            live.saved.told_other_mic = true;
+            let _ = self.desktop.send(other::notice(&title(&live.saved.app), &mic));
         }
     }
 
