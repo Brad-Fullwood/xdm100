@@ -30,6 +30,7 @@ use xdm100_core::{
 };
 
 mod followup;
+mod said;
 
 struct Sent {
     service: Receiver<Request>,

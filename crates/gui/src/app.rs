@@ -9,6 +9,7 @@ use crate::{
     lab_view,
     light::{Screen, Trail},
     mixer_view, pads_view, recordings_view,
+    said_view::Finding,
     sound_view::{self, Step},
     studio_view, theme,
     transcript_view::Reading,
@@ -274,6 +275,8 @@ pub struct MicApp {
     pub(crate) selected_recording: Option<PathBuf>,
     pub(crate) library_search: String,
     pub(crate) library_kind: recordings_view::Kind,
+    /// What the search box finds in the words of all recordings.
+    pub(crate) finding: Finding,
     pub(crate) lab: Lab,
     pub(crate) tracks: Tracks,
     pub(crate) export_preset: ExportPreset,
@@ -411,6 +414,7 @@ impl MicApp {
             selected_recording: None,
             library_search: String::new(),
             library_kind: recordings_view::Kind::All,
+            finding: Finding::new(),
             lab: Lab::new(),
             tracks: Tracks::Stereo,
             export_preset: ExportPreset::Spotify,
@@ -561,6 +565,7 @@ impl MicApp {
                 self.recordings = list;
                 self.look_at_voice();
                 self.follow_call(cx);
+                self.ask_said();
             }
             Update::Service(Event::ExportResult { output, error }) => {
                 let text = self.reading.saving.take_if(|path| !self.exporting || Some(&*path) == output.as_ref());
@@ -595,8 +600,12 @@ impl MicApp {
                 self.follow_call(cx);
             }
             Update::Service(Event::Transcript { dir, transcript }) => {
+                if transcript.is_some() {
+                    self.text_is_there(&dir);
+                }
                 self.receive_transcript(dir, transcript);
             }
+            Update::Service(Event::FoundSaid(found)) => self.receive_said(found),
             Update::Service(Event::Study(study)) => self.receive_study(*study),
             Update::Gain(gain) => {
                 if !recent(self.gain_edited) {
@@ -1298,7 +1307,10 @@ impl MicApp {
                 self.reading.search = value;
                 self.reading.find();
             }
-            InputField::Library => self.library_search = value,
+            InputField::Library => {
+                self.library_search = value;
+                self.look_for_said(cx);
+            }
             InputField::Term => self.term = value,
         }
     }
@@ -1541,6 +1553,7 @@ impl Render for MicApp {
             .min_h_0()
             // Columns scroll by themselves.
             .when(!columns, |s| s.overflow_y_scroll())
+            .when(!columns && self.page == Page::Recordings, |s| s.track_scroll(&self.finding.page))
             .child(
                 div()
                     .flex()

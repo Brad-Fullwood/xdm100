@@ -2,6 +2,7 @@
 //! slow runs on threads that report through one [`WordsState`].
 mod dictation;
 mod download;
+mod said;
 mod speech;
 mod transcribe;
 
@@ -20,6 +21,7 @@ use std::{
 use xdm100_core::{
     ipc::{Event, Request},
     recording::{RecordingEntry, checked_recording_dir, recordings_dir},
+    said::Query,
     transcript::{leave_out, spell},
     words::{Dictation, Model, TextFormat, Transcript, WordsSettings, WordsState},
 };
@@ -56,6 +58,7 @@ enum FileJob {
     Get(PathBuf),
     SetCuts(PathBuf, Vec<[f64; 2]>),
     Save(PathBuf, PathBuf, TextFormat),
+    Find(Query),
 }
 
 pub struct Words {
@@ -91,7 +94,10 @@ impl Words {
         let (files, jobs) = channel();
         thread::spawn({
             let shared = shared.clone();
-            move || jobs.into_iter().for_each(|job| file_job(&shared, job))
+            move || {
+                let mut kept = said::Kept::default();
+                jobs.into_iter().for_each(|job| file_job(&shared, &mut kept, job));
+            }
         });
         let (queue, wake) = channel();
         thread::spawn({
@@ -186,6 +192,7 @@ impl Words {
             Request::SaveTranscript { dir, output, format } => {
                 self.file(FileJob::Save(dir, output, format));
             }
+            Request::FindSaid(query) => self.file(FileJob::Find(query)),
             _ => {}
         }
     }
@@ -262,7 +269,7 @@ impl Words {
     }
 }
 
-fn file_job(shared: &Shared, job: FileJob) {
+fn file_job(shared: &Shared, kept: &mut said::Kept, job: FileJob) {
     match job {
         FileJob::Get(dir) => {
             let transcript = load(shared, &dir).unwrap_or_else(|e| {
@@ -284,6 +291,10 @@ fn file_job(shared: &Shared, job: FileJob) {
                 Err(e) => (None, Some(format!("{e:#}"))),
             };
             let _ = shared.events.send(Event::ExportResult { output, error });
+        }
+        FileJob::Find(query) => {
+            let found = kept.find(query, &shared.settings().vocabulary, |dir| load(shared, dir));
+            let _ = shared.events.send(Event::FoundSaid(found));
         }
     }
 }

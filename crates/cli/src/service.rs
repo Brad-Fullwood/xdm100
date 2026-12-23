@@ -864,7 +864,8 @@ impl Service {
             | Request::StopTranscript(_)
             | Request::GetTranscript(_)
             | Request::SetCuts { .. }
-            | Request::SaveTranscript { .. }) => {
+            | Request::SaveTranscript { .. }
+            | Request::FindSaid(_)) => {
                 self.words.handle(request);
                 self.state.words = self.words.state();
             }

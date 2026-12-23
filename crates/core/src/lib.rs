@@ -9,6 +9,7 @@ pub mod ipc;
 pub mod mixer;
 pub mod protocol;
 pub mod recording;
+pub mod said;
 pub mod settings;
 pub mod studio;
 pub mod study;

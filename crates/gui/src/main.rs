@@ -22,6 +22,7 @@ mod mixer_view;
 mod pads_view;
 mod page;
 mod recordings_view;
+mod said_view;
 mod sound_view;
 mod studio_view;
 mod theme;

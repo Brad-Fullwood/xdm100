@@ -5,6 +5,7 @@ use crate::{
     mixer::{ActiveActions, Mix, Mixer, PadStatus, Pads, Tracks, Virtual},
     protocol::Firmware,
     recording::{ExportFormat, ExportPreset, RecorderState, RecordingEntry},
+    said::{Found, Query},
     settings::Settings,
     studio::{Studio, StudioMeters, Tune, TuneStep},
     study::{Study, StudyRequest, Taste},
@@ -133,6 +134,8 @@ pub enum Request {
     SetCuts { dir: PathBuf, cuts: Vec<[f64; 2]> },
     /// Write a transcript to a file. Answered with an [`Event::ExportResult`].
     SaveTranscript { dir: PathBuf, output: PathBuf, format: TextFormat },
+    /// Look for words in the transcripts of recordings. Answered with an [`Event::FoundSaid`].
+    FindSaid(Query),
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -153,6 +156,8 @@ pub enum Event {
     PastCalls(Vec<PastCall>),
     /// `None` when there is no transcript.
     Transcript { dir: PathBuf, transcript: Option<Transcript> },
+    /// Goes to every client, so compare [`Found::query`] with what was asked.
+    FoundSaid(Found),
     /// Only to clients that have asked for one.
     Study(Box<Study>),
 }
