@@ -3,7 +3,7 @@
 use crate::{
     app::{Assist, MicApp},
     controls::{
-        Control, Look, about, blocked, button, choices, dial, lamp, menu, note, on_plate,
+        Control, Look, about, blocked, button, choices, DIAL_WIDTH, dial, dial_in, lamp, menu, note, on_plate,
         panel, plate, tip, title, toggle,
     },
     editors::{Choice, Starts},
@@ -238,14 +238,17 @@ pub fn knob_press(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
 pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context<MicApp>) -> Div {
     let (wide, below) = (crate::editors::wide(window), crate::sound_view::voice_below(window));
     let (low, huge) = (crate::header::low(window), crate::header::huge(window));
-    let gap = px(if small { 10. } else { 12. });
+    let gap = px(if small || (low && !wide) { 10. } else { 12. });
     // A line each, and with room for two beside each other the live voice stands under them. A laptop has the height for
     // boxes only.
     let lines = !small && !below && !crate::header::low(window);
+    // A laptop between the two has room for neither: two columns, with the words beside the dials.
+    let compact = low && !wide && !small;
     let large = if crate::header::huge(window) { 96. } else { 72. };
     let boxes = Pedal::ALL.map(|pedal| {
         let (shape, columns) = match pedal {
             _ if lines => (Shape::Line, 1),
+            _ if compact => (Shape::Compact, 1),
             // In twelve columns: two over four.
             Pedal::Reverb if wide => (Shape::Box(large), 5),
             Pedal::Echo if wide => (Shape::Box(large), 7),
@@ -284,10 +287,12 @@ pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context
     panel()
         .gap(gap)
         .map(|s| if small { s.p_3() } else { s.px(px(22.)).py(px(14.)) })
+        .when(compact, |s| s.py_2().gap_2())
         .child(head)
-        .when(!small && !huge, |s| s.child(crate::editors::choose(scenes(app), Starts::Line, cx).flex_none()))
+        .when(!small && !huge, |s| s.child(crate::editors::choose(scenes(app), if compact { Starts::Bare } else { Starts::Dark }, cx).flex_none()))
         .map(|s| {
             let grid = div().grid().gap(gap).grid_cols(match (lines, wide) {
+                _ if compact => 2,
                 (true, true) => 2,
                 (true, false) => 1,
                 (false, true) => 12,
@@ -480,6 +485,8 @@ enum Shape {
     Strip,
     /// All in one row.
     Line,
+    /// Its name over its words and its dials, side by side.
+    Compact,
 }
 
 fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>) -> Div {
@@ -488,6 +495,7 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
         Shape::Pad => 48.,
         Shape::Box(size) => size,
         Shape::Strip | Shape::Line => 40.,
+        Shape::Compact => 36.,
     };
     let on = pedal.is_on(voice);
     let colour = paint_of(pedal);
@@ -499,9 +507,11 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
     let mut dials = div().flex().map(|s| if of_pad { s.flex_wrap().items_end() } else { s.flex_1().items_center().justify_around() });
     for &param in pedal.params() {
         let control = if of_pad { Control::PadVoice(param) } else { Control::Voice(param) };
-        dials = dials.child(dial(control, param.get(voice), size, on_plate().lit(on), cx));
+        // The five of the echo stand as close as their names allow.
+        let wide = if shape == Shape::Compact && pedal == Pedal::Echo { 46. } else { DIAL_WIDTH };
+        dials = dials.child(dial_in(wide, control, param.get(voice), size, on_plate().lit(on), cx));
     }
-    let kind = match pedal {
+    let mut kind = match pedal {
         Pedal::Disguise => {
             // It has no strength of its own: it takes the pitch, and 5 semitones down without one.
             let up = voice.pitch.is_some_and(|p| p > 0.0);
@@ -513,7 +523,7 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
                     v.pitch = up.then_some(5.0);
                 })
             });
-            if strip || line {
+            if strip || line || shape == Shape::Compact {
                 Some(ways.into_any_element())
             } else {
                 dials = dials.child(ways.py_4());
@@ -571,6 +581,33 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
             }))
             .children(choice)
             .child(dials.flex_none());
+    }
+    if shape == Shape::Compact {
+        let count = pedal.params().len();
+        let choice = if count == 0 { None } else { Some(kind.take()).flatten() };
+        return plate
+            .justify_between()
+            .px(px(10.))
+            .py(px(7.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(title(pedal.label(), 20.).flex_1().min_w_0().truncate())
+                    .children(choice)
+                    .child(switch),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    // Three dials or more take the width.
+                    .when(count < 3, |s| s.child(about(pedal.about()).flex_1().min_w_0()))
+                    .children(kind)
+                    .when(count > 0, |s| s.child(dials.when(count < 3, |s| s.flex_none().gap_2()))),
+            );
     }
     plate
         .flex_1()

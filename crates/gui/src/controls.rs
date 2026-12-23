@@ -396,8 +396,17 @@ fn paint_dial(area: Bounds<Pixels>, position: f32, from: f32, skin: Skin, window
     );
 }
 
+/// The room that every name under a dial fits in.
+pub const DIAL_WIDTH: f32 = 66.0;
+
 /// A knob with its name and value under it. `value` is `None` when it has nothing to control.
-pub fn dial(
+pub fn dial(control: Control, value: Option<f64>, diameter: f32, skin: Skin, cx: &mut Context<MicApp>) -> AnyElement {
+    dial_in(DIAL_WIDTH, control, value, diameter, skin, cx)
+}
+
+/// The same, at least this wide.
+pub fn dial_in(
+    wide: f32,
     control: Control,
     value: Option<f64>,
     diameter: f32,
@@ -412,7 +421,7 @@ pub fn dial(
         .flex()
         .flex_col()
         .items_center()
-        .w(px((diameter + 20.0).max(66.0)))
+        .w(px(if wide < DIAL_WIDTH { wide } else { (diameter + 20.0).max(wide) }))
         .py_1()
         .when(value.is_none(), |s| s.opacity(0.85))
         .child(

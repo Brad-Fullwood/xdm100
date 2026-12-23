@@ -3,12 +3,13 @@ use crate::{
     app::{InputField, MicApp, Page},
     controls::{Look, button, duration, icon, lamp, menu_and, tip, title},
     history,
+    lab_view::{paint_text, text_width},
     sound_view::Step,
     theme,
     voice::Pedal,
 };
 use gpui::{
-    Bounds, Context, Div, FontWeight, Hsla, Role, SharedString, Stateful, Toggled, Window, canvas, div, fill, point,
+    App, Bounds, Context, Div, FontWeight, Hsla, Pixels, Role, SharedString, Stateful, Toggled, Window, canvas, div, fill, point,
     prelude::*, px, relative, size,
 };
 use xdm100_core::ipc::Request;
@@ -113,9 +114,6 @@ fn bar(app: &MicApp, live: bool, tall: f32) -> Div {
 
 /// The meter with its scale.
 fn meter(app: &MicApp, live: bool, muted: bool, lost: bool) -> impl IntoElement {
-    let mark = |db: f32, words: String| {
-        div().absolute().left(relative(along(db))).ml(px(-9.)).child(words)
-    };
     div()
         .id("scope")
         .debug_selector(|| "scope".into())
@@ -135,30 +133,10 @@ fn meter(app: &MicApp, live: bool, muted: bool, lost: bool) -> impl IntoElement 
         .child(bar(app, live, 15.))
         .child(
             div()
-                .relative()
                 .mt(px(3.))
                 .h(px(14.))
-                .text_size(px(11.5))
-                .line_height(px(14.))
-                .text_color(theme::dim())
                 // Under the words that say nobody hears you, numbers would show through.
-                .when(!muted && !lost, |s| {
-                    s.children([-48.0, -36.0, -24.0, -12.0, -6.0].map(|db| mark(db, format!("{db:.0}"))))
-                        .child(div().absolute().left_0().child("-60"))
-                        .child(div().absolute().right_0().child("0 dB"))
-                })
-                .when(live, |s| {
-                    s.child(
-                        div()
-                            .absolute()
-                            .left(relative(along(-18.0)))
-                            .ml(px(-22.))
-                            .w(px(44.))
-                            .text_center()
-                            .text_color(theme::live())
-                            .child("good"),
-                    )
-                }),
+                .when(!muted && !lost, |s| s.child(canvas(|_, _, _| (), move |area, (), window, cx| scale(area, live, window, cx)).size_full())),
         )
         .when(muted || lost, |s| {
             s.child(
@@ -173,6 +151,25 @@ fn meter(app: &MicApp, live: bool, muted: bool, lost: bool) -> impl IntoElement 
                     .child(title(if muted { "Nobody can hear you" } else { "Nobody can hear you: plug the mic in" }, 22.).truncate()),
             )
         })
+}
+
+/// The numbers under the meter, the ones that matter most first. One that would touch another is left out.
+fn scale(area: Bounds<Pixels>, live: bool, window: &mut Window, cx: &mut App) {
+    const POINTS: f32 = 12.5;
+    let (left, wide) = (f32::from(area.left()), f32::from(area.size.width));
+    let mut taken: Vec<[f32; 2]> = Vec::new();
+    let good = (-18.0, "good", theme::live());
+    let marks = [(LOWEST, "-60"), (0.0, "0 dB"), (-36.0, "-36"), (-12.0, "-12"), (-24.0, "-24"), (-48.0, "-48"), (-6.0, "-6")];
+    for (db, words, colour) in live.then_some(good).into_iter().chain(marks.map(|(db, words)| (db, words, theme::dim()))) {
+        let words = SharedString::from(words);
+        let long = text_width(&words, POINTS, window);
+        let from = (wide * along(db) - long / 2.0).clamp(0.0, (wide - long).max(0.0));
+        if taken.iter().any(|[a, b]| from < b + 7.0 && from + long + 7.0 > *a) {
+            continue;
+        }
+        taken.push([from, from + long]);
+        paint_text(words, POINTS, colour, [left + from, f32::from(area.top()) - 1.0], window, cx);
+    }
 }
 
 /// How loud the last minute was, for a glance at whether you are too quiet or too loud in this call.

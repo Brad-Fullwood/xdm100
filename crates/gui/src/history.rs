@@ -116,13 +116,12 @@ impl History {
         levels.get((levels.len() as f32 * part) as usize).copied()
     }
 
-    /// How far louder and quieter words are apart, in dB. The pauses between them do not count.
-    pub fn spread(&self, of: impl Fn(&Reading) -> f32) -> Option<f32> {
+    /// The level that most words have, in dB. The pauses between them do not count.
+    pub fn words(&self, of: impl Fn(&Reading) -> f32) -> Option<f32> {
         let [loud, _] = self.loudness(SPAN)?;
         let mut words: Vec<f32> = self.readings.iter().filter(|r| r.input > loud - 24.0).map(of).collect();
         words.sort_by(f32::total_cmp);
-        let at = |part: f32| words.get((words.len() as f32 * part) as usize);
-        Some(at(0.9)? - at(0.2)?)
+        words.get(words.len() / 2).copied()
     }
 
     /// How many times a step went over 1.5 dB in the seconds on screen.

@@ -288,6 +288,10 @@ pub enum Starts {
     Row,
     /// All in one line, with when to pick the one in use.
     Line,
+    /// The same on a dark panel.
+    Dark,
+    /// The choices alone on a dark panel.
+    Bare,
     /// The same in two.
     Stack,
 }
@@ -295,15 +299,23 @@ pub enum Starts {
 /// Every step shows them the same way: the names in a row, and when to pick the one in use.
 pub fn choose(choices: Vec<Choice>, shape: Starts, cx: &mut Context<MicApp>) -> Div {
     let said = choices.iter().find(|c| c.chosen).map(|c| c.words);
+    let dark = matches!(shape, Starts::Dark | Starts::Bare);
     let row = div().flex().flex_none().gap_2().children(choices.into_iter().map(|Choice { id, name, words, chosen, pick }| {
-        button(id, None, name, if chosen { Look::InkChosen } else { Look::Ink }, cx, move |app, _, cx| pick(app, cx))
+        let look = match (dark, chosen) {
+            (true, true) => Look::Lit(theme::phones()),
+            (true, false) => Look::Quiet,
+            (false, true) => Look::InkChosen,
+            (false, false) => Look::Ink,
+        };
+        button(id, None, name, look, cx, move |app, _, cx| pick(app, cx))
             .tooltip(tip(words))
     }));
     let head = title("Start from", 18.).flex_none();
-    let said = about(said.unwrap_or("In use now: your own settings")).flex_1().min_w_0().truncate();
+    let said = if dark { note(said.unwrap_or("Several effects at once.")) } else { about(said.unwrap_or("In use now: your own settings")) };
+    let said = said.flex_1().min_w_0().truncate();
     match shape {
-        Starts::Row => row,
-        Starts::Line => div().flex().items_center().gap_3().child(head).child(row).child(said),
+        Starts::Row | Starts::Bare => row,
+        Starts::Line | Starts::Dark => div().flex().items_center().gap_3().child(head).child(row).child(said),
         Starts::Stack => div()
             .flex()
             .flex_col()
@@ -328,8 +340,8 @@ fn facts(app: &MicApp, module: Module) -> Div {
             ("The sharpest, softened by", db(heard(Some(past.deepest(|r| r.deess))))),
         ],
         Module::Steady => [
-            ("Loud and quiet words apart, before", db(heard(past.spread(|r| r.studio[1] - r.steady)))),
-            ("After this step", db(heard(past.spread(|r| r.studio[1])))),
+            ("Your words, before this step", db(heard(past.words(|r| r.studio[1] - r.steady)))),
+            ("After this step", db(heard(past.words(|r| r.studio[1])))),
         ],
     };
     div().flex().flex_none().gap_6().children(two.map(|(name, value)| {
@@ -866,9 +878,9 @@ fn out(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -> 
                 s.child(levels_plot(app, Step::Out, false, window, cx).flex_1().min_h(px(190.)).mx_4())
             } else {
                 s.when(!small && !header::low(window), |s| {
-                    s.child(levels_plot(app, Step::Out, false, window, cx).flex_none().h(px(230.)).mx_4().mb_3())
+                    s.child(levels_plot(app, Step::Out, false, window, cx).flex_none().h(px(216.)).mx_4().mb_3())
                 })
-                .child(voice(app).flex_1().min_h(px(if small { 190. } else { 240. })).rounded_none())
+                .child(voice(app).flex_1().min_h(px(if small { 190. } else { 170. })).rounded_none())
             }
         })
         .child(

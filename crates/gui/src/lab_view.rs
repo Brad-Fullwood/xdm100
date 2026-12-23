@@ -323,7 +323,7 @@ fn words(app: &MicApp) -> Vec<(SharedString, f32, f32)> {
         .collect()
 }
 
-fn paint_text(text: SharedString, points: f32, colour: Hsla, at: [f32; 2], window: &mut Window, cx: &mut App) {
+pub fn paint_text(text: SharedString, points: f32, colour: Hsla, at: [f32; 2], window: &mut Window, cx: &mut App) {
     let run = TextRun {
         len: text.len(),
         font: font(theme::LABEL).bold(),
@@ -336,7 +336,7 @@ fn paint_text(text: SharedString, points: f32, colour: Hsla, at: [f32; 2], windo
     let _ = line.paint(point(px(at[0]), px(at[1])), px(points * 1.2), TextAlign::Left, None, window, cx);
 }
 
-fn text_width(text: &SharedString, points: f32, window: &Window) -> f32 {
+pub fn text_width(text: &SharedString, points: f32, window: &Window) -> f32 {
     let run = TextRun {
         len: text.len(),
         font: font(theme::LABEL).bold(),
@@ -391,10 +391,11 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from
             }
             under = y;
             let text = SharedString::from(format!("{db:.0} dB"));
-            let wide = text_width(&text, 13.0, window);
-            let line = Bounds::new(point(px(x - 26.0), px(y)), size(px(22.), px(1.)));
-            window.paint_quad(fill(line, theme::text().opacity(0.3)));
-            paint_text(text, 13.0, theme::dim(), [x - 32.0 - wide, y - 8.0], window, cx);
+            // At the very edge, clear of the hills, which come closer to it in front.
+            let from = left + 26.0 + text_width(&text, 13.0, window);
+            let line = Bounds::new(point(px(from), px(y)), size(px((x - from - 4.0).max(0.0)), px(1.)));
+            window.paint_quad(fill(line, theme::text().opacity(0.16)));
+            paint_text(text, 13.0, theme::dim(), [left + 18.0, y - 8.0], window, cx);
         }
         let [x, y] = on(1.0, 1.0, 0.0);
         let text: SharedString = "Now".into();
