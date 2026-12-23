@@ -10,9 +10,9 @@ use std::collections::VecDeque;
 use xdm100_core::study::{Taste, Through};
 
 /// Quiet between the end and the start.
-const GAP: usize = SAMPLE_RATE as usize * 45 / 100;
+pub(crate) const GAP: usize = SAMPLE_RATE as usize * 45 / 100;
 /// Long enough to not click.
-const FADE: usize = SAMPLE_RATE as usize / 100;
+pub(crate) const FADE: usize = SAMPLE_RATE as usize / 100;
 
 pub struct Taster {
     part: Part,
@@ -101,15 +101,15 @@ impl Taster {
 }
 
 /// How the other side hears it.
-struct Speaker {
-    through: Through,
+pub(crate) struct Speaker {
+    pub through: Through,
     call: Option<CallCodec>,
     filters: Vec<Biquad>,
     gain: f32,
 }
 
 impl Speaker {
-    fn new(through: Through) -> Self {
+    pub fn new(through: Through) -> Self {
         let high = |freq, q| {
             let mut filter = Biquad::bypass();
             filter.set_highpass(freq, q, SAMPLE_RATE);
@@ -138,11 +138,11 @@ impl Speaker {
         Self { through, call, filters, gain }
     }
 
-    fn delay(&self) -> usize {
+    pub fn delay(&self) -> usize {
         if self.call.is_some() { CallCodec::DELAY } else { 0 }
     }
 
-    fn process(&mut self, sound: &mut [f32]) {
+    pub fn process(&mut self, sound: &mut [f32]) {
         if let Some(call) = &mut self.call {
             call.process(sound);
         }

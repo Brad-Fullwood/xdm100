@@ -1,0 +1,697 @@
+//! Comparing sounds: talk once, and hear the same words through every sound. A click or a number key switches while
+//! it plays, in the middle of a word.
+use crate::{
+    app::{Confirm, MicApp, Whole},
+    controls::{Look, blocked, button, choices, icon, lamp, note, on_rack, panel, tip, title, toggle},
+    header,
+    recordings_view::waveform,
+    sound_view, theme,
+};
+use gpui::{
+    Bounds, Context, Div, FontWeight, Hsla, KeyDownEvent, Pixels, Role, SharedString, Stateful, Toggled, Window, canvas,
+    div, point, prelude::*, px,
+};
+use std::{
+    cell::Cell,
+    hash::{BuildHasher, RandomState},
+    rc::Rc,
+};
+use xdm100_core::{
+    compare::{Comparing, Contender, Heard, LONGEST},
+    ipc::Request,
+    study::Through,
+};
+
+/// Loud and soft words, sharp S sounds, and a moment for the keys.
+const SAY: &str = "Good morning, everyone. Six slow ships sailed past the old stone bridge. Please look at the budget \
+before Thursday, and call me if anything changes.";
+
+/// The settings as they are, when no saved sound has them.
+const UNSAVED: &str = "Not saved yet";
+
+/// More of the words than this lost is heard as a voice that drops out.
+const CUTS: f32 = 0.04;
+
+pub struct Comparison {
+    /// The sounds as they were when this was opened, so that using one does not move the others.
+    sounds: Vec<(String, Whole)>,
+    now: String,
+    playing: bool,
+    equal: bool,
+    through: Through,
+    /// The next take plays as soon as it is there.
+    waits: bool,
+    /// Without names: the order that the sounds stand in.
+    hidden: Option<Vec<usize>>,
+}
+
+impl Comparison {
+    fn wanted(&self) -> Comparing {
+        let sounds = self.sounds.iter().map(|(name, whole)| Contender {
+            name: name.clone(),
+            sound: whole.sound.clone(),
+            studio: whole.studio.clone(),
+        });
+        Comparing {
+            sounds: sounds.collect(),
+            now: self.now.clone(),
+            playing: self.playing,
+            equal: self.equal,
+            through: self.through,
+        }
+    }
+
+    /// The sounds in the order that they are shown.
+    fn order(&self) -> Vec<usize> {
+        self.hidden.clone().unwrap_or_else(|| (0..self.sounds.len()).collect())
+    }
+
+    /// Where the sound that plays is shown.
+    fn place(&self) -> usize {
+        self.order().iter().position(|i| self.sounds[*i].0 == self.now).unwrap_or_default()
+    }
+}
+
+impl MicApp {
+    pub(crate) fn open_compare(&mut self, cx: &mut Context<Self>) {
+        self.hear_plain(false, cx);
+        self.send(Request::MicCheck(false));
+        let (base, changed) = self.sound_name();
+        let now = self.whole();
+        let mut sounds: Vec<_> =
+            self.sound_names().into_iter().filter_map(|name| Some((name.clone(), self.saved(&name)?))).collect();
+        let unsaved = changed || !sounds.iter().any(|(name, _)| *name == base);
+        if unsaved {
+            sounds.insert(0, (UNSAVED.into(), now));
+        }
+        self.comparing = Some(Comparison {
+            sounds,
+            now: if unsaved { UNSAVED.into() } else { base },
+            playing: false,
+            equal: false,
+            through: Through::Plain,
+            waits: false,
+            hidden: None,
+        });
+        self.menu = None;
+        self.confirm = None;
+        self.tell_compare(cx);
+    }
+
+    pub(crate) fn close_compare(&mut self, cx: &mut Context<Self>) {
+        if self.comparing.take().is_none() {
+            return;
+        }
+        if self.state.compare.recording.is_some() {
+            self.send(Request::Take(false));
+        }
+        self.send(Request::Compare(None));
+        if self.confirm == Some(Confirm::TakeInCall) {
+            self.confirm = None;
+        }
+        cx.notify();
+    }
+
+    fn tell_compare(&mut self, cx: &mut Context<Self>) {
+        if let Some(compare) = &self.comparing {
+            self.send(Request::Compare(Some(compare.wanted())));
+        }
+        cx.notify();
+    }
+
+    fn change_compare(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Comparison)) {
+        if let Some(compare) = &mut self.comparing {
+            change(compare);
+            self.tell_compare(cx);
+        }
+    }
+
+    /// Hear the sound that is shown in this place.
+    fn hear_place(&mut self, place: usize, cx: &mut Context<Self>) {
+        let there = self.state.compare.take.is_some();
+        self.change_compare(cx, |c| {
+            if let Some(i) = c.order().get(place) {
+                c.now = c.sounds[*i].0.clone();
+                c.playing |= there;
+            }
+        });
+    }
+
+    /// The names are out of sight and the sounds in another order, all equally loud. Again: show them.
+    fn hide_names(&mut self, cx: &mut Context<Self>) {
+        self.change_compare(cx, |c| {
+            if c.hidden.take().is_some() {
+                return;
+            }
+            let mut order: Vec<usize> = (0..c.sounds.len()).collect();
+            // The standard library has no random numbers. The keys of a new hash table are random.
+            order.sort_by_cached_key(|i| RandomState::new().hash_one(i));
+            c.now = c.sounds[order[0]].0.clone();
+            // The louder one of two wins, whatever else it does.
+            c.equal = true;
+            c.hidden = Some(order);
+        });
+    }
+
+    fn use_compared(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some((_, whole)) = self.comparing.as_ref().and_then(|c| c.sounds.iter().find(|(n, _)| n == name)) else {
+            return;
+        };
+        let whole = whole.clone();
+        self.use_whole(whole, (name != UNSAVED).then(|| name.to_owned()), cx);
+        if let Some(compare) = &mut self.comparing {
+            compare.hidden = None;
+        }
+    }
+
+    /// Whoever is in a call hears the take, so with an app listening it asks first.
+    fn ask_take(&mut self, cx: &mut Context<Self>) {
+        if self.hearing().is_empty() || self.muted() {
+            self.begin_take(cx);
+        } else {
+            self.confirm = Some(Confirm::TakeInCall);
+            cx.notify();
+        }
+    }
+
+    fn begin_take(&mut self, cx: &mut Context<Self>) {
+        self.confirm = None;
+        self.change_compare(cx, |c| (c.playing, c.waits) = (false, true));
+        self.send(Request::Take(true));
+    }
+
+    /// A new take plays at once.
+    pub(crate) fn follow_compare(&mut self, cx: &mut Context<Self>) {
+        let state = &self.state.compare;
+        let (over, there) = (state.recording.is_none(), state.take.is_some() && state.failed.is_none());
+        if self.comparing.as_ref().is_some_and(|c| c.waits) && over {
+            self.change_compare(cx, |c| (c.playing, c.waits) = (there, false));
+        }
+    }
+
+    /// Space, Escape, the arrows and the numbers. True when the key was one of these.
+    pub(crate) fn compare_key(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(compare) = &self.comparing else { return false };
+        let keys = &event.keystroke;
+        if event.is_held || keys.modifiers.modified() {
+            return false;
+        }
+        let (place, count) = (compare.place(), compare.sounds.len());
+        let recording = self.state.compare.recording.is_some();
+        match keys.key.as_str() {
+            // A button that has the keyboard is pressed by the space bar itself.
+            "space" if !self.ground.is_focused(window) => return false,
+            "space" if recording => self.send(Request::Take(false)),
+            "space" if self.state.compare.take.is_some() => self.change_compare(cx, |c| c.playing ^= true),
+            "escape" => self.close_compare(cx),
+            _ if recording => return false,
+            "left" | "up" => self.hear_place((place + count - 1) % count, cx),
+            "right" | "down" => self.hear_place((place + 1) % count, cx),
+            key => match key.parse::<usize>() {
+                Ok(n) if (1..=count).contains(&n) => self.hear_place(n - 1, cx),
+                _ => return false,
+            },
+        }
+        true
+    }
+}
+
+/// The colour of a sound in its card and in the large picture.
+fn colour(i: usize) -> Hsla {
+    theme::paint([6, 7, 2, 9, 8, 4, 5, 1, 3][i % 9])
+}
+
+fn letter(i: usize) -> String {
+    char::from(b'A' + (i % 26) as u8).to_string()
+}
+
+pub fn render(app: &MicApp, compare: &Comparison, window: &Window, cx: &mut Context<MicApp>) -> Div {
+    let small = header::narrow(window);
+    let size = window.viewport_size();
+    let height = f32::from(size.height) - if small { 78.0 } else { 94.0 };
+    let across = if small { 2 } else if header::huge(window) { 4 } else { 3 };
+    let order = compare.order();
+    let rows = order.len().div_ceil(across);
+    let there = app.state.compare.take.is_some();
+    // Before there is a take, the cards only say which sounds will be there.
+    let card_height = if !there {
+        if small { 42.0 } else { 72.0 }
+    } else if small { 128.0 } else { (height * 0.46 / rows as f32).clamp(150.0, 250.0) };
+    let mut cards = div().flex().flex_col().flex_none().gap(px(if small { 8. } else { 12. }));
+    for (row, part) in order.chunks(across).enumerate() {
+        let mut line = div().flex().gap(px(if small { 8. } else { 12. })).h(px(card_height));
+        for (at, i) in part.iter().enumerate() {
+            line = line.child(card(app, compare, row * across + at, *i, small, cx));
+        }
+        // An empty place keeps the others as wide as those over them.
+        line = line.children((part.len()..across).map(|_| div().flex_1().p(px(if small { 8. } else { 11. }))));
+        cards = cards.child(line);
+    }
+    let hidden = compare.hidden.is_some();
+    let words = if hidden {
+        "The names are hidden and all are equally loud. Pick the one you like best."
+    } else {
+        "Talk once. Then switch between your sounds while the same words play."
+    };
+    let head = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(title("Compare sounds", if small { 24. } else { 32. }))
+                .child(note(words)),
+        )
+        .when(there && app.state.compare.recording.is_none(), |s| {
+            s.child(
+                button("compare-blind", None, if hidden { "Show the names" } else { "Hide the names" }, Look::Quiet, cx, |app, window, cx| {
+                    window.focus(&app.ground, cx);
+                    app.hide_names(cx)
+                })
+                .tooltip(tip(if hidden { "Tells you which sound is which." } else { "Mixes the sounds up without their names, so that only your ears choose." })),
+            )
+        })
+        .child(button("compare-close", Some("check"), "Done", Look::Lit(theme::cream()), cx, |app, window, cx| {
+            window.focus(&app.ground, cx);
+            app.close_compare(cx)
+        }));
+    panel()
+        .map(|s| if small { s.p_3().gap_3() } else { s.p_5().gap_4().h(px(height)) })
+        .min_h(px(if small { 0. } else { 560. }))
+        .child(head)
+        .child(stage(app, compare, small, cx).when(!small, |s| s.flex_1().min_h(px(170.))))
+        .child(options(app, compare, small, cx))
+        .child(cards)
+}
+
+/// Where the take is made, and where it plays.
+fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicApp>) -> Div {
+    let state = &app.state.compare;
+    let bed = div()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .bg(theme::well())
+        .map(|s| if small { s.p_3().gap_2() } else { s.p_4().gap_3() });
+    if let Some(secs) = state.recording {
+        let levels = app.history.borrow().latest(160);
+        return bed
+            .border_2()
+            .border_color(theme::red())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        button("take-stop", Some("square"), "Stop, and hear it", Look::Lit(theme::red()), cx, |app, window, cx| {
+                            window.focus(&app.ground, cx);
+                            app.send(Request::Take(false))
+                        })
+                        .min_h(px(40.))
+                        .text_size(px(16.)),
+                    )
+                    .child(lamp(true, theme::red(), 13.))
+                    .child(title("Talk now", 24.))
+                    .child(div().flex_1())
+                    .child(title(format!("{secs:.0} of {LONGEST:.0} seconds"), 19.)),
+            )
+            .child(div().flex_1().min_h(px(44.)).child(waveform(levels, None, theme::red(), vec![], vec![])))
+            .child(prompt(small));
+    }
+    if app.confirm == Some(Confirm::TakeInCall) {
+        let who = app.hearing().join(" and ");
+        return bed
+            .border_2()
+            .border_color(theme::amber())
+            .justify_center()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(icon("triangle-alert", 26., theme::amber()))
+                    .child(title(format!("{who} will hear you say this"), if small { 20. } else { 26. })),
+            )
+            .child(note("In a call? Mute yourself in that app first, not here. This app needs to hear you."))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(button("take-yes", Some("circle"), "Start", Look::Lit(theme::amber()), cx, |app, window, cx| {
+                        window.focus(&app.ground, cx);
+                        app.begin_take(cx)
+                    }))
+                    .child(button("take-no", None, "Not now", Look::Quiet, cx, |app, window, cx| {
+                        window.focus(&app.ground, cx);
+                        app.confirm = None;
+                        cx.notify();
+                    })),
+            );
+    }
+    let failed = state.failed.clone().map(|why| {
+        div().flex().flex_none().items_center().gap_2().child(icon("triangle-alert", 18., theme::amber())).child(div().min_w_0().child(why))
+    });
+    let why_not = if app.state.mic.is_none() {
+        Some("The mic is not connected")
+    } else {
+        app.muted().then_some("You are muted")
+    };
+    let Some(take) = &state.take else {
+        let record = match why_not {
+            Some(why) => blocked("take", "Start talking", why).into_any_element(),
+            None => button("take", Some("mic"), "Start talking", Look::Lit(theme::amber()), cx, |app, window, cx| {
+                window.focus(&app.ground, cx);
+                app.ask_take(cx)
+            })
+            .min_h(px(44.))
+            .px_5()
+            .text_size(px(17.))
+            .into_any_element(),
+        };
+        return bed
+            .justify_center()
+            .child(div().flex().flex_none().items_center().gap_4().child(record).child(div().min_w_0().child(why_not.unwrap_or("Ten seconds is enough. Say anything, or this:"))))
+            .child(prompt(small))
+            .children(failed)
+            .when(!small && why_not.is_none(), |s| {
+                let levels = app.history.borrow().latest(160);
+                s.child(div().flex_1().min_h(px(44.)).opacity(0.45).child(waveform(levels, None, theme::cream(), vec![], vec![])))
+            });
+    };
+    let ready = state.ready.get(&compare.now);
+    let place = compare.place();
+    let played = app.compare_played.map(|at| (at / take.secs.max(0.1)).clamp(0.0, 1.0));
+    let seen = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let (area, secs) = (seen.clone(), take.secs);
+    let picture = div()
+        .id("compare-wave")
+        .debug_selector(|| "compare-wave".into())
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .min_h(px(if small { 84. } else { 100. }))
+        .cursor_pointer()
+        .tooltip(tip("Click to hear it from there."))
+        .on_click(cx.listener(move |app, event: &gpui::ClickEvent, _, cx| {
+            let part = (event.position().x - area.get().left()) / area.get().size.width.max(px(1.));
+            app.send(Request::SeekCompare(f64::from(part.clamp(0.0, 1.0) * secs)));
+            app.change_compare(cx, |c| c.playing = true);
+        }))
+        .child(canvas(move |bounds, _, _| seen.set(bounds), |_, (), _, _| {}).absolute().inset_0())
+        .child(shape(Some(take.heard.shape.clone()), ready.map(|h| h.shape.clone()), colour(place), played, 4.0));
+    let on = compare.playing;
+    let side = if small { 48. } else { 64. };
+    let play = div()
+        .id("compare-play")
+        .debug_selector(|| "compare-play".into())
+        .role(Role::Button)
+        .aria_label(if on { "Pause" } else { "Play" })
+        .tab_index(0)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(side))
+        .rounded_full()
+        .cursor_pointer()
+        .bg(theme::amber())
+        .hover(|s| s.opacity(0.88))
+        .focus_visible(|s| s.border_2().border_color(theme::text()))
+        .tooltip(tip(if on { "Pause (Space)" } else { "Play (Space)" }))
+        .on_click(cx.listener(|app, _, window, cx| {
+            window.focus(&app.ground, cx);
+            app.change_compare(cx, |c| c.playing ^= true)
+        }))
+        .child(icon(if on { "pause" } else { "play" }, side * 0.42, theme::ink()));
+    let name = if compare.hidden.is_some() { format!("Sound {}", letter(place)) } else { compare.now.clone() };
+    let again = match why_not {
+        Some(why) => blocked("take", "Talk again", why),
+        None => button("take", Some("mic"), "Talk again", Look::Quiet, cx, |app, window, cx| {
+            window.focus(&app.ground, cx);
+            app.ask_take(cx)
+        })
+        .tooltip(tip("Makes a new take in place of this one.")),
+    };
+    let key = |colour: Hsla, words: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .whitespace_nowrap()
+            .text_size(px(13.))
+            .child(div().w(px(13.)).h(px(8.)).rounded_sm().bg(colour))
+            .child(words)
+    };
+    bed.child(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_4()
+            .child(title(name, if small { 20. } else { 26. }).flex_1().min_w_0().truncate())
+            .when(!small, |s| s.child(key(theme::text().opacity(0.34), "What you said")).child(key(colour(place), "What comes out")))
+            .child(again),
+    )
+    .child(div().flex().flex_1().min_h(px(if small { 84. } else { 100. })).items_center().gap_4().child(play).child(picture.h_full()))
+    .children(failed)
+}
+
+/// The words to read, large enough from a chair.
+fn prompt(small: bool) -> Div {
+    div()
+        .flex_none()
+        .max_w(px(1100.))
+        .child(div().text_size(px(if small { 17. } else { 22. })).line_height(px(if small { 24. } else { 32. })).child(SAY))
+        .child(note("Then type on your keyboard for a moment, to hear which sound hides the keys.").mt_1())
+}
+
+fn options(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicApp>) -> Div {
+    let through = [
+        (Through::Plain, "As it is".into()),
+        (Through::Call, "A call".into()),
+        (Through::Laptop, "A colleague's laptop".into()),
+        (Through::Phone, "A phone".into()),
+    ];
+    let there = app.state.compare.take.is_some();
+    div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap_3()
+        .when(!there, |s| s.opacity(0.5))
+        .when(!small, |s| s.child(div().child("Heard as")))
+        .child(
+            choices("compare-through", through, &compare.through, theme::cream(), cx, |app, to, cx| {
+                app.change_compare(cx, |c| c.through = to)
+            })
+            .id("compare-through")
+            .tooltip(tip(
+                "A call squeezes the sound to 32 kbit/s, where calls in a browser start. A laptop also has no low \
+                 notes, and a phone only the middle ones.",
+            )),
+        )
+        .child(
+            toggle("compare-equal", "Same loudness", compare.equal, on_rack(theme::live()), cx, |app, cx| {
+                app.change_compare(cx, |c| c.equal ^= true)
+            })
+            .tooltip(tip("The louder of two sounds seems the better one. On: all play equally loud. Off: as loud as callers get them.")),
+        )
+        .child(div().flex_1())
+        .when(!small && there, |s| {
+            let last = compare.sounds.len().min(9);
+            s.child(div().text_size(px(13.)).text_color(theme::dim()).child(format!("Keys: 1 to {last} switch, Space plays")))
+                .child(
+                    div()
+                        .id("compare-copy")
+                        .child(icon("info", 16., theme::dim()))
+                        .tooltip(tip(
+                            "The gate, compressor, Exciter and Big Bottom work inside the mic. Here a close copy of them plays, \
+                             so small differences from the real mic are possible.",
+                        )),
+                )
+        })
+}
+
+fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+    let (name, whole) = &compare.sounds[i];
+    let hidden = compare.hidden.is_some();
+    let state = &app.state.compare;
+    let heard = state.ready.get(name);
+    let chosen = *name == compare.now && state.take.is_some();
+    let in_use = app.whole() == *whole;
+    let there = state.take.is_some();
+    let ink = if chosen { theme::ink() } else { theme::text() };
+    let id = format!("hear-{}", place + 1);
+    let shown = if hidden { format!("Sound {}", letter(place)) } else { name.clone() };
+    let what = if name == UNSAVED { "Your settings as they are now".into() } else { sound_view::purpose(app, name) };
+    let number = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(24.))
+        .rounded_md()
+        .bg(colour(place))
+        .text_color(theme::ink())
+        .font_weight(FontWeight::SEMIBOLD)
+        .child((place + 1).to_string());
+    let head = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .child(number)
+        .child(title(shown.clone(), if small { 18. } else { 21. }).flex_1().min_w_0().truncate())
+        .when(in_use && !there, |s| s.child(icon("check", 15., ink)).child("In use"))
+        .when(!hidden && !small, |s| s.child(sound_view::steps_of(whole, ink)));
+    let picture = div()
+        .flex_1()
+        .min_h(px(30.))
+        .rounded_sm()
+        .bg(theme::well())
+        .p(px(5.))
+        .child(match (&state.take, heard) {
+            (Some(take), Some(heard)) => {
+                shape(Some(take.heard.shape.clone()), Some(heard.shape.clone()), colour(place), None, 3.0).into_any_element()
+            }
+            (take, _) => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme::dim())
+                .text_size(px(13.))
+                .when(take.is_some(), |s| s.child("Working it out"))
+                .into_any_element(),
+        });
+    let foot = div().flex().flex_none().items_center().gap_3().h(px(30.)).child(
+        div().flex().flex_1().min_w_0().items_center().gap_3().text_size(px(13.)).children(heard.filter(|_| !hidden).map(|h| facts(h, small))),
+    );
+    let pick = name.clone();
+    let foot = if in_use && !hidden {
+        foot.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(14.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(icon("check", 15., ink))
+                .child("In use"),
+        )
+    } else if chosen {
+        let words = if hidden { "This one" } else { "Use this" };
+        foot.child(
+            button("use-compared", None, words, Look::InkChosen, cx, move |app, window, cx| {
+                cx.stop_propagation();
+                window.focus(&app.ground, cx);
+                app.use_compared(&pick, cx)
+            })
+            .tooltip(tip("From now on apps hear you with this sound.")),
+        )
+    } else {
+        foot
+    };
+    let selector = id.clone();
+    div()
+        .id(SharedString::from(id))
+        .debug_selector(move || selector)
+        .role(Role::RadioButton)
+        .aria_label(shown)
+        .aria_toggled(if chosen { Toggled::True } else { Toggled::False })
+        .tab_index(0)
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .gap(px(if small { 5. } else { 7. }))
+        .p(px(if small { 8. } else { 11. }))
+        .rounded_md()
+        .cursor_pointer()
+        .text_color(ink)
+        .bg(if chosen { theme::cream() } else { theme::raised().opacity(0.6) })
+        .when(!chosen, |s| s.hover(|s| s.bg(theme::raised())))
+        .focus_visible(|s| s.border_2().border_color(theme::amber()))
+        .on_click(cx.listener(move |app, _, window, cx| {
+            window.focus(&app.ground, cx);
+            app.hear_place(place, cx)
+        }))
+        .child(head)
+        .when(!small && !hidden, |s| s.child(div().flex_none().text_size(px(14.)).line_height(px(18.)).truncate().opacity(0.88).child(what)))
+        .when(there, |s| s.child(picture).child(foot))
+}
+
+/// What the ear should notice, in numbers.
+fn facts(heard: &Heard, small: bool) -> Stateful<Div> {
+    let cuts = heard.lost > CUTS;
+    let one = |name: &'static str, db: f32| div().whitespace_nowrap().child(format!("{name} {db:.0} dB"));
+    let words = if cuts {
+        format!("{:.0}% of your words are turned down so far that they drop out.", heard.lost * 100.0)
+    } else {
+        "How loud your voice is, and what is left of the room and the keys between your words. Lower is quieter.".into()
+    };
+    div()
+        .id("facts")
+        .flex()
+        .items_center()
+        .gap_3()
+        .min_w_0()
+        .tooltip(tip(words))
+        .when(!cuts || !small, |s| s.child(one("Voice", heard.lufs)))
+        .when(!cuts || !small, |s| s.child(one("Room", heard.room)))
+        .when(cuts, |s| {
+            s.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(6.))
+                    .rounded_sm()
+                    .bg(theme::well())
+                    .text_color(theme::amber())
+                    .whitespace_nowrap()
+                    .child(icon("triangle-alert", 13., theme::amber()))
+                    .child("Cuts words"),
+            )
+        })
+}
+
+/// The take in grey, and what comes out of it in colour, both from [`xdm100_core::compare::BOTTOM`] to 0 dB.
+fn shape(said: Option<Vec<u8>>, out: Option<Vec<u8>>, colour: Hsla, played: Option<f32>, step: f32) -> impl IntoElement {
+    canvas(|_, _, _| (), move |area, (), window, _| {
+        let count = (f32::from(area.size.width) / step) as usize;
+        let mut bars = |levels: &[u8], colour: Hsla, dim: f32| {
+            for i in 0..count {
+                let from = i * levels.len() / count;
+                let to = ((i + 1) * levels.len() / count).max(from + 1).min(levels.len());
+                let level = levels.get(from..to).and_then(|part| part.iter().max()).map_or(0.0, |top| f32::from(*top) / 255.0);
+                let height = (area.size.height * level).max(px(1.5));
+                let past = played.is_none_or(|p| (i as f32) < p * count as f32);
+                let bar = Bounds::new(
+                    point(area.left() + px(i as f32 * step), area.center().y - height / 2.),
+                    gpui::size(px(step * 0.66), height),
+                );
+                window.paint_quad(gpui::fill(bar, if past { colour } else { colour.opacity(dim) }).corner_radii(px(step * 0.3)));
+            }
+        };
+        if let Some(said) = &said {
+            bars(said, theme::text().opacity(0.26), 1.0);
+        }
+        if let Some(out) = &out {
+            bars(out, colour, 0.55);
+        }
+        if let Some(played) = played {
+            let head = Bounds::new(point(area.left() + area.size.width * played, area.top()), gpui::size(px(2.), area.size.height));
+            window.paint_quad(gpui::fill(head, theme::text()));
+        }
+    })
+    .size_full()
+}

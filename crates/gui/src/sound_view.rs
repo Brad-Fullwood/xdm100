@@ -3,7 +3,7 @@
 use crate::{
     app::{Confirm, InputField, MicApp},
     controls::{Look, blocked, button, choices, format as shown, icon, menu, note, on_rack, panel, tip, title, toggle},
-    editors,
+    compare_view, editors,
     header,
     hero::{self, Layer},
     history,
@@ -244,6 +244,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let wide = f32::from(size.width) > 1700.0;
     let below = voice_below(window);
     let tune = app.state.tune.as_ref().filter(|_| xdm);
+    if let Some(comparing) = app.comparing.as_ref().filter(|_| xdm && !setting_up(app)) {
+        return compare_view::render(app, comparing, window, cx);
+    }
     let editor = match tune {
         Some(tune) => tune_view::render(app, tune, small, wide, cx),
         None => editors::render(app, window, cx),
@@ -553,6 +556,7 @@ fn compare(app: &MicApp, small: bool, tight: bool, cx: &mut Context<MicApp>) -> 
     let names = app.sound_names();
     let items = std::iter::once(("Plain mic".into(), against.is_none()))
         .chain(names.iter().map(|n| (n.clone().into(), against.as_ref() == Some(n))))
+        .chain(std::iter::once(("Talk once, hear them all".into(), false)))
         .collect();
     // What is chosen here is what goes out, so it says to whom.
     let to = match app.hearing().as_slice() {
@@ -581,6 +585,9 @@ fn compare(app: &MicApp, small: bool, tight: bool, cx: &mut Context<MicApp>) -> 
             .tooltip(tip("Compare. Everyone in a call hears the one that is lit, so switch back when you are done.")),
         )
         .child(menu(app, "against", if small || tight { "Compare" } else { "Compare with" }, items, cx, move |app, i, cx| {
+            if i > names.len() {
+                return app.open_compare(cx);
+            }
             app.compare_with(i.checked_sub(1).and_then(|i| names.get(i)).cloned(), cx)
         }))
 }
@@ -760,8 +767,17 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
         .gap_3()
         .child(
             div().flex().flex_none().items_center().justify_between().child(title("Sounds", 23.)).when(app.naming.is_none(), |s| {
-                s.child(
-                    button("save-preset", Some("plus"), "Save as new", Look::Quiet, cx, |app, window, cx| {
+                s.child(div().flex_1()).when(xdm, |s| {
+                    s.child(
+                        button("compare-sounds", Some("headphones"), "Compare", Look::Lit(theme::amber()), cx, |app, window, cx| {
+                            window.focus(&app.ground, cx);
+                            app.open_compare(cx)
+                        })
+                        .tooltip(tip("Talk once, and hear the same words through every sound.")),
+                    )
+                })
+                .child(
+                    button("save-preset", Some("plus"), "Save new", Look::Quiet, cx, |app, window, cx| {
                         app.naming = Some(String::new());
                         app.type_into(InputField::PresetName, window, cx);
                     })
@@ -899,7 +915,7 @@ fn about_sound(whole: &crate::app::Whole, own_studio: bool) -> String {
 }
 
 /// Which steps a sound has on, as lamps in the order of the chain.
-fn steps_of(whole: &crate::app::Whole, ink: Hsla) -> Stateful<Div> {
+pub fn steps_of(whole: &crate::app::Whole, ink: Hsla) -> Stateful<Div> {
     let studio = &whole.studio;
     let on = |step: Step| match step {
         Step::Clean => studio.on && studio.clean.on,

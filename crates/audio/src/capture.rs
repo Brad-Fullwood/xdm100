@@ -44,6 +44,7 @@ impl Capture {
             .spawn({
                 let (name, target, ended) = (name.to_owned(), target.to_owned(), ended.clone());
                 move || {
+                    crate::priority::early();
                     let result = listen(&name, &target, channels, hear, stopped, &ready, &ended);
                     if let Err(e) = result {
                         let _ = ready.send(Err(e));

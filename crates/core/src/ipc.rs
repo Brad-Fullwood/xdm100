@@ -1,6 +1,7 @@
 //! Messages between the service and its clients: one JSON object per line on a Unix socket.
 use crate::{
     calls::{Call, CallSettings, PastCall},
+    compare::{CompareState, Comparing},
     mixer::{ActiveActions, Mix, Mixer, PadStatus, Pads, Tracks, Virtual},
     protocol::Firmware,
     recording::{ExportFormat, ExportPreset, RecorderState, RecordingEntry},
@@ -68,6 +69,14 @@ pub enum Request {
     Taste(Option<Taste>),
     /// Move to this many seconds into the part.
     SeekTaste(f64),
+    /// Start or end a take of the untouched voice, to hear it through several sounds. The modules
+    /// inside the mic are off while it is made.
+    Take(bool),
+    /// Play the take over and over through these sounds, change what is heard, or stop. It ends by
+    /// itself when no client has meters on.
+    Compare(Option<Comparing>),
+    /// Move to this many seconds into the take.
+    SeekCompare(f64),
     /// Move the recording being played to this many seconds from its start.
     SeekRecording(f64),
     RenameRecording {
@@ -160,6 +169,8 @@ pub struct Meters {
     pub studio: StudioMeters,
     /// Seconds into the part that [`Request::Taste`] plays.
     pub taste: Option<f32>,
+    /// Seconds into the take that [`Request::Compare`] plays.
+    pub compare: Option<f32>,
     /// How far the mic check has played its words, from 0 to 1.
     pub check: Option<f32>,
 }
@@ -254,6 +265,7 @@ pub struct State {
     pub studio: Studio,
     /// `None` while the mic is not being set up.
     pub tune: Option<Tune>,
+    pub compare: CompareState,
     pub calls: CallSettings,
     pub words_settings: WordsSettings,
     pub words: WordsState,

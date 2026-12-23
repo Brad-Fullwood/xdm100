@@ -16,10 +16,19 @@ struct Before {
     gain_db: Option<f32>,
 }
 
+/// What the plain mic is listened to for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum For {
+    Tune,
+    /// A take to compare sounds with.
+    Take,
+}
+
 #[derive(Default)]
 pub struct Setup {
     before: Option<Before>,
-    listening: bool,
+    /// The modules inside the mic are off while this is set.
+    pub listening: Option<For>,
     /// A set-up that was stopped can still send its result.
     turn: u64,
 }
@@ -42,7 +51,7 @@ impl Service {
         match step {
             TuneStep::Start => self.start_tune(),
             TuneStep::Close => {
-                if self.setup.listening {
+                if self.setup.listening == Some(For::Tune) {
                     self.stop_tune(None);
                 }
                 self.setup.before = None;
@@ -65,54 +74,66 @@ impl Service {
     }
 
     fn start_tune(&mut self) {
-        if self.setup.listening {
-            return;
+        match self.listen_plain(For::Tune) {
+            Ok(false) => {}
+            Ok(true) => {
+                if let Some(audio) = &self.audio {
+                    audio.tune(true);
+                }
+                self.state.tune = Some(Tune::Quiet { left: 3.0 });
+            }
+            Err(problem) => self.state.tune = Some(Tune::Failed(problem.into())),
         }
-        let problem = match (&self.state.mic, &self.audio) {
-            (None, _) => Some("Connect the XDM-100 first."),
-            (Some(mic), _) if mic.muted => Some("The mic is muted. Unmute it and start again."),
-            (_, None) => Some("The audio engine is not running."),
-            _ => None,
-        };
-        if let Some(problem) = problem {
-            self.state.tune = Some(Tune::Failed(problem.into()));
-            return;
+    }
+
+    /// Switch the modules in the mic off to hear the voice as the capsule does. This is not saved, so
+    /// a restart brings the settings back. False when it listens already.
+    pub(super) fn listen_plain(&mut self, what: For) -> Result<bool, &'static str> {
+        if self.setup.listening.is_some() {
+            return Ok(false);
+        }
+        match (&self.state.mic, &self.audio) {
+            (None, _) => return Err("Connect the XDM-100 first."),
+            (Some(mic), _) if mic.muted => return Err("The mic is muted. Unmute it and start again."),
+            (_, None) => return Err("The audio engine is not running."),
+            _ => {}
         }
         let settings = self.state.settings.clone();
         self.setup.before = Some(Before { settings, studio: self.state.studio.clone(), gain_db: None });
-        self.setup.listening = true;
-        self.setup.turn += 1;
-        // The voice is judged as the capsule hears it. This is not saved, so a restart brings the
-        // settings back.
+        self.setup.listening = Some(what);
         let mut plain = self.state.settings.clone();
         plain.sound.enabled.clear();
         plain.sound.high_pass = Sound::default().high_pass;
         let old = std::mem::replace(&mut self.state.settings, plain);
         self.apply(Some(&old));
-        if let Some(audio) = &self.audio {
-            audio.tune(true);
+        Ok(true)
+    }
+
+    /// Put the settings from before the listening back.
+    pub(super) fn listen_as_before(&mut self) {
+        self.setup.listening = None;
+        self.setup.turn += 1;
+        if let Some(before) = self.setup.before.take() {
+            let old = std::mem::replace(&mut self.state.settings, before.settings);
+            self.apply(Some(&old));
         }
-        self.state.tune = Some(Tune::Quiet { left: 3.0 });
     }
 
     /// End the listening and put the settings from before back.
     /// A call swaps the sound, and must find the real one and not the plain one used to listen.
     pub(super) fn tune_gives_way(&mut self, why: &str) {
-        if self.setup.listening {
-            self.stop_tune(Some(why.into()));
+        match self.setup.listening {
+            Some(For::Tune) => self.stop_tune(Some(why.into())),
+            Some(For::Take) => self.stop_take(Some(why.into())),
+            None => {}
         }
     }
 
     fn stop_tune(&mut self, failed: Option<String>) {
-        self.setup.listening = false;
-        self.setup.turn += 1;
         if let Some(audio) = &self.audio {
             audio.tune(false);
         }
-        if let Some(before) = self.setup.before.take() {
-            let old = std::mem::replace(&mut self.state.settings, before.settings);
-            self.apply(Some(&old));
-        }
+        self.listen_as_before();
         self.state.tune = failed.map(Tune::Failed);
     }
 
@@ -131,7 +152,7 @@ impl Service {
 
     /// Follow the listening. True when clients should hear about a change.
     pub(super) fn follow_tune(&mut self, watched: bool) -> bool {
-        if !self.setup.listening {
+        if self.setup.listening != Some(For::Tune) {
             return false;
         }
         while let Ok(tuned) = self.tuned_rx.try_recv() {
@@ -168,7 +189,7 @@ impl Service {
             Ok(result) => result,
             Err(why) => return self.stop_tune(Some(why)),
         };
-        self.setup.listening = false;
+        self.setup.listening = None;
         let Some(before) = &mut self.setup.before else { return };
         before.gain_db = Some(gain_db);
         let settings = Settings { sound: advice.sound, ..before.settings.clone() };

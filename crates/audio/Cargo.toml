@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 hound = "3.5"
+libc = "0.2"
 midir = "0.10"
 nnnoiseless = { version = "0.5.2", default-features = false }
 # Builds its own libopus 1.6.1, so that the release needs no Opus package.

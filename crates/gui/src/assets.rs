@@ -14,7 +14,7 @@ icons![
     "audio-lines", "check", "circle", "cpu", "download", "flag", "folder-open", "gamepad-2",
     "globe", "headphones", "keyboard-music", "layout-grid", "link", "message-circle", "mic",
     "mic-off", "monitor", "music", "pause", "pencil", "phone", "play", "plus", "power", "radio",
-    "refresh-cw", "repeat", "sliders-vertical", "speaker", "square", "trash-2", "triangle-alert",
+    "refresh-cw", "repeat", "sliders-vertical", "speaker", "square", "trash-2", "triangle-alert", "info",
     "unlink", "upload", "volume-2", "volume-x", "wand", "x", "keyboard", "users", "sparkles", "scissors",
     "search", "copy", "file-text", "clock", "audio-waveform", "undo-2", "redo-2", "captions",
     "chevron-down", "settings",

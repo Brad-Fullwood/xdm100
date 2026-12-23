@@ -1,6 +1,6 @@
 //! The window's state, and how it reacts to the service, the mouse and the keyboard.
 use crate::{
-    calls_view,
+    calls_view, compare_view::Comparison,
     controls::{Control, Grab},
     dictation_view, firmware_view, header,
     hero::{self, Shared},
@@ -184,6 +184,8 @@ pub enum Confirm {
     ForgetSound(String),
     /// The voice set-up, while an app hears it.
     TuneInCall,
+    /// The take for comparing sounds, while an app hears it.
+    TakeInCall,
     /// Stop taking notes and throw them away.
     DropNotes,
     Install,
@@ -302,12 +304,17 @@ pub struct MicApp {
     pub(crate) naming: Option<String>,
     /// A sound that gets another name, and what is typed so far.
     pub(crate) renaming_sound: Option<(String, String)>,
+    pub(crate) comparing: Option<Comparison>,
+    /// Seconds into the take that are heard now.
+    pub(crate) compare_played: Option<f32>,
     /// The sound from before the set-up, to compare the new one with.
     pub(crate) before_tune: Option<Whole>,
     active_input: Option<InputField>,
     /// The whole text of that field is marked, and the next key replaces it.
     all_marked: bool,
     input_focus: FocusHandle,
+    /// Has the keyboard while no button and no field has it, so that keys reach the page.
+    pub(crate) ground: FocusHandle,
     pub(crate) problem: Option<String>,
     pub(crate) grab: Option<Grab>,
     /// The control the mouse wheel turns.
@@ -430,9 +437,12 @@ impl MicApp {
             naming: None,
             renaming_sound: None,
             before_tune: None,
+            comparing: None,
+            compare_played: None,
             active_input: None,
             all_marked: false,
             input_focus: cx.focus_handle(),
+            ground: cx.focus_handle(),
             problem,
             grab: None,
             wheel: None,
@@ -510,6 +520,7 @@ impl MicApp {
                 }
                 self.state = state;
                 self.find_base();
+                self.follow_compare(cx);
                 self.hear_position(cx);
             }
             Update::Service(Event::Meters(meters)) => {
@@ -533,6 +544,7 @@ impl MicApp {
                 }
                 self.hear_taste(meters.taste);
                 self.check_played = meters.check;
+                self.compare_played = meters.compare;
                 self.studio_meters = meters.studio;
                 update_all(&mut self.channel_meters, meters.channels);
                 update_all(&mut self.mix_meters, meters.mixes);
@@ -779,10 +791,16 @@ impl MicApp {
     }
 
     pub(crate) fn use_sound(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some(whole) = self.saved(name) else { return };
+        if let Some(whole) = self.saved(name) {
+            self.use_whole(whole, Some(name.to_owned()), cx);
+        }
+    }
+
+    /// Without a name it is a sound that is not saved.
+    pub(crate) fn use_whole(&mut self, whole: Whole, name: Option<String>, cx: &mut Context<Self>) {
         self.changed_at = None;
         self.remember(cx);
-        self.base = Some(name.to_owned());
+        self.base = name.or(self.base.take());
         self.put(whole, cx);
     }
 
@@ -909,6 +927,9 @@ impl MicApp {
     pub fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.lab.playing && page != Page::Voice {
             self.play_taste(false, cx);
+        }
+        if page != Page::Mic {
+            self.close_compare(cx);
         }
         self.page = page;
         self.watch_sound();
@@ -1547,6 +1568,12 @@ impl Render for MicApp {
             .on_action(cx.listener(|app, _: &FlipMute, _, _| {
                 if let Some(mic) = &app.state.mic {
                     app.send(Request::Mute(!mic.muted));
+                }
+            }))
+            .track_focus(&self.ground)
+            .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                if app.compare_key(event, window, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .on_action(cx.listener(|app, to: &GoTo, _, cx| {

@@ -142,7 +142,7 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
         );
     let row = div().flex().flex_none().items_center().gap_5();
     let page = div().flex().flex_col().map(|s| if small { s.gap(px(6.)) } else { s.gap_3() });
-    let screen = screen(app, on, small, wide, crate::header::tight(window), cx);
+    let screen = screen(app, on, small, crate::header::tight(window), cx);
     if small {
         return page.child(row.child(dials).child(chosen)).child(screen.flex_none().h(px(140.)));
     }
@@ -164,7 +164,7 @@ pub fn switch(studio: &mut Studio, change: impl FnOnce(&mut Studio)) {
     change(studio);
 }
 
-fn screen(app: &MicApp, on: bool, small: bool, wide: bool, tight: bool, cx: &mut Context<MicApp>) -> Div {
+fn screen(app: &MicApp, on: bool, small: bool, tight: bool, cx: &mut Context<MicApp>) -> Div {
     let bands = app.studio.eq.bands;
     let (before, after) = (app.studio_meters.before.clone(), app.studio_meters.after.clone());
     let (selected, tube) = (app.band, app.tube.clone());

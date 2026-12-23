@@ -1,4 +1,5 @@
 //! One daemon owns the XDM-100 HID interface, PipeWire virtual mixer, SMART Pads and recorder.
+mod compare;
 mod tune;
 
 use crate::calls::{self, Before, Do, Muted, News};
@@ -91,6 +92,7 @@ struct Service {
     /// A client shows the spectrum.
     watching: bool,
     setup: tune::Setup,
+    compare: compare::Compare,
     tuned_tx: Sender<tune::Tuned>,
     tuned_rx: Receiver<tune::Tuned>,
     calls: Option<(Sender<Do>, Receiver<News>)>,
@@ -201,6 +203,7 @@ pub fn run() -> Result<()> {
         apps_wanted,
         watching: false,
         setup: tune::Setup::default(),
+        compare: compare::Compare::default(),
         tuned_tx,
         tuned_rx,
         calls: calls_thread,
@@ -235,10 +238,13 @@ pub fn run() -> Result<()> {
                 if audio.snapshot().tasting {
                     audio.taste(None);
                 }
+                if audio.snapshot().comparing {
+                    audio.compare(None);
+                }
             }
         }
         // The window that asked for the voice set-up shows the meters too.
-        if service.follow_tune(metering) {
+        if service.follow_tune(metering) | service.follow_compare(metering) {
             service.broadcast(&Event::State(service.state.clone()), |_| true);
         }
         let watching = service.peers.iter().any(|p| p.spectrum);
@@ -796,6 +802,17 @@ impl Service {
             Request::SeekTaste(seconds) => {
                 if let Some(audio) = &self.audio {
                     audio.seek_taste(seconds);
+                }
+                return;
+            }
+            Request::Take(on) => self.take(on),
+            Request::Compare(wanted) => {
+                self.compare_with(wanted);
+                return;
+            }
+            Request::SeekCompare(seconds) => {
+                if let Some(audio) = &self.audio {
+                    audio.seek_compare(seconds);
                 }
                 return;
             }

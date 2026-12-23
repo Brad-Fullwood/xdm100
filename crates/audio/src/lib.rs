@@ -2,6 +2,7 @@
 pub mod capture;
 pub mod call_codec;
 pub mod check;
+pub mod compare;
 pub mod dsp;
 pub mod engine;
 pub mod export;
@@ -9,6 +10,7 @@ pub mod filter;
 pub mod pads;
 pub mod pipewire_backend;
 pub mod pitch;
+pub mod priority;
 pub mod programs;
 pub mod recorder;
 mod ring;

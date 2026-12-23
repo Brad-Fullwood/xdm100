@@ -3,6 +3,7 @@ mod app;
 mod assets;
 mod calls_view;
 mod chart;
+mod compare_view;
 mod controls;
 mod dictation_view;
 mod editors;

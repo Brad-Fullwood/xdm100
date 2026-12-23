@@ -2,7 +2,7 @@
 //! sinks and sources ONLY while the mixer is enabled, leaving the raw XDM-100 untouched.
 //! With the mixer off, the mic captures and the Monitor playback stream open only while something
 //! needs them, and close after `DEMAND_HOLD` of quiet.
-use crate::{check::MicCheck, dsp::SAMPLE_RATE, engine::MixEngine, filter::{FilterSound, Introductions, LINK_GROUP, Linked, PULSE_STARTED, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring, study::Part, taste::Taster, tune::{Heard, Listener}};
+use crate::{check::MicCheck, compare::{Player, Playing, TakeRecorder}, dsp::SAMPLE_RATE, engine::MixEngine, filter::{FilterSound, Introductions, LINK_GROUP, Linked, PULSE_STARTED, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring, study::Part, taste::Taster, tune::{Heard, Listener}};
 use anyhow::{Context, Result};
 use pipewire::{
     self as pw,
@@ -56,6 +56,11 @@ pub struct AudioSnapshot {
     pub check: Option<CheckState>,
     /// A part of a recording is played over and over.
     pub tasting: bool,
+    /// Seconds of the take that is being made.
+    pub take: Option<f32>,
+    /// The take, when it has ended.
+    pub taken: Option<Arc<[f32]>>,
+    pub comparing: bool,
     /// Where the voice set-up is while it listens.
     pub tune: Option<Tune>,
     /// What it heard, when it has finished.
@@ -94,6 +99,10 @@ enum EngineCmd {
     MicCheckAsCall(bool),
     Tune(bool),
     Taste(Option<Taste>),
+    /// Make a take, or end it.
+    Take(bool),
+    Compare(Option<Playing>),
+    SeekCompare(f64),
     /// What there is to play.
     TastePart(Option<Part>),
     SeekTaste(f64),
@@ -118,6 +127,7 @@ impl AudioHandle {
         let thread = thread::Builder::new()
             .name("xdm100-pipewire".into())
             .spawn(move || {
+                crate::priority::first();
                 if let Err(e) = run_pipewire_loop(rx, snap_bg.clone(), mixer, pads, studio, for_engine) {
                     let mut s = snap_bg.lock().unwrap();
                     s.running = false;
@@ -143,6 +153,18 @@ impl AudioHandle {
     /// What went wrong since the last call.
     pub fn take_error(&self) -> Option<String> {
         self.snapshot.lock().unwrap().error.take()
+    }
+
+    pub fn take(&self, on: bool) {
+        let _ = self.tx.send(EngineCmd::Take(on));
+    }
+
+    pub fn compare(&self, playing: Option<Playing>) {
+        let _ = self.tx.send(EngineCmd::Compare(playing));
+    }
+
+    pub fn seek_compare(&self, seconds: f64) {
+        let _ = self.tx.send(EngineCmd::SeekCompare(seconds));
     }
 
     pub fn taste(&self, taste: Option<Taste>) {
@@ -917,6 +939,25 @@ fn run_pipewire_loop(
                     }
                 }
                 EngineCmd::Tune(on) => st.engine.tune = on.then(Listener::default),
+                EngineCmd::Take(true) => {
+                    snapshot.lock().unwrap().taken = None;
+                    st.engine.take = Some(TakeRecorder::default());
+                }
+                EngineCmd::Take(false) => {
+                    if let Some(take) = &mut st.engine.take {
+                        take.end();
+                    }
+                }
+                EngineCmd::Compare(None) => st.engine.player = None,
+                EngineCmd::Compare(Some(playing)) => match &mut st.engine.player {
+                    Some(player) => player.set(playing),
+                    none => *none = Some(Player::new(playing)),
+                },
+                EngineCmd::SeekCompare(seconds) => {
+                    if let Some(player) = &mut st.engine.player {
+                        player.seek(seconds);
+                    }
+                }
                 EngineCmd::Taste(None) => st.engine.taste = None,
                 EngineCmd::Taste(Some(taste)) => {
                     let part = st.taste_part.clone();
@@ -971,6 +1012,8 @@ fn run_pipewire_loop(
             snap.recorder = st.engine.recorder.state();
             snap.check = st.engine.check.as_ref().map(MicCheck::state);
             snap.tasting = st.engine.taste.is_some();
+            snap.comparing = st.engine.player.is_some();
+            snap.take = st.engine.take.as_ref().map(TakeRecorder::seconds);
             snap.tune = st.engine.tune.as_ref().map(Listener::state);
             if err.is_some() {
                 snap.error = err;
@@ -990,10 +1033,10 @@ fn run_pipewire_loop(
             let now = Instant::now();
             let sound = FilterSound { studio: st.engine.studio.clone(), voice: st.engine.voice() };
             let engine = &st.engine;
-            let checks = engine.check.is_some() || engine.tune.is_some();
+            let checks = engine.check.is_some() || engine.tune.is_some() || engine.take.is_some();
             let pads = !engine.mixer.enabled && engine.pads.is_busy();
             let records = !engine.mixer.enabled && engine.recorder.is_recording();
-            let plays = engine.recorder.is_auditioning() || engine.taste.is_some();
+            let plays = engine.recorder.is_auditioning() || engine.taste.is_some() || engine.player.is_some();
             let mut changed = st.mics.update(checks || pads || records, DEMAND_HOLD, now);
             changed |= st.speakers.update(checks || pads || plays, DEMAND_HOLD, now);
             changed |= st.filter_wanted.update(sound.is_active(), FILTER_HOLD, now);
@@ -1040,6 +1083,12 @@ fn run_pipewire_loop(
                 snap.recorder = st.engine.recorder.state();
                 snap.check = st.engine.check.as_ref().map(MicCheck::state);
                 snap.tune = st.engine.tune.as_ref().map(Listener::state);
+                snap.take = st.engine.take.as_ref().map(TakeRecorder::seconds);
+                if let Some(sound) = st.engine.take.as_mut().and_then(TakeRecorder::finished) {
+                    snap.taken = Some(sound.into());
+                    snap.take = None;
+                    st.engine.take = None;
+                }
                 if let Some(heard) = st.engine.tune.as_mut().and_then(Listener::finished) {
                     snap.heard = Some(Arc::new(heard));
                     st.engine.tune = None;

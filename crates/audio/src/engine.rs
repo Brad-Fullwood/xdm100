@@ -6,6 +6,7 @@ use crate::{
     pads::PadEngine,
     recorder::Recorder,
     studio::StudioChain,
+    compare::{Player, TakeRecorder},
     taste::Taster,
     voice_fx::VoiceFxProcessor,
 };
@@ -37,6 +38,8 @@ pub struct MixEngine {
     pub check: Option<MicCheck>,
     /// Set while a part of a recording is played over and over.
     pub taste: Option<Taster>,
+    pub take: Option<TakeRecorder>,
+    pub player: Option<Player>,
     /// Set while the voice set-up listens.
     pub tune: Option<Listener>,
     dsp: HashMap<Source, ChannelDsp>,
@@ -61,6 +64,8 @@ impl MixEngine {
             recorder: Recorder::new(),
             check: None,
             taste: None,
+            take: None,
+            player: None,
             tune: None,
             dsp: HashMap::new(),
             voice_fx: HashMap::new(),
@@ -168,6 +173,9 @@ impl MixEngine {
                 }
                 let mut mono: Vec<f32> = buf.iter().map(|f| (f[0] + f[1]) / 2.0).collect();
                 self.recorder.push_voice(&mono);
+                if let Some(take) = &mut self.take {
+                    take.hear(&mono);
+                }
                 self.chain.process(&mut mono, &self.studio);
                 for (to, s) in buf.iter_mut().zip(mono) {
                     *to = [s; 2];
@@ -286,6 +294,10 @@ impl MixEngine {
                 if let Some(taste) = &mut self.taste {
                     taste.play(&mut bus);
                     meters.taste = Some(taste.position());
+                }
+                if let Some(player) = &mut self.player {
+                    player.play(&mut bus);
+                    meters.compare = Some(player.position());
                 }
                 if let Some(check) = &mut self.check {
                     check.play(&mut bus, &self.studio, &effective_voice);

@@ -25,7 +25,7 @@ const SLOT: usize = RATE / 20;
 /// A shorter gap is part of a word or between two words.
 const PAUSE: usize = RATE / 4 / SLOT;
 /// Both sounds are played this loud, in LUFS.
-const PLAY: f64 = -19.0;
+pub(crate) const PLAY: f64 = -19.0;
 
 /// A part of a recording to play over and over, and how much louder it gets as recorded and with the
 /// studio sound.
@@ -194,7 +194,7 @@ fn portrait(sound: &[f32]) -> (Portrait, Option<Studio>) {
 }
 
 /// The sound as the chain gives it when it has been running for a while, without its delay.
-fn through(sound: &[f32], studio: &Studio) -> Vec<f32> {
+pub(crate) fn through(sound: &[f32], studio: &Studio) -> Vec<f32> {
     let mut chain = StudioChain::default();
     // Steady level and the noise remover first get used to the voice.
     chain.process(&mut sound.to_vec(), studio);
@@ -205,7 +205,7 @@ fn through(sound: &[f32], studio: &Studio) -> Vec<f32> {
     out
 }
 
-fn lufs(sound: &[f32]) -> f64 {
+pub(crate) fn lufs(sound: &[f32]) -> f64 {
     let mut loudness = Loudness::new(RATE as u32);
     sound.chunks(RATE).for_each(|part| loudness.add(&part.iter().map(|s| [*s; 2]).collect::<Vec<_>>()));
     loudness.lufs()

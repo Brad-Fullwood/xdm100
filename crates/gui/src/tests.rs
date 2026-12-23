@@ -18,6 +18,7 @@ use std::{
 };
 use xdm100_core::{
     calls::{Call, CallSettings, PastCall, Talk},
+    compare::{CompareState, Comparing, Heard, Take},
     ipc::{AppStream, CheckPhase, CheckState, Event, Hears, Listener, MicState, Request, State},
     mixer::{Mix, Mixer, MixerAction, PadAction, Send, Source, Virtual},
     protocol::{Effect, Firmware},
@@ -145,6 +146,16 @@ fn every_page_draws_at_every_size(cx: &mut TestAppContext) {
         for step in Step::ALL {
             show(&app, cx, step);
         }
+        app.update(cx, |app, cx| {
+            app.open_page(Page::Mic, cx);
+            app.open_compare(cx);
+        });
+        for compare in [CompareState::default(), CompareState { recording: Some(3.0), ..CompareState::default() }, a_take("Clean")] {
+            with_compare(&app, cx, compare);
+            let done = centre(cx, "compare-close");
+            assert!(done.x < px(width), "compare-close is off the edge at {width}");
+        }
+        app.update(cx, |app, cx| app.close_compare(cx));
         for page in Page::ALL {
             app.update(cx, |app, cx| app.open_page(page, cx));
             cx.run_until_parked();
@@ -510,6 +521,106 @@ fn the_voice_set_up_listens_reports_and_goes_back(cx: &mut TestAppContext) {
     show(cx, Some(Tune::Failed("No voice heard.".into())));
     click(cx, "tune-again");
     assert_eq!(steps(&sent), [TuneStep::Start]);
+}
+
+/// The last thing that was asked of the player.
+fn last_comparing(sent: &Sent) -> Option<Comparing> {
+    let asked = sent.service.try_iter().filter_map(|r| if let Request::Compare(wanted) = r { Some(wanted) } else { None });
+    asked.last().expect("a Compare request")
+}
+
+fn with_compare(app: &Entity<MicApp>, cx: &mut VisualTestContext, compare: CompareState) {
+    app.update(cx, |app, cx| {
+        let state = State { compare, ..app.state.clone() };
+        app.receive(Update::Service(Event::State(state)), cx);
+    });
+    cx.run_until_parked();
+}
+
+fn a_take(cuts: &str) -> CompareState {
+    let heard = |lost| Heard { lufs: -20.0, room: -60.0, lost, shape: vec![90; 240] };
+    let ready = ["Not saved yet", "Clean", "RØDE factory"].map(|name| (name.to_owned(), heard(if name == cuts { 0.2 } else { 0.0 })));
+    CompareState { take: Some(Take { secs: 8.0, at: 1, heard: heard(0.0) }), ready: ready.into(), ..CompareState::default() }
+}
+
+#[gpui::test]
+fn one_take_is_heard_through_every_sound(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    app.update(cx, |app, cx| app.edit_sound(cx, |s| s.toggle(Effect::Gate)));
+    cx.run_until_parked();
+    click(cx, "compare-sounds");
+    let wanted = last_comparing(&sent).unwrap();
+    let names: Vec<_> = wanted.sounds.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!((names, wanted.now.as_str(), wanted.playing), (vec!["Not saved yet", "Clean", "RØDE factory"], "Not saved yet", false));
+    assert!(wanted.sounds[0].sound.enabled.contains(&Effect::Gate));
+    // Talk, stop with the space bar, and it plays at once.
+    click(cx, "take");
+    assert!(requests(&sent).contains(&Request::Take(true)));
+    with_compare(&app, cx, CompareState { recording: Some(2.0), ..CompareState::default() });
+    cx.simulate_keystrokes("space");
+    assert_eq!(requests(&sent), [Request::Take(false)]);
+    with_compare(&app, cx, a_take(""));
+    assert!(last_comparing(&sent).unwrap().playing);
+    // Switch with a click, a number and the arrows, without a stop.
+    click(cx, "hear-3");
+    assert_eq!(last_comparing(&sent).map(|c| (c.now, c.playing)), Some(("RØDE factory".into(), true)));
+    cx.simulate_keystrokes("2");
+    assert_eq!(last_comparing(&sent).unwrap().now, "Clean");
+    cx.simulate_keystrokes("left");
+    assert_eq!(last_comparing(&sent).unwrap().now, "Not saved yet");
+    cx.simulate_keystrokes("space");
+    assert!(!last_comparing(&sent).unwrap().playing);
+    click(cx, "compare-wave");
+    let asked = requests(&sent);
+    assert!(asked.iter().any(|r| matches!(r, Request::SeekCompare(at) if (at - 4.0).abs() < 0.2)), "{asked:?}");
+    click(cx, "compare-equal");
+    assert!(last_comparing(&sent).unwrap().equal);
+    click(cx, "compare-through-1");
+    assert_eq!(last_comparing(&sent).unwrap().through, Through::Call);
+    // Use one, and the list stays as it was.
+    cx.simulate_keystrokes("3");
+    click(cx, "use-compared");
+    app.read_with(cx, |app, _| assert_eq!(app.sound_name(), ("RØDE factory".into(), false)));
+    assert!(on_screen(cx, "hear-3") && !on_screen(cx, "use-compared"));
+    requests(&sent);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(requests(&sent), [Request::Compare(None)]);
+    assert!(on_screen(cx, "mic-check"));
+}
+
+#[gpui::test]
+fn sounds_can_be_compared_without_their_names(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    click(cx, "compare-sounds");
+    with_compare(&app, cx, a_take("Clean"));
+    click(cx, "compare-blind");
+    let wanted = last_comparing(&sent).unwrap();
+    assert!(wanted.equal);
+    click(cx, "hear-1");
+    assert_eq!(last_comparing(&sent).unwrap().now, wanted.now);
+    click(cx, "use-compared");
+    // The choice shows the names again.
+    app.read_with(cx, |app, _| assert_eq!(app.sound_name().0, wanted.now));
+    requests(&sent);
+    app.update(cx, |app, cx| app.open_page(Page::Calls, cx));
+    assert!(requests(&sent).contains(&Request::Compare(None)));
+}
+
+#[gpui::test]
+fn a_take_during_a_call_asks_first(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    app.update(cx, |app, cx| {
+        let listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100 }];
+        app.receive(Update::Service(Event::State(State { listeners, ..app.state.clone() })), cx);
+    });
+    cx.run_until_parked();
+    click(cx, "compare-sounds");
+    click(cx, "take");
+    assert!(!requests(&sent).contains(&Request::Take(true)));
+    click(cx, "take-no");
+    click(cx, "take");
+    click(cx, "take-yes");
+    assert!(requests(&sent).contains(&Request::Take(true)));
 }
 
 #[gpui::test]
