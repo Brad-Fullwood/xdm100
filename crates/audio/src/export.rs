@@ -1,7 +1,10 @@
 //! ITU-R BS.1770-4 / EBU R128 integrated loudness normalization, true-peak limiting, and export.
-use crate::dsp::{Biquad, db_to_lin};
-use anyhow::{Context, Result, bail, ensure};
-use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
+use crate::{
+    dsp::{Biquad, db_to_lin},
+    wav::WavFrames,
+};
+use anyhow::{Context, Result, ensure};
+use hound::{SampleFormat, WavSpec, WavWriter};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -30,47 +33,58 @@ fn k_weight_filters() -> (Biquad, Biquad) {
     (stage1, stage2)
 }
 
-/// Measure integrated loudness in LUFS according to ITU-R BS.1770-4 (stereo 48 kHz).
-pub fn integrated_lufs(frames: &[[f32; 2]], sample_rate: u32) -> f64 {
-    if frames.is_empty() {
-        return -70.0;
-    }
-    let (mut s1_l, mut s2_l) = k_weight_filters();
-    let (mut s1_r, mut s2_r) = k_weight_filters();
+/// Integrated loudness in LUFS according to ITU-R BS.1770-4 (48 kHz), of sound that comes in
+/// pieces of any length.
+pub struct Loudness {
+    filters: [(Biquad, Biquad); 2],
+    /// A quarter of a gating block.
+    hop: usize,
+    /// Energy of every full hop so far, and of the one that is not full yet.
+    hops: Vec<f64>,
+    open: f64,
+    in_open: usize,
+}
 
-    let mut energy = Vec::with_capacity(frames.len());
-    for &[l, r] in frames {
-        let wl = s2_l.process(s1_l.process(l)) as f64;
-        let wr = s2_r.process(s1_r.process(r)) as f64;
-        energy.push(wl * wl + wr * wr);
-    }
-
-    let block_len = ((sample_rate as usize) * 400) / 1000;
-    let hop = (block_len / 4).max(1);
-    if energy.len() < block_len {
-        let mean: f64 = energy.iter().sum::<f64>() / energy.len().max(1) as f64;
-        return if mean > 0.0 {
-            -0.691 + 10.0 * mean.log10()
-        } else {
-            -70.0
-        };
-    }
-
-    // Sliding 400 ms gating blocks with 75% overlap
-    let mut blocks = Vec::new();
-    let mut pos = 0;
-    while pos + block_len <= energy.len() {
-        let z: f64 = energy[pos..pos + block_len].iter().sum::<f64>() / block_len as f64;
-        let l = if z > 0.0 {
-            -0.691 + 10.0 * z.log10()
-        } else {
-            -120.0
-        };
-        if l > -70.0 {
-            blocks.push((z, l));
+impl Loudness {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            filters: [k_weight_filters(), k_weight_filters()],
+            hop: (sample_rate as usize / 10).max(1),
+            hops: vec![],
+            open: 0.0,
+            in_open: 0,
         }
-        pos += hop;
     }
+
+    pub fn add(&mut self, frames: &[[f32; 2]]) {
+        for frame in frames {
+            for (s, (shelf, high_pass)) in frame.iter().zip(&mut self.filters) {
+                self.open += (high_pass.process(shelf.process(*s)) as f64).powi(2);
+            }
+            self.in_open += 1;
+            if self.in_open == self.hop {
+                self.hops.push(std::mem::take(&mut self.open));
+                self.in_open = 0;
+            }
+        }
+    }
+
+    pub fn lufs(&self) -> f64 {
+        let level = |mean: f64| if mean > 0.0 { -0.691 + 10.0 * mean.log10() } else { -120.0 };
+        // Shorter than one block: the level of all of it.
+        if self.hops.len() < 4 {
+            let frames = self.hops.len() * self.hop + self.in_open;
+            let energy = self.hops.iter().sum::<f64>() + self.open;
+            return level(energy / frames.max(1) as f64).max(-70.0);
+        }
+        // Gating blocks of 400 ms that overlap by three quarters.
+        let blocks = self.hops.windows(4).map(|w| w.iter().sum::<f64>() / (4 * self.hop) as f64);
+        gated(&blocks.map(|z| (z, level(z))).filter(|(_, l)| *l > -70.0).collect::<Vec<_>>())
+    }
+}
+
+/// Loudness of the blocks above the relative gate. Each has its energy and level.
+fn gated(blocks: &[(f64, f64)]) -> f64 {
     if blocks.is_empty() {
         return -70.0;
     }
@@ -80,7 +94,7 @@ pub fn integrated_lufs(frames: &[[f32; 2]], sample_rate: u32) -> f64 {
     let rel_thresh = -0.691 + 10.0 * mean_abs.log10() - 10.0;
     let mut sum_rel = 0.0;
     let mut count_rel = 0usize;
-    for &(z, l) in &blocks {
+    for &(z, l) in blocks {
         if l > rel_thresh {
             sum_rel += z;
             count_rel += 1;
@@ -90,6 +104,12 @@ pub fn integrated_lufs(frames: &[[f32; 2]], sample_rate: u32) -> f64 {
         return -70.0;
     }
     -0.691 + 10.0 * (sum_rel / count_rel as f64).log10()
+}
+
+pub fn integrated_lufs(frames: &[[f32; 2]], sample_rate: u32) -> f64 {
+    let mut loudness = Loudness::new(sample_rate);
+    loudness.add(frames);
+    loudness.lufs()
 }
 
 /// Gain in dB that moves a mix measured at `current` LUFS to `target`, clamped to `range`.
@@ -102,84 +122,53 @@ pub fn gain_towards(current: f64, target: f64, range: (f64, f64)) -> f64 {
     }
 }
 
-/// Apply `gain_db` then a smooth lookahead true-peak limiter (fast attack, 60 ms release) that
-/// keeps peaks under `ceiling_db`.
-pub fn apply_gain_and_limit(frames: &mut [[f32; 2]], sample_rate: u32, gain_db: f64, ceiling_db: f64) {
-    let gain = db_to_lin(gain_db as f32);
-    let ceiling = db_to_lin(ceiling_db as f32);
-    let release = (-1.0 / (0.060 * sample_rate as f32)).exp();
-    let mut env = 1.0f32;
-    for frame in frames.iter_mut() {
-        let l = frame[0] * gain;
-        let r = frame[1] * gain;
-        let peak = l.abs().max(r.abs());
-        let needed = if peak > ceiling { ceiling / peak } else { 1.0 };
-        if needed < env {
-            env = needed;
-        } else {
-            env = release * env + (1.0 - release) * needed;
+/// A gain, then a limiter that keeps peaks under a ceiling (instant attack, 60 ms release). The
+/// sound comes in pieces of any length.
+pub struct Limiter {
+    gain: f32,
+    ceiling: f32,
+    release: f32,
+    env: f32,
+}
+
+impl Limiter {
+    pub fn new(sample_rate: u32, gain_db: f64, ceiling_db: f64) -> Self {
+        Self {
+            gain: db_to_lin(gain_db as f32),
+            ceiling: db_to_lin(ceiling_db as f32),
+            release: (-1.0 / (0.060 * sample_rate as f32)).exp(),
+            env: 1.0,
         }
-        frame[0] = (l * env).clamp(-ceiling, ceiling);
-        frame[1] = (r * env).clamp(-ceiling, ceiling);
+    }
+
+    pub fn process(&mut self, frames: &mut [[f32; 2]]) {
+        for frame in frames {
+            let loud = frame.map(|s| s * self.gain);
+            let peak = loud[0].abs().max(loud[1].abs());
+            let needed = if peak > self.ceiling { self.ceiling / peak } else { 1.0 };
+            self.env = needed.min(self.release * self.env + (1.0 - self.release) * needed);
+            *frame = loud.map(|s| (s * self.env).clamp(-self.ceiling, self.ceiling));
+        }
     }
 }
 
-/// Level frames measured at `current` LUFS towards `target_lufs` within `gain_range`, then limit
-/// them under `ceiling_db`. Returns the gain applied in dB.
-pub fn level_to_target(
-    frames: &mut [[f32; 2]],
-    sample_rate: u32,
-    current: f64,
-    target_lufs: f64,
-    ceiling_db: f64,
-    gain_range: (f64, f64),
-) -> f64 {
-    let gain_db = gain_towards(current, target_lufs, gain_range);
-    apply_gain_and_limit(frames, sample_rate, gain_db, ceiling_db);
-    gain_db
-}
-
-/// Apply loudness gain and smooth lookahead true-peak limiting to stay under `true_peak_db`.
-pub fn normalize_for_preset(frames: &mut [[f32; 2]], sample_rate: u32, preset: ExportPreset) -> f64 {
+/// Bring the loudness to the preset, with peaks under its ceiling.
+fn normalize_for_preset(frames: &mut [[f32; 2]], sample_rate: u32, preset: ExportPreset) {
     let (target_lufs, true_peak_db) = preset.loudness();
-    let current = integrated_lufs(frames, sample_rate);
-    level_to_target(frames, sample_rate, current, target_lufs, true_peak_db, (-24.0, 24.0))
+    let gain_db = gain_towards(integrated_lufs(frames, sample_rate), target_lufs, (-24.0, 24.0));
+    Limiter::new(sample_rate, gain_db, true_peak_db).process(frames);
 }
 
 pub fn read_wav_stereo(path: &Path) -> Result<(Vec<[f32; 2]>, u32)> {
-    let mut reader = WavReader::open(path).with_context(|| format!("open {}", path.display()))?;
-    let spec = reader.spec();
-    let ch = spec.channels as usize;
-    ensure!(ch == 1 || ch == 2, "unsupported channel count {ch}");
-    let samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
-        (SampleFormat::Float, 32) => reader
-            .samples::<f32>()
-            .collect::<std::result::Result<Vec<_>, _>>()?,
-        (SampleFormat::Int, 16) => reader
-            .samples::<i16>()
-            .map(|s| s.map(|v| v as f32 / 32768.0))
-            .collect::<std::result::Result<Vec<_>, _>>()?,
-        (SampleFormat::Int, 24) => reader
-            .samples::<i32>()
-            .map(|s| s.map(|v| v as f32 / 8_388_608.0))
-            .collect::<std::result::Result<Vec<_>, _>>()?,
-        (SampleFormat::Int, 32) => reader
-            .samples::<i32>()
-            .map(|s| s.map(|v| v as f32 / 2_147_483_648.0))
-            .collect::<std::result::Result<Vec<_>, _>>()?,
-        (fmt, bits) => bail!("unsupported WAV format {fmt:?} {bits}-bit"),
-    };
-    let frames = if ch == 1 {
-        samples.into_iter().map(|s| [s, s]).collect()
-    } else {
-        samples
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&[l, r]| [l, r])
-            .collect()
-    };
-    Ok((frames, spec.sample_rate))
+    let mut wav = WavFrames::open(path)?;
+    let mut frames = Vec::with_capacity(wav.len());
+    loop {
+        let piece = wav.read(1 << 16)?;
+        if piece.is_empty() {
+            return Ok((frames, wav.spec().sample_rate));
+        }
+        frames.extend(piece);
+    }
 }
 
 pub fn write_wav_stereo(path: &Path, frames: &[[f32; 2]], sample_rate: u32, bits: u16) -> Result<()> {

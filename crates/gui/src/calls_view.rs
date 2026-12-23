@@ -201,7 +201,7 @@ fn notes(app: &MicApp, on: bool, cx: &mut Context<MicApp>) -> Div {
         )
     } else {
         (
-            "This keeps the sound from now to the end of the call, about 30 MB a minute. The other \
+            "This keeps the sound from now to the end of the call, about 20 MB a minute. The other \
              people's voices are in it, so tell them before you press it.",
             div().child(button("notes", Some("file-text"), "Take notes", Look::Ink, cx, |app, _, _| {
                 app.send(Request::CallNotes(true))

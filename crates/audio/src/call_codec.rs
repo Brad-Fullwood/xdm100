@@ -1,4 +1,4 @@
-//! What a call does to a voice: squeezed to a few kilobits a second and unpacked again.
+//! What a call does to a voice: squeezed to 32 kilobits a second and unpacked again.
 //!
 //! libopus itself, because every imitation (a low-pass and some noise) sounds like something else.
 use crate::dsp::SAMPLE_RATE;
@@ -7,8 +7,9 @@ use std::collections::VecDeque;
 
 /// Opus packets of 20 ms, the length nearly every call program sends.
 const PACKET: usize = SAMPLE_RATE as usize / 50;
-/// Teams, Zoom and browsers settle around this for one voice on a normal line.
-const BITS_PER_SECOND: i32 = 24_000;
+/// What WebRTC, the call engine of browsers and Electron programs, starts one voice at
+/// (`kOpusBitrateFbBps` in its `audio_encoder_opus.cc`).
+const BITS_PER_SECOND: i32 = 32_000;
 
 pub struct CallCodec {
     encoder: Encoder,

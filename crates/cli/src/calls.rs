@@ -317,7 +317,7 @@ impl Calls {
         live.meanwhile = vec![[false; 2]; missed];
         if let Some(dir) = notes {
             let mut recorder = Recorder::new();
-            recorder.voice_tracks = true;
+            recorder.voices = true;
             match recorder.resume(&dir) {
                 Ok(()) => {
                     (0..missed).for_each(|_| write(&mut recorder, &[vec![0.0; FRAMES], vec![0.0; FRAMES]]));
@@ -490,7 +490,7 @@ impl Calls {
         let live = self.live.as_mut().filter(|l| l.is_call).context("There is no call to take notes of.")?;
         if on && live.recorder.is_none() {
             let mut recorder = Recorder::new();
-            recorder.voice_tracks = true;
+            recorder.voices = true;
             let name = format!("{} call, {}", title(&live.saved.app), default_recording_name(now_unix()));
             recorder.start(Tracks::Multi, Some(name), &["you".into(), "them".into()])?;
             live.saved.notes = recorder.dir().map(Into::into);

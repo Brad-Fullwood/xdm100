@@ -14,6 +14,7 @@ mod ring;
 pub mod studio;
 pub mod tune;
 pub mod voice_fx;
+mod wav;
 
 #[cfg(test)]
 mod tests {

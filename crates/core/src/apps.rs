@@ -56,9 +56,11 @@ fn node_name(props: &Value) -> &str {
 
 fn program_name(props: &Value) -> &str {
     let text = |key: &str| props[key].as_str().filter(|s| !s.is_empty());
-    text("application.name")
-        .or_else(|| text("application.process.binary"))
-        .unwrap_or(node_name(props))
+    // Chromium names its streams "Brave input".
+    let name = text("application.name").map(|name| name.strip_suffix(" input").unwrap_or(name));
+    let binary = text("application.process.binary");
+    // Spotify, ChatGPT and others are Chromium underneath and only the program file has their name.
+    name.filter(|name| *name != "Chromium" || binary.is_none()).or(binary).unwrap_or(node_name(props))
 }
 
 /// Programs that are playing sound and programs that are using a microphone, from the output of
@@ -98,10 +100,7 @@ pub fn parse_programs(dump: &str) -> serde_json::Result<(Vec<AppStream>, Vec<Lis
             } else {
                 Hears::Other(from["node.description"].as_str().unwrap_or(source).to_owned())
             };
-            // Chromium names its streams "Brave input".
-            let name = program_name(props);
-            let name = name.strip_suffix(" input").unwrap_or(name).to_owned();
-            Some(Listener { id: id as u32, name, hears })
+            Some(Listener { id: id as u32, name: program_name(props).to_owned(), hears })
         })
         .collect();
     listeners.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
@@ -128,7 +127,7 @@ mod tests {
         "node.name": "Firefox", "application.name": "Firefox",
         "media.class": "Stream/Output/Audio", "media.name": "YouTube video"}}},
       {"id": 41, "type": "PipeWire:Interface:Node", "info": {"props": {
-        "node.name": "spotify", "application.process.binary": "spotify",
+        "node.name": "Playback", "application.name": "Chromium", "application.process.binary": "spotify",
         "media.class": "Stream/Output/Audio", "media.name": "spotify"}}},
       {"id": 42, "type": "PipeWire:Interface:Node", "info": {"props": {
         "node.name": "unify_system", "application.name": "XDM-100",

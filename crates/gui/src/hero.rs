@@ -314,8 +314,8 @@ fn mic_check(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                     cx.notify();
                 })
                 .tooltip(tip(
-                    "Plays your voice the way a call sends it: squeezed to 24 kbit/s with Opus, which most \
-                     call programs use. What survives this is what people hear. Teams also cleans the \
+                    "Plays your voice the way a call sends it: squeezed to 32 kbit/s with Opus, where calls \
+                     in a browser start. What survives this is what people hear. Teams also cleans the \
                      sound in its own way, and that is not copied here.",
                 )),
             )

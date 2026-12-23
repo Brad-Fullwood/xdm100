@@ -58,7 +58,7 @@ pub enum Request {
     MicCheck(bool),
     /// Play the last words of the mic check again.
     MicCheckReplay,
-    /// Play the mic check as a call sends it: through Opus at 24 kbit/s.
+    /// Play the mic check as a call sends it: through Opus at 32 kbit/s.
     MicCheckAsCall(bool),
     /// Move the recording being played to this many seconds from its start.
     SeekRecording(f64),

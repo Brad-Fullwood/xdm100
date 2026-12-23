@@ -1,7 +1,8 @@
 //! Non-blocking stereo and multitrack WAV recorder + built-in audition player.
 use crate::{
     dsp::SAMPLE_RATE,
-    export::{integrated_lufs, level_to_target, read_wav_stereo, write_wav_stereo},
+    export::{Limiter, Loudness, gain_towards},
+    wav::WavFrames,
 };
 use anyhow::{Context, Result};
 use hound::{SampleFormat, WavSpec, WavWriter};
@@ -10,7 +11,7 @@ use std::{
     fs::File,
     io::BufWriter,
     path::{Path, PathBuf},
-    sync::mpsc::{SyncSender, sync_channel},
+    sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel},
     thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -83,8 +84,8 @@ impl ActiveSession {
 
 pub struct Recorder {
     active: Option<ActiveSession>,
-    /// Tracks are voices: one channel of 16 bits, a third of the size.
-    pub voice_tracks: bool,
+    /// Everything recorded is a voice: one channel, and tracks of 16 bits.
+    pub voices: bool,
     pub audition: Option<AuditionPlayer>,
 }
 
@@ -98,7 +99,7 @@ impl Recorder {
     pub fn new() -> Self {
         Self {
             active: None,
-            voice_tracks: false,
+            voices: false,
             audition: None,
         }
     }
@@ -145,11 +146,11 @@ impl Recorder {
             bits_per_sample,
             sample_format: SampleFormat::Int,
         };
-        let mix_writer = WavWriter::create(&mix_file, spec(2, 24))?;
+        let mix_writer = WavWriter::create(&mix_file, spec(if self.voices { 1 } else { 2 }, 24))?;
         let mut track_writers = BTreeMap::new();
         let mut track_files = vec![];
         if tracks == Tracks::Multi {
-            let spec = if self.voice_tracks { spec(1, 16) } else { spec(2, 24) };
+            let spec = if self.voices { spec(1, 16) } else { spec(2, 24) };
             for key in channel_keys {
                 let path = dir.join(format!("{key}.wav"));
                 track_writers.insert(key.clone(), WavWriter::create(&path, spec)?);
@@ -255,26 +256,15 @@ impl Recorder {
     }
 
     pub fn mix_audition(&mut self, out: &mut [[f32; 2]]) {
-        let Some(player) = &mut self.audition else {
-            return;
-        };
-        for frame in out.iter_mut() {
-            if player.pos >= player.frames.len() {
-                self.audition = None;
-                return;
-            }
-            let s = player.frames[player.pos];
-            frame[0] += s[0];
-            frame[1] += s[1];
-            player.pos += 1;
+        if self.audition.as_mut().is_some_and(|player| !player.mix(out)) {
+            self.audition = None;
         }
     }
 
     /// Moves the audition position to `seconds`, kept within the file.
     pub fn seek(&mut self, seconds: f64) {
-        if let Some(p) = &mut self.audition {
-            let frame = (seconds.max(0.0) * p.sample_rate.max(1) as f64) as usize;
-            p.pos = frame.min(p.frames.len());
+        if let Some(player) = &mut self.audition {
+            player.seek(seconds);
         }
     }
 
@@ -293,28 +283,92 @@ impl Recorder {
         if let Some(p) = &self.audition {
             st.playing = Some(p.path.display().to_string());
             st.play_position_secs = p.pos as f64 / p.sample_rate.max(1) as f64;
-            st.play_duration_secs = p.frames.len() as f64 / p.sample_rate.max(1) as f64;
+            st.play_duration_secs = p.len as f64 / p.sample_rate.max(1) as f64;
         }
         st
     }
 }
 
+/// Plays a file that a thread of its own reads a second ahead, because the audio thread must not
+/// wait for the disk.
 pub struct AuditionPlayer {
-    pub path: PathBuf,
-    pub frames: Vec<[f32; 2]>,
-    pub sample_rate: u32,
-    pub pos: usize,
+    path: PathBuf,
+    sample_rate: u32,
+    len: usize,
+    pos: usize,
+    seeks: Sender<usize>,
+    pieces: Receiver<Piece>,
+    piece: Piece,
+    /// Seeks so far. A piece read before the last one is out of date.
+    seek: usize,
 }
+
+#[derive(Default)]
+struct Piece {
+    seek: usize,
+    start: usize,
+    frames: Vec<[f32; 2]>,
+}
+
+/// A fifth of a second.
+const PIECE: usize = SAMPLE_RATE as usize / 5;
 
 impl AuditionPlayer {
     pub fn open(path: &Path) -> Result<Self> {
-        let (frames, sample_rate) = read_wav_stereo(path)?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            frames,
-            sample_rate,
-            pos: 0,
-        })
+        let mut wav = WavFrames::open(path)?;
+        let (sample_rate, len) = (wav.spec().sample_rate, wav.len());
+        let (seeks, wanted) = channel();
+        let (tx, pieces) = sync_channel(5);
+        // Ends when the player goes away, or at a part of the file that cannot be read.
+        thread::spawn(move || {
+            let (mut seek, mut start) = (0, 0);
+            loop {
+                // At the end there is only something to do after a seek.
+                let next = if start < len { wanted.try_recv().ok() } else { wanted.recv().ok() };
+                if let Some(to) = next {
+                    (seek, start) = (seek + 1, to);
+                    if wav.seek(to).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                let Ok(frames) = wav.read(PIECE) else { return };
+                let read = frames.len();
+                if read == 0 || tx.send(Piece { seek, start, frames }).is_err() {
+                    return;
+                }
+                start += read;
+            }
+        });
+        Ok(Self { path: path.to_owned(), sample_rate, len, pos: 0, seeks, pieces, piece: Piece::default(), seek: 0 })
+    }
+
+    fn seek(&mut self, seconds: f64) {
+        let frame = (seconds.max(0.0) * f64::from(self.sample_rate)) as usize;
+        self.pos = frame.min(self.len);
+        self.seek += 1;
+        let _ = self.seeks.send(self.pos);
+    }
+
+    /// Adds the next sound to `out`. False at the end. Silent while the disk is behind.
+    fn mix(&mut self, out: &mut [[f32; 2]]) -> bool {
+        for frame in out {
+            if self.pos >= self.len {
+                return false;
+            }
+            while self.piece.seek != self.seek || self.pos >= self.piece.start + self.piece.frames.len() {
+                match self.pieces.try_recv() {
+                    Ok(piece) => self.piece = piece,
+                    Err(TryRecvError::Empty) => return true,
+                    Err(TryRecvError::Disconnected) => return false,
+                }
+            }
+            let [l, r] = self.piece.frames[self.pos - self.piece.start];
+            frame[0] += l;
+            frame[1] += r;
+            self.pos += 1;
+        }
+        true
     }
 }
 
@@ -341,58 +395,84 @@ pub fn default_recording_name(unix_secs: u64) -> String {
 }
 
 /// Loudness and peaks of a mix, plus the gain applied when it was levelled.
-pub struct Analysis {
-    /// Set only when the frames were levelled and must be written back.
-    pub levelled_db: Option<f64>,
-    pub loudness: f64,
-    pub peaks: Vec<f32>,
+struct Analysis {
+    levelled_db: Option<f64>,
+    loudness: f64,
+    peaks: Vec<f32>,
 }
 
-/// Levels `frames` to -16 LUFS with a -1 dBFS ceiling when `auto_level` is on and the mix is
-/// above -55 LUFS, so that an empty room stays quiet. Gain is limited to -12..=+30 dB. Peaks and loudness describe the frames
-/// as they are after this call.
-pub fn level_mix(frames: &mut [[f32; 2]], sample_rate: u32, auto_level: bool) -> Analysis {
-    let measured = integrated_lufs(frames, sample_rate);
-    let levelled_db = (auto_level && measured > -55.0).then(|| {
-        level_to_target(frames, sample_rate, measured, -16.0, -1.0, (-12.0, 30.0))
-    });
-    let loudness = if levelled_db.is_some() {
-        integrated_lufs(frames, sample_rate)
-    } else {
-        measured
-    };
-    Analysis {
-        levelled_db,
-        loudness,
-        peaks: peaks(frames),
+/// Hands on a file in pieces, with the first frame of each.
+fn each_piece(wav: &mut WavFrames, mut work: impl FnMut(usize, &mut [[f32; 2]]) -> Result<()>) -> Result<()> {
+    let mut start = 0;
+    loop {
+        let mut frames = wav.read(PIECE)?;
+        if frames.is_empty() {
+            return Ok(());
+        }
+        work(start, &mut frames)?;
+        start += frames.len();
     }
 }
 
-/// Up to [`PEAKS`] maxima of |sample| over evenly sized spans of `frames`.
-pub fn peaks(frames: &[[f32; 2]]) -> Vec<f32> {
-    let bins = PEAKS.min(frames.len());
-    (0..bins)
-        .map(|i| {
-            let start = i * frames.len() / bins;
-            let end = (i + 1) * frames.len() / bins;
-            frames[start..end]
-                .iter()
-                .fold(0.0f32, |max, f| max.max(f[0].abs()).max(f[1].abs()))
-        })
-        .collect()
+/// Measures a mix. When `auto_level` is on and it is above -55 LUFS, so that an empty room stays
+/// quiet, it is levelled to -16 LUFS under a -1 dBFS ceiling with -12 to +30 dB. The levelled file
+/// takes the place of the old one by a rename, so readers see one complete file.
+fn analyse_mix(mix: &Path, auto_level: bool) -> Result<Analysis> {
+    let mut wav = WavFrames::open(mix)?;
+    let (spec, len) = (wav.spec(), wav.len());
+    let (mut loudness, mut peaks) = (Loudness::new(spec.sample_rate), Peaks::new(len));
+    each_piece(&mut wav, |start, frames| {
+        loudness.add(frames);
+        peaks.add(start, frames);
+        Ok(())
+    })?;
+    let measured = loudness.lufs();
+    if !auto_level || measured <= -55.0 {
+        return Ok(Analysis { levelled_db: None, loudness: measured, peaks: peaks.0 });
+    }
+
+    let gain_db = gain_towards(measured, -16.0, (-12.0, 30.0));
+    let mut limiter = Limiter::new(spec.sample_rate, gain_db, -1.0);
+    (loudness, peaks) = (Loudness::new(spec.sample_rate), Peaks::new(len));
+    let levelled = mix.with_file_name("mix.levelling.wav");
+    let channels = usize::from(spec.channels);
+    let mut out = WavWriter::create(&levelled, WavSpec { bits_per_sample: 24, sample_format: SampleFormat::Int, ..spec })?;
+    wav.seek(0)?;
+    each_piece(&mut wav, |start, frames| {
+        limiter.process(frames);
+        loudness.add(frames);
+        peaks.add(start, frames);
+        for s in frames.iter().flat_map(|f| &f[..channels]) {
+            out.write_sample((s * 8_388_607.0) as i32)?;
+        }
+        Ok(())
+    })?;
+    out.finalize()?;
+    std::fs::rename(&levelled, mix)?;
+    Ok(Analysis { levelled_db: Some(gain_db), loudness: loudness.lufs(), peaks: peaks.0 })
 }
 
-/// Levels the mix file of `entry` in place when asked, then saves loudness and peaks to the
-/// recording metadata. The levelled file replaces mix.wav by a rename, so readers see one
-/// complete file.
+/// Up to [`PEAKS`] maxima of |sample| over evenly sized spans of a file of `.1` frames.
+struct Peaks(Vec<f32>, usize);
+
+impl Peaks {
+    fn new(len: usize) -> Self {
+        Self(vec![0.0; PEAKS.min(len)], len)
+    }
+
+    fn add(&mut self, start: usize, frames: &[[f32; 2]]) {
+        let spans = self.0.len();
+        for (n, [l, r]) in (start..self.1).zip(frames) {
+            // The span whose start `i * len / spans` is the last one at or before `n`.
+            let peak = &mut self.0[((n + 1) * spans - 1) / self.1];
+            *peak = peak.max(l.abs()).max(r.abs());
+        }
+    }
+}
+
+/// Levels the mix of `entry` when asked, then saves loudness and peaks with it.
 fn analyse_recording(mut entry: RecordingEntry, auto_level: bool) -> Result<()> {
-    let (mut frames, sample_rate) = read_wav_stereo(&entry.mix_file)?;
-    let analysis = level_mix(&mut frames, sample_rate, auto_level);
-    if analysis.levelled_db.is_some() {
-        let tmp = entry.dir.join("mix.levelling.wav");
-        write_wav_stereo(&tmp, &frames, sample_rate, 24)?;
-        std::fs::rename(&tmp, &entry.mix_file)?;
-    }
+    let analysis = analyse_mix(&entry.mix_file, auto_level)?;
     // The recording may have been renamed or deleted while this ran.
     let saved = std::fs::read_to_string(entry.dir.join("recording.json"))
         .context("the recording was deleted")?;
@@ -428,81 +508,151 @@ pub fn backfill_analysis(entries: &[RecordingEntry]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export::{read_wav_stereo, write_wav_stereo};
+    use std::time::Duration;
 
-    fn tone(amplitude: f32, seconds: usize, sample_rate: u32) -> Vec<[f32; 2]> {
-        (0..seconds * sample_rate as usize)
-            .map(|n| {
-                let s = amplitude * (std::f32::consts::TAU * 1000.0 * n as f32 / sample_rate as f32).sin();
-                [s, s]
-            })
-            .collect()
+    /// A WAV file that goes away with the test.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str, frames: &[[f32; 2]]) -> Self {
+            let dir = std::env::temp_dir().join(format!("xdm100-recorder-{name}-{}", std::process::id()));
+            let wav = Self(dir.join("mix.wav"));
+            write_wav_stereo(&wav.0, frames, 48_000, 24).unwrap();
+            wav
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+
+    fn tone(amplitude: f32, seconds: usize) -> Vec<[f32; 2]> {
+        let step = std::f32::consts::TAU / 48.0;
+        (0..seconds * 48_000).map(|n| [amplitude * ((n % 48) as f32 * step).sin(); 2]).collect()
     }
 
     #[test]
     fn a_minus_45_lufs_tone_levels_to_minus_16_under_the_ceiling() {
-        let sr = 48_000;
         // A 1 kHz sine of amplitude A on both channels measures -0.691 + 20 log10(A) LUFS.
-        let mut frames = tone(0.0061, 4, sr);
-        let before = integrated_lufs(&frames, sr);
-        assert!((before + 45.0).abs() < 1.0, "before: {before}");
-        let analysis = level_mix(&mut frames, sr, true);
-        assert!(analysis.levelled_db.is_some());
-        assert!((analysis.loudness + 16.0).abs() <= 1.0, "after: {}", analysis.loudness);
-        let peak_db = 20.0 * analysis.peaks.iter().fold(0.0f32, |m, &p| m.max(p)).log10();
-        assert!(peak_db <= -1.0 + 0.1, "peak: {peak_db}");
-    }
-
-    #[test]
-    fn auto_level_off_keeps_the_audio_and_still_measures() {
-        let sr = 48_000;
-        let mut frames = tone(0.0061, 2, sr);
-        let original = frames.clone();
-        let analysis = level_mix(&mut frames, sr, false);
-        assert!(analysis.levelled_db.is_none());
-        assert_eq!(frames, original);
-        assert!((analysis.loudness + 45.0).abs() < 1.0);
+        let wav = Temp::new("quiet", &tone(0.0061, 4));
+        let before = analyse_mix(&wav.0, false).unwrap();
+        assert!(before.levelled_db.is_none());
+        assert!((before.loudness + 45.0).abs() < 1.0, "before: {}", before.loudness);
+        let after = analyse_mix(&wav.0, true).unwrap();
+        assert!((after.loudness + 16.0).abs() <= 1.0, "after: {}", after.loudness);
+        assert!((after.levelled_db.unwrap() - 29.0).abs() < 1.0);
+        let peak_db = 20.0 * after.peaks.iter().fold(0.0f32, |m, &p| m.max(p)).log10();
+        assert!(peak_db <= -0.9, "peak: {peak_db}");
+        // What it says is what is in the file.
+        let again = analyse_mix(&wav.0, false).unwrap();
+        assert!((again.loudness - after.loudness).abs() < 0.01);
+        assert_eq!(read_wav_stereo(&wav.0).unwrap().0.len(), 4 * 48_000);
     }
 
     #[test]
     fn near_silence_is_not_levelled() {
-        let sr = 48_000;
-        let mut frames = vec![[0.0f32; 2]; sr as usize];
-        let analysis = level_mix(&mut frames, sr, true);
+        let wav = Temp::new("silent", &tone(0.0, 1));
+        let analysis = analyse_mix(&wav.0, true).unwrap();
         assert!(analysis.levelled_db.is_none());
         assert!(analysis.peaks.iter().all(|&p| p == 0.0));
     }
 
     #[test]
-    fn peaks_take_the_max_of_each_span() {
-        // Four frames are fewer than PEAKS, so each frame is its own span.
-        let frames = [[0.1, -0.4], [0.2, 0.0], [-0.9, 0.3], [0.0, 0.0]];
-        assert_eq!(peaks(&frames), vec![0.4, 0.2, 0.9, 0.0]);
+    fn peaks_take_the_max_of_each_span_whatever_the_pieces() {
+        let mut few = Peaks::new(4);
+        few.add(0, &[[0.1, -0.4], [0.2, 0.0], [-0.9, 0.3]]);
+        few.add(3, &[[0.0, 0.0]]);
+        assert_eq!(few.0, [0.4, 0.2, 0.9, 0.0]);
+        // Uneven spans: every frame is a new maximum, so each span ends with its last frame.
+        let len = PEAKS * 2 + 7;
+        let frames: Vec<[f32; 2]> = (0..len).map(|n| [n as f32; 2]).collect();
+        let mut many = Peaks::new(len);
+        frames.chunks(100).enumerate().for_each(|(i, piece)| many.add(i * 100, piece));
+        let ends: Vec<f32> = (1..=PEAKS).map(|i| (i * len / PEAKS - 1) as f32).collect();
+        assert_eq!(many.0, ends);
+        assert!(Peaks::new(0).0.is_empty());
+    }
+
+    /// The next `count` frames, however long the reading takes. Shorter at the end.
+    fn play(rec: &mut Recorder, count: usize) -> Vec<f32> {
+        let mut heard = vec![];
+        while heard.len() < count {
+            let Some(before) = rec.audition.as_ref().map(|p| p.pos) else { break };
+            let mut out = vec![[0.0; 2]; 256.min(count - heard.len())];
+            rec.mix_audition(&mut out);
+            let played = rec.audition.as_ref().map_or(out.len(), |p| p.pos - before);
+            heard.extend(out[..played].iter().map(|f| f[0]));
+            if played == 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        heard
     }
 
     #[test]
-    fn peak_count_is_capped_and_short_files_get_one_per_frame() {
-        let long = vec![[0.5f32, 0.5]; PEAKS * 3];
-        assert_eq!(peaks(&long).len(), PEAKS);
-        let short = vec![[0.5f32, 0.5]; 7];
-        assert_eq!(peaks(&short).len(), 7);
-        assert!(peaks(&[]).is_empty());
-    }
-
-    #[test]
-    fn seek_clamps_to_the_file() {
+    fn a_recording_plays_and_seeks_from_the_disk() {
+        // The level says where in the file a frame is.
+        let len = 5 * 48_000;
+        let frames: Vec<[f32; 2]> = (0..len).map(|n| [n as f32 / len as f32; 2]).collect();
+        let wav = Temp::new("play", &frames);
         let mut rec = Recorder::new();
-        rec.audition = Some(AuditionPlayer {
-            path: PathBuf::from("mix.wav"),
-            frames: vec![[0.0; 2]; 100],
-            sample_rate: 10,
-            pos: 0,
-        });
-        rec.seek(3.0);
-        assert_eq!(rec.audition.as_ref().unwrap().pos, 30);
+        rec.audition = Some(AuditionPlayer::open(&wav.0).unwrap());
+        let at = |heard: &[f32]| heard.iter().map(|s| (s * len as f32).round() as usize).collect::<Vec<_>>();
+        assert_eq!(at(&play(&mut rec, 60_000)), (0..60_000).collect::<Vec<_>>());
+        for secs in [3.0, 0.5, 4.9] {
+            rec.seek(secs);
+        }
+        let from = 235_200;
+        let rest = at(&play(&mut rec, len));
+        assert_eq!(rest[..len - from], (from..len).collect::<Vec<_>>());
+        assert!(rec.audition.is_none(), "it ends");
+    }
+
+    #[test]
+    fn seek_clamps_to_the_file_and_works_from_its_end() {
+        let wav = Temp::new("seek", &tone(0.5, 1));
+        let mut rec = Recorder::new();
+        rec.audition = Some(AuditionPlayer::open(&wav.0).unwrap());
         rec.seek(-1.0);
-        assert_eq!(rec.audition.as_ref().unwrap().pos, 0);
+        assert_eq!(rec.state().play_position_secs, 0.0);
+        play(&mut rec, 47_000);
         rec.seek(1000.0);
-        assert_eq!(rec.audition.as_ref().unwrap().pos, 100);
+        assert_eq!(rec.state().play_position_secs, 1.0);
+        rec.seek(0.25);
+        assert_eq!(play(&mut rec, 1_000).len(), 1_000);
+        assert_eq!(rec.state().play_duration_secs, 1.0);
+    }
+
+    #[test]
+    #[ignore = "writes a file of an hour"]
+    fn an_hour_long_call_needs_little_memory() {
+        let dir = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/xdm100-long");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mix = dir.join("mix.wav");
+        let spec = WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 24, sample_format: SampleFormat::Int };
+        let mut out = WavWriter::create(&mix, spec).unwrap();
+        for [s, _] in std::iter::repeat_n(tone(0.01, 1), 3600).flatten() {
+            out.write_sample((s * 8_388_607.0) as i32).unwrap();
+        }
+        out.finalize().unwrap();
+        let memory = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            status.lines().find(|l| l.starts_with("VmHWM")).unwrap().to_owned()
+        };
+        println!("before {}", memory());
+        let started = std::time::Instant::now();
+        analyse_mix(&mix, true).unwrap();
+        println!("levelled in {:?}, {}", started.elapsed(), memory());
+        let mut rec = Recorder::new();
+        let started = std::time::Instant::now();
+        rec.audition = Some(AuditionPlayer::open(&mix).unwrap());
+        rec.seek(3000.0);
+        play(&mut rec, 48_000);
+        println!("50 minutes in and a second played after {:?}, {}", started.elapsed(), memory());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

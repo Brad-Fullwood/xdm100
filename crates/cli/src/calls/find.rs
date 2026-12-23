@@ -135,6 +135,9 @@ mod tests {
         assert_eq!((call.app.as_str(), call.recording, call.xdm100, call.mixed), ("teams", true, true, false));
         assert_eq!(call.playback, ["s-Playback"]);
         assert_eq!(call.pids, [7, 7]);
+        // The packaged one says its name.
+        let named = Programs { nodes: (0..).zip([xdm(), node(IN, "Chromium input", "Teams for Linux", 1)]).collect(), ..programs };
+        assert_eq!(any(&named).unwrap().app, "teams");
     }
 
     #[test]
