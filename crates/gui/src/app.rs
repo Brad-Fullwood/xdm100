@@ -4,10 +4,13 @@ use crate::{
     controls::{Control, Grab},
     dictation_view, firmware_view, header,
     hero::{self, Shared},
-    lab::Lab,
+    history::History,
+    lab::{Lab, Land},
     lab_view,
     light::{Screen, Trail},
-    mic_view, mixer_view, pads_view, recordings_view, studio_view, theme,
+    mixer_view, pads_view, recordings_view,
+    sound_view::{self, Step},
+    studio_view, theme,
     transcript_view::Reading,
     voice::Pedal,
     workers::{
@@ -16,8 +19,8 @@ use crate::{
 };
 use futures::StreamExt;
 use gpui::{
-    Context, FocusHandle, KeyDownEvent, PathPromptOptions, Pixels, Role, Stateful, Task, Window, actions,
-    div, prelude::*, px,
+    Context, FocusHandle, KeyDownEvent, PathPromptOptions, Pixels, Role, SharedString, Stateful, Task, Window,
+    actions, div, prelude::*, px,
 };
 use std::{
     cell::RefCell,
@@ -37,7 +40,27 @@ use xdm100_core::{
     words::WordsSettings,
 };
 
-actions!(xdm100, [Tab, TabBack]);
+actions!(xdm100, [Tab, TabBack, Undo, Redo, FlipMute]);
+
+pub fn bind_keys(cx: &mut gpui::App) {
+    use gpui::KeyBinding;
+    cx.bind_keys([
+        KeyBinding::new("tab", Tab, None),
+        KeyBinding::new("shift-tab", TabBack, None),
+        KeyBinding::new("ctrl-z", Undo, None),
+        KeyBinding::new("ctrl-shift-z", Redo, None),
+        KeyBinding::new("ctrl-y", Redo, None),
+        KeyBinding::new("ctrl-m", FlipMute, None),
+    ]);
+    for (i, key) in ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6"].into_iter().enumerate() {
+        cx.bind_keys([KeyBinding::new(key, GoTo(i), None)]);
+    }
+}
+
+/// Opens a place of the rail, by its number.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = xdm100, no_json)]
+pub struct GoTo(pub usize);
 
 /// Between two frames of the live pictures. Twice as many cost twice the work and look the same.
 const FRAME: Duration = Duration::from_millis(30);
@@ -87,14 +110,16 @@ impl Page {
     }
 }
 
-/// Where the voice passes on its way to other programs. The Mic page shows one at a time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stage {
-    Mic,
-    Studio,
-    Effects,
-    Apps,
+/// Everything that shapes the voice, to go back to.
+#[derive(Clone, PartialEq)]
+pub struct Whole {
+    sound: Sound,
+    studio: Studio,
 }
+
+/// Changes closer together than this are undone in one step, such as the turn of a dial.
+const ONE_CHANGE: Duration = Duration::from_millis(900);
+const UNDO_STEPS: usize = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputField {
@@ -115,6 +140,7 @@ pub enum Confirm {
     ClearPad(u8),
     ResetMixer,
     ClearCalls,
+    ForgetSound(String),
     /// Stop taking notes and throw them away.
     DropNotes,
     Install,
@@ -159,6 +185,16 @@ pub struct MicApp {
     pub(crate) way: Shared<Screen>,
     pub(crate) tube: Shared<Screen>,
     pub(crate) needles: Needles,
+    pub(crate) history: Shared<History>,
+    /// The voice as it is now, under the steps.
+    pub(crate) live_land: Shared<Land>,
+    undo: Vec<(Whole, Option<String>)>,
+    redo: Vec<(Whole, Option<String>)>,
+    changed_at: Option<Instant>,
+    /// The user's sound, while the plain mic is heard in its place.
+    pub(crate) kept: Option<Whole>,
+    /// The saved sound that was used last.
+    pub(crate) base: Option<String>,
     /// The next frame of the live pictures.
     frame: Option<Task<()>>,
     started: Instant,
@@ -176,7 +212,8 @@ pub struct MicApp {
     pub(crate) all_calls: bool,
     call_app: String,
     pub(crate) page: Page,
-    pub(crate) stage: Stage,
+    /// The step of the voice's way that is open on the Sound page.
+    pub(crate) step: Step,
     pub(crate) active_mix: Mix,
     /// The microphone whose sound the Mic page shows.
     pub(crate) sound_of: Source,
@@ -222,7 +259,7 @@ pub struct MicApp {
     pub(crate) grab: Option<Grab>,
     /// The control the mouse wheel turns.
     pub(crate) wheel: Option<Control>,
-    pub(crate) menu: Option<&'static str>,
+    pub(crate) menu: Option<SharedString>,
     pub(crate) confirm: Option<Confirm>,
 }
 
@@ -280,6 +317,13 @@ impl MicApp {
             way: hero::screen(),
             tube: hero::screen(),
             needles: Needles::default(),
+            history: Rc::default(),
+            live_land: Rc::new(RefCell::new(Land::live())),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            changed_at: None,
+            kept: None,
+            base: None,
             frame: None,
             started: Instant::now(),
             drawn: Instant::now(),
@@ -295,7 +339,7 @@ impl MicApp {
             all_calls: false,
             call_app: String::new(),
             page: Page::Mic,
-            stage: Stage::Mic,
+            step: Step::Compressor,
             active_mix: Mix::Stream,
             sound_of: Source::Xdm100,
             bank: 0,
@@ -394,9 +438,11 @@ impl MicApp {
                     self.calls = state.calls.clone();
                 }
                 self.state = state;
+                self.find_base();
                 self.hear_position(cx);
             }
             Update::Service(Event::Meters(meters)) => {
+                self.history.borrow_mut().hear(&meters);
                 self.output.update(meters.output);
                 for (peaks, read) in [
                     (&mut self.gate, meters.gate),
@@ -408,6 +454,9 @@ impl MicApp {
                 }
                 let [before, after] = meters.studio.peaks;
                 self.trail.borrow_mut().hear(before, after);
+                if self.page == Page::Mic {
+                    self.live_land.borrow_mut().hear(&meters.studio);
+                }
                 if self.page == Page::Voice {
                     self.lab.land.borrow_mut().hear(&meters.studio);
                 }
@@ -498,7 +547,126 @@ impl MicApp {
         cx.notify();
     }
 
+    fn whole(&self) -> Whole {
+        Whole { sound: self.settings.sound.clone(), studio: self.studio.clone() }
+    }
+
+    /// Call before a change, so that it can be undone.
+    fn remember(&mut self, cx: &Context<Self>) {
+        // A drag is one change, however long it takes.
+        if self.changed_at.is_none_or(|at| at.elapsed() > ONE_CHANGE && !cx.has_active_drag()) {
+            let now = self.kept.clone().unwrap_or_else(|| self.whole());
+            if self.undo.last().is_none_or(|(last, _)| *last != now) {
+                self.undo.push((now, self.base.clone()));
+            }
+            if self.undo.len() > UNDO_STEPS {
+                self.undo.remove(0);
+            }
+        }
+        // Turning something while the plain mic is heard makes a new sound from there.
+        self.kept = None;
+        self.redo.clear();
+        self.changed_at = Some(Instant::now());
+    }
+
+    fn put(&mut self, whole: Whole, cx: &mut Context<Self>) {
+        self.settings.sound = whole.sound;
+        self.edited = Some(Instant::now());
+        self.send(Request::Set(self.settings.clone()));
+        self.studio = whole.studio;
+        self.studio_edited = Some(Instant::now());
+        self.send(Request::SetStudio(self.studio.clone()));
+        self.changed_at = None;
+        self.find_base();
+        cx.notify();
+    }
+
+    pub(crate) fn can_undo(&self) -> [bool; 2] {
+        [!self.undo.is_empty(), !self.redo.is_empty()]
+    }
+
+    pub(crate) fn go_back(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let now = self.kept.take().unwrap_or_else(|| self.whole());
+        let (from, to) = if forward { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
+        let Some((whole, base)) = from.pop() else { return };
+        to.push((now, std::mem::replace(&mut self.base, base)));
+        self.put(whole, cx);
+    }
+
+    /// Let everyone hear the plain mic for a moment, and then the user's sound again.
+    pub(crate) fn hear_plain(&mut self, plain: bool, cx: &mut Context<Self>) {
+        match (plain, self.kept.take()) {
+            (true, None) => {
+                let whole = self.whole();
+                let mut other = whole.clone();
+                other.sound.enabled.clear();
+                other.studio.on = false;
+                self.kept = Some(whole);
+                self.put(other, cx);
+            }
+            (false, Some(whole)) => self.put(whole, cx),
+            (_, kept) => self.kept = kept,
+        }
+    }
+
+    pub(crate) fn sound_names(&self) -> Vec<String> {
+        let own = self.presets.keys().cloned();
+        own.chain(settings::builtin_presets().map(|(name, _)| name.to_owned())).collect()
+    }
+
+    fn saved(&self, name: &str) -> Option<Whole> {
+        let own = self.presets.get(name).map(|p| Whole {
+            sound: p.sound.clone(),
+            studio: p.studio.clone().unwrap_or_else(|| self.studio.clone()),
+        });
+        // The built-in ones say what the mic does, and leave studio sound out.
+        own.or_else(|| {
+            let (_, sound) = settings::builtin_presets().into_iter().find(|(n, _)| *n == name)?;
+            Some(Whole { sound, studio: Studio { on: false, ..self.studio.clone() } })
+        })
+    }
+
+    fn find_base(&mut self) {
+        if self.kept.is_some() {
+            return;
+        }
+        let now = self.whole();
+        let same = |name: &String| self.saved(name).is_some_and(|w| w == now);
+        if self.base.as_ref().is_some_and(same) {
+            return;
+        }
+        if let Some(name) = self.sound_names().into_iter().find(same) {
+            self.base = Some(name);
+        }
+    }
+
+    /// The sound in use, and whether it has been changed since it was saved.
+    pub(crate) fn sound_name(&self) -> (String, bool) {
+        let now = self.kept.clone().unwrap_or_else(|| self.whole());
+        match self.base.as_ref().and_then(|name| Some((name, self.saved(name)?))) {
+            Some((name, saved)) => (name.clone(), saved != now),
+            None => ("Not saved".into(), false),
+        }
+    }
+
+    pub(crate) fn use_sound(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(whole) = self.saved(name) else { return };
+        self.changed_at = None;
+        self.remember(cx);
+        self.base = Some(name.to_owned());
+        self.put(whole, cx);
+    }
+
+    /// Save the sound as it is now under this name.
+    pub(crate) fn save_sound(&mut self, name: String, cx: &mut Context<Self>) {
+        let now = self.kept.clone().unwrap_or_else(|| self.whole());
+        self.presets.insert(name.clone(), Preset { sound: now.sound, studio: Some(now.studio) });
+        self.base = Some(name);
+        self.store_presets(cx);
+    }
+
     pub(crate) fn edit_studio(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Studio)) {
+        self.remember(cx);
         change(&mut self.studio);
         self.studio_edited = Some(Instant::now());
         self.send(Request::SetStudio(self.studio.clone()));
@@ -571,6 +739,7 @@ impl MicApp {
         change: impl FnOnce(&mut Sound),
     ) {
         if self.sound_of == Source::Xdm100 {
+            self.remember(cx);
             self.edit(cx, |s| change(&mut s.sound));
         } else {
             let src = self.sound_of.clone();
@@ -955,10 +1124,12 @@ impl MicApp {
                 self.naming = None;
                 self.active_input = None;
                 if !text.is_empty() {
-                    let studio = (self.sound_of == Source::Xdm100).then(|| self.studio.clone());
-                    let preset = Preset { sound: self.sound().clone(), studio };
-                    self.presets.insert(text, preset);
-                    self.store_presets(cx);
+                    if self.sound_of == Source::Xdm100 {
+                        self.save_sound(text, cx);
+                    } else {
+                        self.presets.insert(text, Preset { sound: self.sound().clone(), studio: None });
+                        self.store_presets(cx);
+                    }
                 }
             }
             InputField::MarkerLabel => {
@@ -1114,7 +1285,7 @@ impl Render for MicApp {
             }));
         }
         let page = match self.page {
-            Page::Mic => mic_view::render(self, window, cx),
+            Page::Mic => sound_view::render(self, window, cx),
             Page::Voice => lab_view::render(self, window, cx),
             Page::Calls => calls_view::render(self, window, cx),
             Page::Dictation => dictation_view::render(self, window, cx),
@@ -1123,10 +1294,27 @@ impl Render for MicApp {
             Page::Recordings => recordings_view::render(self, window, cx),
             Page::Firmware => firmware_view::render(self, window, cx),
         };
+        let whole = self.page == Page::Mic;
+        let gap = px(if header::narrow(window) { 10. } else { 16. });
+        let body = div()
+            .id(self.page.name())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_h_full()
+                    .gap(gap)
+                    .p(gap)
+                    .children(header::notices(self, cx))
+                    // The Sound page fills the window, the others are as long as they need.
+                    .child(page.flex_none().when(whole, |s| s.flex_grow_1())),
+            );
         div()
             .size_full()
             .flex()
-            .flex_col()
             .bg(theme::chassis())
             .text_color(theme::text())
             .font_family(theme::BODY)
@@ -1134,22 +1322,29 @@ impl Render for MicApp {
             .line_height(px(20.))
             .on_action(cx.listener(|_, _: &Tab, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &TabBack, window, cx| window.focus_prev(cx)))
-            .child(header::render(self, cx))
+            .capture_any_mouse_down(cx.listener(|app, _, _, _| app.changed_at = None))
+            .on_action(cx.listener(|app, _: &Undo, _, cx| app.go_back(false, cx)))
+            .on_action(cx.listener(|app, _: &Redo, _, cx| app.go_back(true, cx)))
+            .on_action(cx.listener(|app, _: &FlipMute, _, _| {
+                if let Some(mic) = &app.state.mic {
+                    app.send(Request::Mute(!mic.muted));
+                }
+            }))
+            .on_action(cx.listener(|app, to: &GoTo, _, cx| {
+                if let Some(page) = header::page_at(app, to.0) {
+                    app.open_page(page, cx);
+                }
+            }))
+            .child(header::rail(self, window, cx))
             .child(
                 div()
-                    .id(self.page.name())
+                    .flex()
+                    .flex_col()
                     .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_5()
-                            .p_5()
-                            .children(header::notices(self, cx))
-                            .child(page),
-                    ),
+                    .min_w_0()
+                    .h_full()
+                    .child(header::strip(self, window, cx))
+                    .child(body),
             )
     }
 }

@@ -140,18 +140,26 @@ fn averaged(levels: &[[f32; 2]], reach: usize) -> Vec<[f32; 2]> {
         .collect()
 }
 
+/// A step the voice passes, and the colour it leaves on it. `None` where nothing is changed.
+#[derive(Clone, Copy)]
+pub struct Stop {
+    pub at: f32,
+    pub colour: Option<Rgb>,
+}
+
 /// What the voice passes on its way, as parts of the width.
 #[derive(Clone)]
 pub struct Way {
-    /// Where the light comes out of the mic.
+    /// Where the light comes out of the mic, and its colour there.
     pub start: f32,
-    /// Where studio sound, the effects and the apps begin.
-    pub gates: [f32; 3],
-    /// The colour of each stretch, or `None` where nothing is changed.
-    pub colours: [Option<Rgb>; 4],
-    pub effects: bool,
-    /// Programs that listen. With none the light fades away.
-    pub apps: usize,
+    pub colour: Rgb,
+    pub stops: Vec<Stop>,
+    /// Where it changes from the plain mic to studio sound.
+    pub studio: [f32; 2],
+    /// Where voice effects begin, when one is on.
+    pub effects: Option<f32>,
+    /// Where the light fades away, when no program listens.
+    pub ends: Option<f32>,
     pub live: bool,
     /// How far the loudest voice swings to each side, as a part of the height.
     pub swing: f32,
@@ -240,11 +248,10 @@ fn way_picture(w: usize, h: usize, middle: f32, way: &Way, trail: &Trail, clock:
     let gates: Vec<(usize, [f32; 4])> = columns
         .iter()
         .enumerate()
-        .flat_map(|(x, c)| {
-            c.gate.map(|(beam, on)| {
-                let tint = if on { c.colour } else { [0.14, 0.13, 0.12] };
-                (x, [tint[0], tint[1], tint[2], beam])
-            })
+        .map(|(x, c)| {
+            let (beam, tint) = c.gate;
+            let [r, g, b] = tint.unwrap_or([0.14, 0.13, 0.12]);
+            (x, [r, g, b, beam])
         })
         .filter(|(_, light)| light[3] > 0.01)
         .collect();
@@ -314,7 +321,8 @@ struct Column {
     power: f32,
     dust: f32,
     haze: f32,
-    gate: [(f32, bool); 3],
+    /// The nearest step: how bright its beam is here, and its colour.
+    gate: (f32, Option<Rgb>),
 }
 
 impl Column {
@@ -322,28 +330,26 @@ impl Column {
     fn at(x: usize, start: usize, w: usize, h: usize, middle: f32, levels: &[[f32; 2]], way: &Way, trail: &Trail, clock: f32) -> Self {
         let across = x as f32 / w as f32;
         let wide = 26.0 / (w * STEP) as f32;
-        let passed = way.gates.map(|g| smooth(g - wide, g + wide, across));
-        let mut colour = way.colours[0].unwrap_or([0.9; 3]);
-        for (to, part) in way.colours[1..].iter().zip(passed) {
-            if let Some(to) = to {
-                colour = blend(colour, *to, part);
-            }
-        }
-        let gate = std::array::from_fn(|i| {
-            let d = (across - way.gates[i]).abs() * (w * STEP) as f32;
-            (0.7 / (1.0 + d * d * 1.4), way.colours[i + 1].is_some())
+        let colour = way.stops.iter().filter_map(|s| s.colour.map(|c| (s.at, c))).fold(
+            way.colour,
+            |colour, (at, to)| blend(colour, to, 0.72 * smooth(at - wide, at + wide, across)),
+        );
+        let away = |stop: &Stop| (across - stop.at).abs();
+        let gate = way.stops.iter().min_by(|a, b| away(a).total_cmp(&away(b))).map_or((0.0, None), |stop| {
+            let d = away(stop) * (w * STEP) as f32;
+            (0.7 / (1.0 + d * d * 1.4), stop.colour)
         });
         let level = if x >= start { levels.get(x - start).copied().unwrap_or_default() } else { [0.0; 2] };
-        let part = passed[0];
+        let part = smooth(way.studio[0], way.studio[1], across);
         let heard = level[0] + (level[1] - level[0]) * part;
         let floor = trail.floor[0] + (trail.floor[1] - trail.floor[0]) * part;
         let voice = smooth(floor + 0.03, floor + 0.22, heard) * heard;
         // It grows out of the mic, and ends where nobody listens.
         let born = smooth(0.0, 70.0, x as f32 * STEP as f32 - (start * STEP) as f32);
-        let end = if way.apps == 0 { 1.0 - smooth(way.gates[2] - 0.05, way.gates[2] + 0.06, across) } else { 1.0 };
+        let end = way.ends.map_or(1.0, |at| 1.0 - smooth(at - 0.05, at + 0.06, across));
         let there = if way.live { born * end } else { 0.0 };
         let tall = h as f32 * (0.012 + way.swing * voice.powf(1.2)) * there;
-        let twist = if way.effects { passed[1] } else { 0.0 };
+        let twist = way.effects.map_or(0.0, |at| smooth(at - wide, at + wide, across));
         let fx = (x * STEP) as f32;
         let strands = std::array::from_fn(|k| {
             let n = k as f32;
@@ -521,10 +527,11 @@ mod tests {
         trail.floor = [0.4, 0.1];
         let way = Way {
             start: 0.28,
-            gates: [0.4, 0.6, 0.8],
-            colours: [Some([1.0; 3]); 4],
-            effects: true,
-            apps: 1,
+            colour: [1.0; 3],
+            stops: (0..10).map(|i| Stop { at: 0.3 + 0.07 * i as f32, colour: Some([1.0; 3]) }).collect(),
+            studio: [0.5, 0.8],
+            effects: Some(0.8),
+            ends: None,
             live: true,
             swing: 0.265,
             ground: [0.07; 3],

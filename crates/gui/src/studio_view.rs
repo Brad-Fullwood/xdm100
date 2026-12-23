@@ -1,10 +1,8 @@
-//! Studio sound on the Mic page: an equaliser drawn over the live spectrum, and the modules with
-//! one dial.
+//! Studio sound: the switches of its modules, and the equaliser drawn over the live spectrum.
 use crate::{
     app::MicApp,
     controls::{
-        Control, Look, about, button, dial, face, format, lamp, needle, note, on_plate, on_rack,
-        swing, tip, title, toggle,
+        Control, Look, about, button, dial, format, lamp, on_plate, tip, title,
     },
     hero::Shared,
     light::{self, Screen},
@@ -16,7 +14,6 @@ use gpui::{
     canvas, div, fill, point, prelude::*, px, relative, size,
 };
 use xdm100_core::{
-    protocol::Effect,
     studio::{Amount, BANDS, Band, EQ_FREQ, EQ_GAIN, EQ_Q, Eq, SPECTRUM, Studio, spectrum_freq},
 };
 
@@ -66,63 +63,6 @@ fn curve(gains: [f64; 5]) -> [Band; 5] {
     bands
 }
 
-/// The modules that change the sound now.
-pub fn running(studio: &Studio) -> Vec<&'static str> {
-    [
-        (studio.eq.on, "Equaliser"),
-        (studio.clean.on, "Noise removal"),
-        (studio.deess.on, "De-esser"),
-        (studio.steady.on, "Steady level"),
-    ]
-    .into_iter()
-    .filter(|(on, _)| *on && studio.on)
-    .map(|(_, name)| name)
-    .collect()
-}
-
-pub fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
-    let on = app.studio.on;
-    let mut rack = div().flex().flex_wrap().gap_3().child(equaliser(app, cx));
-    for module in [Module::Clean, Module::Deess, Module::Steady] {
-        rack = rack.child(plate_of(app, module, cx));
-    }
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_4()
-                .child(
-                    toggle(
-                        "studio",
-                        if on { "On in every app" } else { "Off: apps hear the plain mic" },
-                        on,
-                        on_rack(theme::live()),
-                        cx,
-                        flip_all,
-                    )
-                    .tooltip(tip(
-                        "Switch it off to compare with the plain mic. It delays your voice by \
-                         0.02 seconds, which nobody notices on a call.",
-                    ))
-                    .w(px(250.)),
-                )
-                .child(
-                    note(
-                        "Runs on this computer, after the modules in the mic. Every app hears it, \
-                         and the RØDE XDM-100 stays the microphone you pick in them.",
-                    )
-                    .flex_1()
-                    .min_w(px(280.)),
-                ),
-        )
-        .child(rack)
-}
-
 pub fn flip_all(app: &mut MicApp, cx: &mut Context<MicApp>) {
     app.edit_studio(cx, |s| {
         s.on = !s.on;
@@ -133,116 +73,6 @@ pub fn flip_all(app: &mut MicApp, cx: &mut Context<MicApp>) {
     });
 }
 
-fn head(app: &MicApp, name: &'static str, id: &'static str, on: bool, flip: fn(&mut Studio), cx: &mut Context<MicApp>) -> Div {
-    let mut skin = on_plate();
-    skin.accent = theme::red();
-    let shown = on && app.studio.on;
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(lamp(shown, theme::red(), 14.))
-                .child(title(name, 25.)),
-        )
-        .child(toggle(
-            id,
-            if shown { "On" } else { "Off" },
-            shown,
-            skin,
-            cx,
-            move |app, cx| app.edit_studio(cx, |s| switch(s, flip)),
-        ))
-}
-
-fn plate_of(app: &MicApp, module: Module, cx: &mut Context<MicApp>) -> Div {
-    let Amount { on, amount } = module.read(&app.studio);
-    let on = on && app.studio.on;
-    let meters = &app.studio_meters;
-    let (id, name, colour, words, meter, meaning) = match module {
-        Module::Clean => (
-            "clean",
-            "Noise removal",
-            theme::paint(9),
-            "Takes out fans, keyboards and traffic, also while you talk.",
-            needle(on.then_some(app.needles.clean)),
-            "How much noise it is taking out now, in dB.",
-        ),
-        Module::Deess => (
-            "deess",
-            "De-esser",
-            theme::paint(5),
-            "Softens sharp S and T sounds.",
-            needle(on.then_some(app.needles.deess)),
-            "How much it is softening an S now, in dB.",
-        ),
-        Module::Steady => (
-            "steady",
-            "Steady level",
-            theme::paint(3),
-            "Keeps you at one loudness when you lean back or turn away.",
-            swing(on.then_some(app.needles.steady)),
-            "How much it is turning you up or down now, in dB. The middle is no change.",
-        ),
-    };
-    let flip: fn(&mut Studio) = match module {
-        Module::Clean => |s| s.clean.on = !s.clean.on,
-        Module::Deess => |s| s.deess.on = !s.deess.on,
-        Module::Steady => |s| s.steady.on = !s.steady.on,
-    };
-    let gate_too = module == Module::Clean && on && app.settings.sound.enabled.contains(&Effect::Gate);
-    let hears = module == Module::Clean && on;
-    face(if on { colour } else { theme::faded(colour) })
-        .child(head(app, name, id, on, flip, cx))
-        .child(about(words))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_4()
-                .child(dial(Control::Studio(module), Some(amount), 104., on_plate().lit(on), cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .gap_3()
-                        .child(div().id(SharedString::from(format!("{id}-meter"))).tooltip(tip(meaning)).child(meter))
-                        .when(hears, |s| {
-                            let voice = meters.voice > 0.5;
-                            s.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(lamp(voice, theme::red(), 12.))
-                                    .child(about(if voice { "Hears a voice" } else { "Hears no voice" })),
-                            )
-                        }),
-                ),
-        )
-        .when(gate_too, |s| {
-            s.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(about("The noise gate in the mic is on too. You need only one.").flex_1().min_w_0())
-                    .child(button("gate-off", None, "Turn off the gate", Look::Ink, cx, |app, _, cx| {
-                        app.edit(cx, |s| {
-                            s.sound.enabled.remove(&Effect::Gate);
-                        })
-                    })),
-            )
-        })
-}
-
-const SCREEN: f32 = 250.0;
 const RATE: f64 = 48_000.0;
 
 /// Levels shown from the bottom of the screen to its top, in dB.
@@ -255,11 +85,11 @@ fn band_colour(band: usize) -> Hsla {
     theme::paint([6, 2, 5, 8, 1][band])
 }
 
-fn equaliser(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+/// The screen, the dials of the chosen point, and curves to start from.
+pub fn equaliser(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     let eq = &app.studio.eq;
     let on = eq.on && app.studio.on;
-    let colour = theme::paint(7);
-    let mut starts = div().flex().flex_wrap().items_center().gap_2().child("Start from");
+    let mut starts = div().flex().flex_wrap().gap_2();
     for (name, words, gains) in CURVES {
         let bands = curve(gains);
         let look = if eq.bands == bands { Look::InkChosen } else { Look::Ink };
@@ -283,42 +113,31 @@ fn equaliser(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     ] {
         dials = dials.child(dial(control, Some(value), 66., on_plate().lit(on), cx));
     }
-    face(if on { colour } else { theme::faded(colour) })
-        .w_full()
-        .flex_none()
-        .child(head(app, "Equaliser", "eq", on, |s| s.eq.on = !s.eq.on, cx))
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(screen(app, on, cx).flex_1().min_h(px(170.)))
         .child(
             div()
                 .flex()
+                .flex_none()
                 .flex_wrap()
                 .items_center()
-                .justify_between()
-                .gap_3()
-                .child(about("Shapes the tone of your voice. Drag a point up for more of it, down for less."))
-                .child(starts),
-        )
-        .child(screen(app, on, cx))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_4()
+                .gap_x_4()
+                .gap_y_2()
+                .child(dials)
                 .child(
                     div()
                         .flex()
                         .flex_1()
-                        .min_w(px(260.))
+                        .min_w(px(210.))
                         .items_center()
                         .gap_3()
                         .child(lamp(true, band_colour(band), 18.))
-                        .child(
-                            div()
-                                .child(title(name, 22.))
-                                .child(about(words)),
-                        ),
+                        .child(div().min_w_0().child(title(name, 22.)).child(about(words))),
                 )
-                .child(dials),
+                .child(div().flex().flex_col().gap_1().child(about("Start from")).child(starts)),
         )
 }
 
@@ -367,54 +186,55 @@ fn screen(app: &MicApp, on: bool, cx: &mut Context<MicApp>) -> Div {
         plot = plot.child(
             scale_label(label)
                 .left(relative(EQ_FREQ.position(freq) as f32))
-                .bottom(px(-1.))
-                .ml(px(4.)),
+                .bottom(px(-17.))
+                .ml(px(-8.)),
         );
     }
-    for gain in [6.0, 0.0, -6.0] {
+    for gain in [12.0, 6.0, 0.0, -6.0, -12.0] {
         plot = plot.child(
-            scale_label(format!("{gain:+.0} dB").replace("+0", "0"))
+            scale_label(format!("{gain:+.0}").replace("+0", "0 dB"))
                 .top(relative(1.0 - EQ_GAIN.position(gain) as f32))
-                .left(px(2.))
-                .mt(px(1.)),
+                .left(px(-34.))
+                .mt(px(-7.)),
         );
     }
     for (i, band) in bands.iter().enumerate() {
         plot = plot.child(handle(i, band, i == selected, on, cx));
     }
+    let key = |colour: Hsla, words: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(div().w(px(14.)).h(px(7.)).rounded_sm().bg(colour))
+            .child(div().text_size(px(12.5)).line_height(px(14.)).text_color(theme::text()).child(words))
+    };
     div()
-        .flex()
-        .flex_col()
-        .gap_2()
+        .relative()
+        // The scale stands beside the picture, not on it.
+        .pl(px(40.))
+        .pr(px(12.))
+        .pt(px(12.))
+        .pb(px(20.))
+        .rounded_md()
+        .bg(theme::well())
+        .border_2()
+        .border_color(theme::ink())
+        .child(plot)
         .child(
             div()
-                .w_full()
-                .h(px(SCREEN))
-                .px(px(14.))
-                .py(px(10.))
-                .rounded_md()
-                .bg(theme::well())
-                .border_2()
-                .border_color(theme::ink())
-                .child(plot),
-        )
-        .child(
-            div()
+                .absolute()
+                .top(px(8.))
+                .right(px(12.))
+                .px_2()
+                .py(px(3.))
+                .rounded_sm()
+                .bg(theme::well().opacity(0.75))
                 .flex()
-                .flex_wrap()
                 .gap_4()
-                .child(key_to(theme::exciter(), "Taken out of the plain mic"))
-                .child(key_to(theme::live(), if app.studio.on { "What apps hear" } else { "What apps hear: the plain mic, because studio sound is off" })),
+                .child(key(theme::exciter(), "Taken out"))
+                .child(key(theme::live(), if app.studio.on { "What apps hear" } else { "The plain mic: studio sound is off" })),
         )
-}
-
-fn key_to(colour: Hsla, words: &'static str) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(div().w(px(18.)).h(px(8.)).rounded_sm().border_1().border_color(theme::ink()).bg(colour))
-        .child(about(words))
 }
 
 fn scale_label(text: impl Into<SharedString>) -> Div {
@@ -562,7 +382,7 @@ fn paint_line(area: Bounds<Pixels>, heights: &[f32], width: f32, colour: Hsla, w
 }
 
 /// Levels as light, behind everything else on the screen.
-fn paint_spectra(area: Bounds<Pixels>, before: &[f32], after: &[f32], tube: &Shared<Screen>, window: &mut Window) {
+pub fn paint_spectra(area: Bounds<Pixels>, before: &[f32], after: &[f32], tube: &Shared<Screen>, window: &mut Window) {
     // The tube reaches to the edge of the screen, the scale does not.
     let height = |db: &f32| (db - FLOOR) / (CEILING - FLOOR);
     let heights = |levels: &[f32]| levels.iter().map(height).collect::<Vec<_>>();

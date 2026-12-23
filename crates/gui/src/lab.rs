@@ -144,6 +144,13 @@ impl Land {
         }
     }
 
+    /// The voice as it is now, with studio sound.
+    pub fn live() -> Self {
+        let mut land = Self::new();
+        land.go_live(true);
+        land
+    }
+
     /// A new recording, or the same one with another sound.
     fn show(&mut self, study: &Study, new: bool, processed: bool) {
         let after = Heights::of(&study.after);

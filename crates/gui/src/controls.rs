@@ -12,7 +12,7 @@ use gpui::{
     CursorStyle, Div, DragMoveEvent, Empty, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
     PathBuilder, Pixels, Point, Render, Role, ScrollEvent, SharedString, Stateful, Svg, Toggled,
     Window, anchored, canvas, deferred, div, fill, linear_color_stop, linear_gradient, point,
-    prelude::*, px, quad, size, svg,
+    prelude::*, px, quad, relative, size, svg,
 };
 use std::f32::consts::PI;
 use xdm100_core::{
@@ -415,7 +415,7 @@ pub fn dial(
         .flex()
         .flex_col()
         .items_center()
-        .w(px((diameter + 20.0).max(72.0)))
+        .w(px((diameter + 20.0).max(66.0)))
         .py_1()
         .when(value.is_none(), |s| s.opacity(0.6))
         .child(
@@ -564,6 +564,21 @@ pub fn led_row(level: f32, held: f32) -> Div {
         .w_full()
         .h(px(9.)),
     )
+}
+
+/// The numbers under [`led_row`].
+pub fn led_scale(colour: Hsla) -> Div {
+    div()
+        .relative()
+        .w_full()
+        .h(px(13.))
+        .text_size(px(11.5))
+        .line_height(px(13.))
+        .text_color(colour)
+        .children([-60, -48, -36, -24, -12].map(|db| {
+            div().absolute().left(relative((db + 60) as f32 / 60.)).child(format!("{db}"))
+        }))
+        .child(div().absolute().right_0().child("0 dB"))
 }
 
 /// How far a stage turns the sound down, in dB, on a needle meter. Dark without a reading.
@@ -808,18 +823,20 @@ pub fn blocked(id: &'static str, label: &'static str, why: impl Into<SharedStrin
 
 /// A rocker switch with its name beside it.
 pub fn toggle(
-    id: &'static str,
+    id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     on: bool,
     skin: Skin,
     cx: &mut Context<MicApp>,
     flip: impl Fn(&mut MicApp, &mut Context<MicApp>) + 'static,
 ) -> Stateful<Div> {
-    let label = label.into();
-    let lit = if skin.accent == theme::ink() { theme::red() } else { skin.accent };
+    let (id, label) = (id.into(), label.into());
+    let selector = id.to_string();
+    // Red is for muted, recording and deleting, so "on" is green on every colour of paint.
+    let lit = if skin.accent == theme::ink() { theme::live() } else { skin.accent };
     div()
         .id(id)
-        .debug_selector(move || id.into())
+        .debug_selector(move || selector)
         .role(Role::Switch)
         .aria_label(label.clone())
         .aria_toggled(if on { Toggled::True } else { Toggled::False })
@@ -926,21 +943,23 @@ pub fn choices<T: PartialEq + Clone + 'static>(
 /// A button that opens a list to pick from.
 pub fn menu(
     app: &MicApp,
-    id: &'static str,
+    id: impl Into<SharedString>,
     shown: impl Into<SharedString>,
     items: Vec<(SharedString, bool)>,
     cx: &mut Context<MicApp>,
     pick: impl Fn(&mut MicApp, usize, &mut Context<MicApp>) + Clone + 'static,
 ) -> Div {
-    let open = app.menu == Some(id);
+    let id = id.into();
+    let open = app.menu.as_ref() == Some(&id);
     let shown = shown.into();
+    let (selector, flips) = (id.to_string(), id.clone());
     div()
         .relative()
         .flex_none()
         .child(
             div()
-                .id(id)
-                .debug_selector(move || id.into())
+                .id(id.clone())
+                .debug_selector(move || selector)
                 .role(Role::ComboBox)
                 .aria_label(shown.clone())
                 .tab_index(0)
@@ -960,7 +979,7 @@ pub fn menu(
                 .hover(|s| s.border_color(theme::dim()))
                 .focus_visible(|s| s.border_color(theme::text()))
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    app.menu = (app.menu != Some(id)).then_some(id);
+                    app.menu = (app.menu.as_ref() != Some(&flips)).then(|| flips.clone());
                     cx.notify();
                 }))
                 .child(div().min_w_0().truncate().child(shown))

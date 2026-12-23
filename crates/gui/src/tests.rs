@@ -1,7 +1,8 @@
 //! Drives the window with a pretend mouse and keyboard, and checks what it asks the service for.
 use crate::{
-    app::{Confirm, MicApp, Page, Stage},
+    app::{Confirm, MicApp, Page},
     controls::Control,
+    sound_view::Step,
     voice::VoiceParam,
     workers::{
         Check, FirmwareCheck, FirmwareRequest, FirmwareTask, GainRequest, Progress, Update, Workers,
@@ -53,6 +54,7 @@ fn open(
         app.presets.clear();
         app
     });
+    cx.update(|_, cx| crate::app::bind_keys(cx));
     cx.simulate_resize(size(px(1280.), px(3600.)));
     app.update(cx, |app, cx| {
         app.receive(Update::Connected(true), cx);
@@ -91,9 +93,9 @@ fn click(cx: &mut VisualTestContext, id: &str) {
     cx.run_until_parked();
 }
 
-fn show(app: &Entity<MicApp>, cx: &mut VisualTestContext, stage: Stage) {
+fn show(app: &Entity<MicApp>, cx: &mut VisualTestContext, step: Step) {
     app.update(cx, |app, cx| {
-        app.stage = stage;
+        app.step = step;
         cx.notify();
     });
     cx.run_until_parked();
@@ -138,10 +140,10 @@ fn requests(sent: &Sent) -> Vec<Request> {
 #[gpui::test]
 fn every_page_draws_at_every_size(cx: &mut TestAppContext) {
     let (app, _, cx) = open(cx, OLD, Page::Mic);
-    for (width, height) in [(1280., 1648.), (1160., 860.), (760., 540.)] {
+    for (width, height) in [(2196., 1648.), (1896., 1000.), (1280., 1648.), (1160., 860.), (760., 540.)] {
         cx.simulate_resize(size(px(width), px(height)));
-        for stage in [Stage::Studio, Stage::Effects, Stage::Apps, Stage::Mic] {
-            show(&app, cx, stage);
+        for step in Step::ALL {
+            show(&app, cx, step);
         }
         for page in Page::ALL {
             app.update(cx, |app, cx| app.open_page(page, cx));
@@ -248,7 +250,7 @@ fn a_sound_can_be_saved_and_used_again(cx: &mut TestAppContext) {
 #[gpui::test]
 fn pedals_change_the_mixers_voice(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, OLD, Page::Mic);
-    show(&app, cx, Stage::Effects);
+    show(&app, cx, Step::Effects);
     click(cx, "pedal-reverb");
     let before = last_mixer(&sent).voice.reverb.expect("reverb on").mix;
     drag(cx, Control::Voice(VoiceParam::ReverbMix), 60.0, Modifiers::default());
@@ -546,9 +548,12 @@ fn an_app_is_given_the_voice_effects(cx: &mut TestAppContext) {
             app.receive(Update::Service(Event::State(state)), cx);
         });
         cx.run_until_parked();
-        show(&app, cx, Stage::Apps);
-        click(cx, "listener-155-1");
-        click(cx, "listener-155-0");
+        for item in ["listener-155-1", "listener-155-0"] {
+            if page == Page::Mic {
+                click(cx, "listener-155");
+            }
+            click(cx, item);
+        }
         assert_eq!(
             requests(&sent),
             vec![
@@ -675,7 +680,7 @@ fn last_studio(sent: &Sent) -> Studio {
 #[gpui::test]
 fn switching_one_studio_module_on_is_heard_and_brings_no_other(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, OLD, Page::Mic);
-    show(&app, cx, Stage::Studio);
+    show(&app, cx, Step::Equaliser);
     app.update(cx, |app, _| app.studio.clean.on = true);
     click(cx, "deess");
     let studio = last_studio(&sent);
@@ -691,7 +696,7 @@ fn switching_one_studio_module_on_is_heard_and_brings_no_other(cx: &mut TestAppC
 #[gpui::test]
 fn the_main_switch_never_does_nothing(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, OLD, Page::Mic);
-    show(&app, cx, Stage::Studio);
+    show(&app, cx, Step::Equaliser);
     click(cx, "studio");
     assert!(last_studio(&sent).is_active());
 }
@@ -699,7 +704,7 @@ fn the_main_switch_never_does_nothing(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_point_of_the_equaliser_follows_the_mouse(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, OLD, Page::Mic);
-    show(&app, cx, Stage::Studio);
+    show(&app, cx, Step::Equaliser);
     let from = centre(cx, "band-3");
     let plot = cx.debug_bounds("equaliser-plot").unwrap();
     let to = point(from.x + plot.size.width * 0.1, plot.top() + plot.size.height * 0.25);
@@ -735,7 +740,7 @@ fn spectra_are_asked_for_only_while_they_show(cx: &mut TestAppContext) {
 #[gpui::test]
 fn voice_effects_are_announced_and_turned_off_from_any_page(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, OLD, Page::Mic);
-    show(&app, cx, Stage::Effects);
+    show(&app, cx, Step::Effects);
     assert!(!on_screen(cx, "effects-off"));
     click(cx, "pedal-robot");
     app.update(cx, |app, cx| app.open_page(Page::Recordings, cx));
@@ -746,14 +751,136 @@ fn voice_effects_are_announced_and_turned_off_from_any_page(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-fn each_stop_on_the_voices_path_opens(cx: &mut TestAppContext) {
-    let (app, _, cx) = open(cx, OLD, Page::Mic);
-    for (stop, inside) in [("stage-1", "eq"), ("stage-2", "pedal-echo"), ("stage-0", "gate")] {
-        click(cx, stop);
-        assert!(on_screen(cx, inside), "{inside}");
+fn a_small_window_scrolls(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, Firmware::CURRENT, Page::Mic);
+    cx.simulate_resize(size(px(760.), px(540.)));
+    let before = centre(cx, "monitoring").y;
+    assert!(before > px(540.), "{before:?}");
+    // The mouse is over the step tiles, and over the picture that a drag changes.
+    for y in [300., 500.] {
+        let from = centre(cx, "monitoring").y;
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: point(px(400.), px(y)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-150.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(centre(cx, "monitoring").y < from - px(100.), "scrolled from {from:?} at {y}");
     }
-    click(cx, "stage-3");
-    app.update(cx, |app, _| assert_eq!(app.stage, Stage::Apps));
+    app.update(cx, |app, _| assert_eq!(app.page, Page::Mic));
+}
+
+#[gpui::test]
+fn each_step_opens_its_editor(cx: &mut TestAppContext) {
+    let (_, _, cx) = open(cx, OLD, Page::Mic);
+    let inside = [
+        "threshold", "threshold", "tone-point", "tone-point", "levels", "levels", "equaliser-plot", "levels",
+        "pedal-echo", "record-sample",
+    ];
+    for (i, inside) in inside.into_iter().enumerate() {
+        click(cx, &format!("step-{i}"));
+        assert!(on_screen(cx, inside), "{inside} in step {i}");
+    }
+}
+
+#[gpui::test]
+fn the_threshold_and_the_tone_are_dragged_on_the_picture(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
+    let pull = |cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>| {
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        for step in 1..=5 {
+            let part = step as f32 / 5.0;
+            let at = point(from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part);
+            cx.simulate_mouse_move(at, MouseButton::Left, Modifiers::default());
+        }
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    };
+    show(&app, cx, Step::Compressor);
+    let (from, plot) = (centre(cx, "threshold"), cx.debug_bounds("levels").unwrap());
+    pull(cx, from, point(from.x, plot.top() + plot.size.height * 0.2));
+    // The picture runs from 0 dB down to -66 dB.
+    let value = last_settings(&sent).sound.get(Param::CompressorThreshold);
+    assert!((value + 13.2).abs() < 0.6, "{value}");
+    show(&app, cx, Step::Exciter);
+    let (from, plot) = (centre(cx, "tone-point"), cx.debug_bounds("tone").unwrap());
+    pull(cx, from, point(from.x, plot.top() + plot.size.height * 0.75));
+    let sound = last_settings(&sent).sound;
+    assert!((sound.get(Param::ExciterMix) - 25.0).abs() < 2.0);
+    assert!((sound.get(Param::ExciterTune) - 3500.0).abs() < 120.0);
+}
+
+#[gpui::test]
+fn a_starting_point_sets_the_dials_and_switches_the_step_on(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
+    show(&app, cx, Step::Compressor);
+    click(cx, "start-radio");
+    let sound = last_settings(&sent).sound;
+    assert_eq!(sound.get(Param::CompressorRatio), 4.0);
+    assert!(sound.enabled.contains(&Effect::Compressor));
+}
+
+#[gpui::test]
+fn a_change_is_taken_back_and_done_again(cx: &mut TestAppContext) {
+    let (_, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
+    let param = Param::CompressorGain;
+    // One drag sends many values, and is one change.
+    drag(cx, Control::Param(param), 60.0, Modifiers::default());
+    let changed = last_settings(&sent).sound.get(param);
+    click(cx, "undo");
+    assert_eq!(last_settings(&sent).sound.get(param), 3.0);
+    click(cx, "redo");
+    assert_eq!(last_settings(&sent).sound.get(param), changed);
+    cx.simulate_keystrokes("ctrl-z");
+    cx.run_until_parked();
+    assert_eq!(last_settings(&sent).sound.get(param), 3.0);
+}
+
+#[gpui::test]
+fn the_plain_mic_is_heard_for_a_moment_and_nothing_is_lost(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
+    click(cx, "compressor");
+    click(cx, "clean");
+    let mine = app.read_with(cx, |app, _| (app.settings.sound.clone(), app.studio.clone()));
+    app.update(cx, |app, _| {
+        let preset = xdm100_core::settings::Preset { sound: mine.0.clone(), studio: Some(mine.1.clone()) };
+        app.presets.insert("Mine".into(), preset);
+        app.base = Some("Mine".into());
+    });
+    requests(&sent);
+    click(cx, "compare-1");
+    assert!(last_settings(&sent).sound.enabled.is_empty());
+    app.read_with(cx, |app, _| {
+        assert!(!app.studio.on);
+        assert_eq!(app.sound_name(), ("Mine".into(), false));
+    });
+    click(cx, "compare-0");
+    app.read_with(cx, |app, _| assert_eq!((app.settings.sound.clone(), app.studio.clone()), mine));
+}
+
+#[gpui::test]
+fn a_changed_sound_goes_back_to_how_it_was_saved(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
+    app.update(cx, |app, cx| {
+        let preset = xdm100_core::settings::Preset {
+            sound: app.settings.sound.clone(),
+            studio: Some(app.studio.clone()),
+        };
+        app.presets.insert("Mine".into(), preset);
+        app.use_sound("Mine", cx);
+    });
+    cx.run_until_parked();
+    assert!(!on_screen(cx, "revert-preset"));
+    drag(cx, Control::Param(Param::CompressorGain), 60.0, Modifiers::default());
+    app.read_with(cx, |app, _| assert_eq!(app.sound_name(), ("Mine".into(), true)));
+    requests(&sent);
+    click(cx, "revert-preset");
+    assert_eq!(last_settings(&sent).sound.get(Param::CompressorGain), 3.0);
+    // A saved sound is thrown away only after a yes.
+    click(cx, "forget-Mine");
+    app.read_with(cx, |app, _| assert!(app.presets.contains_key("Mine")));
+    click(cx, "forget-no");
+    app.read_with(cx, |app, _| assert!(app.presets.contains_key("Mine")));
 }
 
 fn last_calls(sent: &Sent) -> CallSettings {

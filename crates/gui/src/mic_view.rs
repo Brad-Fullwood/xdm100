@@ -1,69 +1,25 @@
-//! The Mic page follows the voice: a rack of painted modules for the sound made inside the mic, then
-//! studio sound, a row of pedals for the voice effects, and the programs that hear the result.
+//! Around the steps of the Sound page: the mic's own controls, the pedals, and the programs that hear
+//! the result.
 use crate::{
-    app::{Assist, InputField, MicApp, Stage},
+    app::{Assist, MicApp},
     controls::{
-        Control, Look, about, blocked, button, choices, dial, face, icon, lamp, led_row, needle, note, on_plate,
+        Control, Look, about, blocked, button, choices, dial, face, icon, lamp, led_row, led_scale, menu, note, on_plate,
         on_rack, panel, plate, tip, title, toggle,
     },
-    hero,
-    theme, tune_view,
+    theme,
     voice::{Pedal, ROOMS},
     workers::{GainRequest, LISTEN},
 };
-use gpui::{Context, Div, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Hsla, SharedString, div, prelude::*, px};
 use xdm100_core::{
-    ipc::{Hears, Request},
-    mixer::{Mix, Source, Voice},
-    protocol::{Effect, Firmware},
-    settings::{self, ButtonMode, HighPass, Param, Sound},
+    ipc::{Hears, Listener, Request},
+    mixer::{Mix, Voice},
+    protocol::Firmware,
+    settings::{ButtonMode, HighPass},
 };
 
-pub const RACK: [Effect; 4] = [Effect::Gate, Effect::Compressor, Effect::Exciter, Effect::BigBottom];
-
-pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
-    let xdm = app.sound_of == Source::Xdm100;
-    // Another mic has only the modules, which the mixer runs for it.
-    let stage = if xdm { app.stage } else { Stage::Mic };
-    div()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .children(which_mic(app, cx))
-        .child(if xdm {
-            hero::render(app, window, cx)
-        } else {
-            note(
-                "This mic has no processing of its own, so these modules run in the mixer. Apps \
-                 hear them through the mixer's microphones.",
-            )
-        })
-        .map(|page| {
-            if xdm && let Some(tune) = &app.state.tune {
-                return page.child(tune_view::render(app, tune, cx));
-            }
-            page.child(presets(app, window, cx)).child(match stage {
-                Stage::Mic => modules(app, xdm, cx),
-                Stage::Studio => crate::studio_view::render(app, cx),
-                Stage::Effects => pedals(app, cx),
-                Stage::Apps => listeners(app, cx),
-            })
-        })
-}
-
-fn modules(app: &MicApp, xdm: bool, cx: &mut Context<MicApp>) -> Div {
-    let mut rack = div().flex().flex_wrap().gap_3().child(input(app, xdm, cx));
-    for effect in RACK {
-        rack = rack.child(module(app, effect, cx));
-    }
-    if xdm {
-        rack = rack.child(headphones(app, cx));
-    }
-    rack
-}
-
 /// Shown when the mixer has more microphones than the XDM-100.
-fn which_mic(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
+pub fn which_mic(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
     let mics: Vec<_> = app
         .mixer
         .channels
@@ -79,97 +35,7 @@ fn which_mic(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
     })
 }
 
-fn presets(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
-    let mut row = div().flex().flex_wrap().items_center().gap_2().child(
-        div()
-            .mr_1()
-            .text_color(theme::dim())
-            .child("Start from a preset"),
-    );
-    let builtin = settings::builtin_presets();
-    for (name, sound) in &builtin {
-        let on = app.sound() == sound;
-        let sound = sound.clone();
-        let look = if on { Look::Lit(theme::cream()) } else { Look::Quiet };
-        let id = format!("preset-{name}");
-        row = row.child(
-            button(id, None, *name, look, cx, move |app, _, cx| {
-                app.edit_sound(cx, |s| *s = sound.clone())
-            })
-            .tooltip(tip(if sound_is_plain(&builtin, name) {
-                "Everything off: the plain sound of the mic."
-            } else {
-                "The sound RØDE sets the mic to when it leaves the factory."
-            })),
-        );
-    }
-    let xdm = app.sound_of == Source::Xdm100;
-    for (name, preset) in &app.presets {
-        let studio = preset.studio.clone().filter(|_| xdm);
-        let on = *app.sound() == preset.sound && studio.as_ref().is_none_or(|s| *s == app.studio);
-        let look = if on { Look::Lit(theme::cream()) } else { Look::Quiet };
-        let (sound, delete) = (preset.sound.clone(), name.clone());
-        row = row.child(
-            div()
-                .flex()
-                .gap(px(2.))
-                .child(button(
-                    format!("preset-{name}"),
-                    None,
-                    name.clone(),
-                    look,
-                    cx,
-                    move |app, _, cx| {
-                        app.edit_sound(cx, |s| *s = sound.clone());
-                        if let Some(studio) = studio.clone() {
-                            app.edit_studio(cx, |s| *s = studio);
-                        }
-                    },
-                ))
-                .child(
-                    button(format!("forget-{name}"), Some("x"), "", Look::Quiet, cx, move |app, _, cx| {
-                        app.presets.remove(&delete);
-                        app.store_presets(cx);
-                    })
-                    .tooltip(tip(format!("Delete the preset \"{name}\""))),
-                ),
-        );
-    }
-    if app.naming.is_some() {
-        row.child(app.text_field(
-            "preset-name",
-            InputField::PresetName,
-            "Name this sound",
-            px(200.),
-            window,
-            cx,
-        ))
-        .child(button("keep-preset", Some("check"), "Save", Look::Lit(theme::amber()), cx, |app, _, cx| {
-            app.accept(InputField::PresetName, cx)
-        }))
-        .child(button("cancel-preset", None, "Cancel", Look::Quiet, cx, |app, _, cx| {
-            app.naming = None;
-            cx.notify();
-        }))
-    } else {
-        row.child(
-            button("save-preset", Some("plus"), "Save current sound", Look::Quiet, cx, |app, window, cx| {
-                app.naming = Some(String::new());
-                app.type_into(InputField::PresetName, window, cx);
-            })
-            .tooltip(tip("Keeps the settings of the modules below under a name.")),
-        )
-    }
-}
-
-fn sound_is_plain(builtin: &[(&str, Sound)], name: &str) -> bool {
-    builtin
-        .iter()
-        .any(|(n, sound)| *n == name && sound.enabled.is_empty())
-}
-
-fn input(app: &MicApp, xdm: bool, cx: &mut Context<MicApp>) -> Div {
-    let listening = matches!(app.assist, Assist::Listening);
+pub fn input(app: &MicApp, xdm: bool, cx: &mut Context<MicApp>) -> Div {
     let high_pass = [
         (HighPass::Off, "Off".into()),
         (HighPass::Low, "75 Hz".into()),
@@ -185,49 +51,88 @@ fn input(app: &MicApp, xdm: bool, cx: &mut Context<MicApp>) -> Div {
         Some(i) => (Control::Trim(i), Some(app.mixer.channels[i].gain)),
         None => (Control::Gain, None),
     };
-    let mut side = div().flex().flex_col().flex_1().min_w_0().gap_2();
-    if xdm {
-        side = side.child(match (&app.assist, app.gain) {
-            (_, None) => blocked("assist", "Gain assist", "Connect the mic first").into_any_element(),
-            (Assist::Listening, _) => blocked("assist", "Listening", "Keep talking").into_any_element(),
-            _ => button("assist", Some("mic"), "Gain assist", Look::InkChosen, cx, |app, _, cx| {
-                app.assist = Assist::Listening;
-                let _ = app.workers.gain.send(GainRequest::Assist);
-                cx.notify();
-            })
-            .into_any_element(),
-        });
-        side = side.child(about(match &app.assist {
-            Assist::Idle => format!("Press, then talk normally for {} seconds.", LISTEN.as_secs()),
-            Assist::Listening => "Talk now, at the volume you use on calls.".into(),
-            Assist::Done(result) => result.clone(),
-        }));
-    }
     let level = if xdm {
         [app.output.level, app.output.held]
     } else {
         let peaks = app.channel_meters.get(&app.sound_of.key());
         peaks.map_or([crate::app::SILENT; 2], |p| [p[0].level, p[0].held])
     };
+    let (words, colour) = match &app.assist {
+        Assist::Listening => ("Talk now, as you do on calls".to_owned(), theme::live()),
+        Assist::Done(result) if !xdm || app.output.held < crate::history::FLOOR => (result.clone(), theme::live()),
+        _ if !xdm => ("How loud this mic is".to_owned(), theme::ink()),
+        _ => verdict(app),
+    };
     face(theme::cream())
-        .child(title("Input", 25.))
-        .child(about("How sensitive the mic is, and a filter that removes rumble from desks, fans and traffic."))
+        .flex_auto()
+        .min_w(px(270.))
+        .px(px(18.))
+        .py(px(16.))
+        .child(title("The mic", 25.))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_4()
-                .child(dial(gain.0, gain.1, 104., on_plate(), cx))
-                .child(side),
+                .justify_between()
+                .gap_3()
+                .child(dial(gain.0, gain.1, 108., on_plate(), cx))
+                .when(xdm, |s| {
+                    s.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap_2()
+                            .child(match (&app.assist, app.gain) {
+                                (_, None) => blocked("assist", "Set it for me", "Connect the mic first").into_any_element(),
+                                (Assist::Listening, _) => blocked("assist", "Listening", "Keep talking").into_any_element(),
+                                _ => button("assist", Some("wand"), "Set it for me", Look::InkChosen, cx, |app, _, cx| {
+                                    app.assist = Assist::Listening;
+                                    let _ = app.workers.gain.send(GainRequest::Assist);
+                                    cx.notify();
+                                })
+                                .tooltip(tip(format!(
+                                    "Press, then talk normally for {} seconds. It finds the right gain for your voice.",
+                                    LISTEN.as_secs()
+                                )))
+                                .into_any_element(),
+                            })
+                            .child(about("How sensitive the mic is.")),
+                    )
+                }),
         )
-        .child(led_row(level[0], level[1]))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(led_row(level[0], level[1]))
+                .child(led_scale(theme::ink())),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_h(px(34.))
+                .child(lamp(true, colour, 13.))
+                .child(about(words).flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD)),
+        )
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap_3()
-                .child(div().child("Cut rumble below"))
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .id("rumble")
+                        .tooltip(tip("Removes the low rumble of desks, fans and traffic below this pitch. Voices start above it."))
+                        .child("Cut rumble"),
+                )
                 .child(choices(
                     "high-pass",
                     high_pass,
@@ -237,218 +142,100 @@ fn input(app: &MicApp, xdm: bool, cx: &mut Context<MicApp>) -> Div {
                     |app, to, cx| app.edit_sound(cx, |s| s.high_pass = to),
                 )),
         )
-        .when(listening, |s| s.opacity(0.95))
 }
 
-struct Face {
-    id: &'static str,
-    name: &'static str,
-    colour: Hsla,
-    about: &'static str,
-    dials: &'static [Param],
-}
-
-pub fn name_of(effect: Effect) -> &'static str {
-    describe(effect).name
-}
-
-fn describe(effect: Effect) -> Face {
-    use Param::*;
-    match effect {
-        Effect::Gate => Face {
-            id: "gate",
-            name: "Noise gate",
-            colour: theme::gate(),
-            about: "Turns the mic down while you are not talking, so keyboards and fans stay out.",
-            dials: &[
-                GateThreshold,
-                GateRange,
-                GateAttack,
-                GateHold,
-                GateRelease,
-                GateHysteresis,
-            ],
-        },
-        Effect::Compressor => Face {
-            id: "compressor",
-            name: "Compressor",
-            colour: theme::compressor(),
-            about: "Evens out your voice: quiet words come up, loud ones come down.",
-            dials: &[
-                CompressorThreshold,
-                CompressorRatio,
-                CompressorAttack,
-                CompressorRelease,
-                CompressorGain,
-            ],
-        },
-        Effect::Exciter => Face {
-            id: "exciter",
-            name: "Aural Exciter",
-            colour: theme::exciter(),
-            about: "Adds sparkle, so your voice is crisp and easy to follow.",
-            dials: &[ExciterMix, ExciterTune],
-        },
-        Effect::BigBottom => Face {
-            id: "big-bottom",
-            name: "Big Bottom",
-            colour: theme::big_bottom(),
-            about: "Adds warmth and depth, like a radio presenter.",
-            dials: &[BigBottomDrive, BigBottomTune],
-        },
+/// Whether the level is right, in words, from what was said in the last seconds.
+fn verdict(app: &MicApp) -> (String, Hsla) {
+    if app.state.mic.is_none() {
+        return ("The mic is not plugged in".into(), theme::amber());
     }
-}
-
-fn module(app: &MicApp, effect: Effect, cx: &mut Context<MicApp>) -> Div {
-    let spec = describe(effect);
-    let sound = app.sound();
-    let on = sound.enabled.contains(&effect);
-    let in_mic = app.sound_of == Source::Xdm100;
-    let needs_mixer =
-        effect == Effect::Gate && in_mic && app.firmware().is_some_and(|f| !f.can_set(effect));
-    let reduction = match effect {
-        Effect::Gate => app.needles.gate,
-        Effect::Compressor => app.needles.compressor,
-        _ => 0.0,
+    if app.state.mic.as_ref().is_some_and(|m| m.muted) {
+        return ("Muted".into(), theme::red());
+    }
+    let (words, colour) = match app.history.borrow().loudness(6.0) {
+        None => ("Say something to check your level", theme::amber()),
+        Some([loudest, _]) if loudest > -1.0 => ("Too loud: it distorts. Turn the gain down", theme::red()),
+        Some([loudest, _]) if loudest > -4.0 => ("Close to the limit. A little less gain is safer", theme::amber()),
+        Some([_, most]) if most < -36.0 => ("Very quiet. Come closer, or turn the gain up", theme::red()),
+        Some([_, most]) if most < -28.0 => ("A little quiet. A hand's width from the mic is best", theme::amber()),
+        Some(_) => ("A good level", theme::live()),
     };
-    let reduction = (on && in_mic).then_some(reduction);
-    let mut dials = div().grid().grid_cols(spec.dials.len().min(3) as u16).gap_y_2();
-    let diameter = if spec.dials.len() > 2 { 66. } else { 100. };
-    for &param in spec.dials {
-        dials = dials.child(div().flex().justify_center().child(dial(
-            Control::Param(param),
-            Some(sound.get(param)),
-            diameter,
-            on_plate().lit(on),
-            cx,
-        )));
-    }
-    let colour = if on { spec.colour } else { theme::faded(spec.colour) };
-    let mut switch_skin = on_plate();
-    switch_skin.accent = theme::red();
-    face(colour)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(lamp(on, theme::red(), 14.))
-                        .child(title(spec.name, 25.)),
-                )
-                .child(toggle(
-                    spec.id,
-                    if on { "On" } else { "Off" },
-                    on,
-                    switch_skin,
-                    cx,
-                    move |app, cx| app.edit_sound(cx, |s| s.toggle(effect)),
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .justify_between()
-                .gap_3()
-                .child(about(spec.about).flex_1().min_w_0())
-                .when(matches!(effect, Effect::Gate | Effect::Compressor) && in_mic, |s| {
-                    s.child(
-                        div()
-                            .id(spec.id)
-                            .flex_none()
-                            .tooltip(tip("How much it is turning you down now, in dB."))
-                            .child(needle(reduction)),
-                    )
-                }),
-        )
-        .child(dials)
-        .when(needs_mixer, |s| {
-            s.child(about(
-                "These dials reach other apps after the firmware update. Until then they work in \
-                 the mixer and in recordings.",
-            ))
-        })
+    (words.into(), colour)
 }
 
-fn headphones(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+pub fn headphones(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     let able = app.firmware().is_none_or(Firmware::can_monitor);
     let on = app.settings.monitoring && able;
-    let mut skin = on_plate();
-    skin.accent = theme::red();
     let presses = [
         (ButtonMode::Mute, "Mutes the mic".into()),
         (ButtonMode::Monitor, "Hear yourself".into()),
     ];
     let level = able.then_some(app.settings.monitor_level);
     face(if on { theme::phones() } else { theme::faded(theme::phones()) })
+        .flex_auto()
+        .min_w(px(270.))
+        .px(px(18.))
+        .py(px(16.))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(lamp(on, theme::red(), 14.))
-                        .child(title("Hear yourself", 25.)),
-                )
+                .child(title("Hear yourself", 25.))
                 .child(if able {
-                    toggle(
-                        "monitoring",
-                        if on { "On" } else { "Off" },
-                        on,
-                        skin,
-                        cx,
-                        |app, cx| app.edit(cx, |s| s.monitoring = !s.monitoring),
-                    )
+                    toggle("monitoring", if on { "On" } else { "Off" }, on, on_plate(), cx, |app, cx| {
+                        app.edit(cx, |s| s.monitoring = !s.monitoring)
+                    })
                 } else {
                     div().id("monitoring-needs-update").child("Needs firmware 1.1.0")
                 }),
         )
-        .child(about("Plays your voice in headphones plugged into the mic, with no delay."))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_4()
-                .child(dial(Control::MonitorLevel, level, 100., on_plate().lit(on), cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child("Pressing the knob on the mic")
-                        .child(choices(
-                            "knob-press",
-                            presses,
-                            &app.settings.button,
-                            theme::phones(),
-                            cx,
-                            |app, to, cx| app.edit(cx, |s| s.button = to),
-                        )),
-                ),
+                .gap_3()
+                .child(dial(Control::MonitorLevel, level, 78., on_plate().lit(on), cx))
+                .child(about("In headphones plugged into the mic, with no delay.").flex_1().min_w_0()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(about("Pressing the knob on the mic"))
+                .child(choices("knob-press", presses, &app.settings.button, theme::phones(), cx, |app, to, cx| {
+                    app.edit(cx, |s| s.button = to)
+                })),
         )
 }
 
-fn pedals(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+/// The six pedals as the editor of the Voice effects step.
+pub fn pedals(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let gap = px(12.);
+    let boxes = Pedal::ALL.map(|pedal| pedal_box(&app.mixer.voice, false, pedal, cx).min_w_0());
     div()
         .flex()
         .flex_col()
-        .gap_3()
-        .child(note(
-            "Pedals for fun and for streams. While one is on, every app hears you through it, \
-             calls included. A yellow bar at the top reminds you.",
-        ))
-        .child(pedal_row(&app.mixer.voice, false, cx))
+        .gap(gap)
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_4()
+                .child(title("Voice effects", 28.))
+                .child(note("Every app hears these, calls too. A yellow button at the top shows while one is on.").flex_1().min_w_0()),
+        )
+        .child(
+            div()
+                .grid()
+                .grid_cols(3)
+                .gap(gap)
+                .flex_1()
+                .children(boxes),
+        )
 }
 
 /// Programs that use a microphone. With the mixer on, each has a choice of what it hears.
@@ -520,6 +307,72 @@ pub fn listeners(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         })
 }
 
+/// The same in a column: one row for each program, however many streams it opens.
+pub fn hearers(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let mut programs: Vec<(&str, Vec<&Listener>)> = Vec::new();
+    for listener in &app.state.listeners {
+        match programs.iter_mut().find(|(name, _)| *name == listener.name) {
+            Some((_, more)) => more.push(listener),
+            None => programs.push((&listener.name, vec![listener])),
+        }
+    }
+    let mixing = app.mixer.enabled;
+    let mut list = div().id("hearers").flex().flex_col().gap_2().flex_1().min_h_0().overflow_y_scroll();
+    for (name, streams) in &programs {
+        let first = streams[0];
+        let what = match &first.hears {
+            Hears::Other(mic) => format!("Uses {mic}"),
+            _ if mixing => "Hears".into(),
+            _ => "Hears your voice, as set here".into(),
+        };
+        let ids: Vec<u32> = streams.iter().map(|l| l.id).collect();
+        let ways = [("Your voice", Hears::Xdm100), ("Call mix", Hears::Mix(Mix::Chat)), ("Stream mix", Hears::Mix(Mix::Stream))];
+        let shown = ways.iter().find(|(_, h)| *h == first.hears).map_or("Another mic", |(n, _)| n);
+        let items = ways.iter().map(|(n, h)| ((*n).into(), *h == first.hears)).collect();
+        let row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(theme::raised().opacity(0.55))
+            .child(lamp(first.hears != Hears::Other(String::new()), theme::live(), 12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(title((*name).to_owned(), 18.).truncate())
+                    .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(theme::dim()).truncate().child(what)),
+            )
+            .when(mixing, |s| {
+                s.child(menu(app, format!("listener-{}", first.id), shown, items, cx, move |app, i, cx| {
+                    let hears = ways[i].1.clone();
+                    let to = if let Hears::Mix(mix) = hears { Some(mix) } else { None };
+                    for id in &ids {
+                        if let Some(l) = app.state.listeners.iter_mut().find(|l| l.id == *id) {
+                            l.hears = hears.clone();
+                        }
+                        app.send(Request::RouteListener { id: *id, to });
+                    }
+                    cx.notify();
+                }))
+            });
+        list = list.child(row);
+    }
+    panel()
+        .flex_1()
+        .min_w(px(280.))
+        .min_h(px(150.))
+        .child(title("Who hears you", 23.))
+        .child(if programs.is_empty() {
+            note("No app uses the mic now. Start a call or a recording and it shows up here.").into_any_element()
+        } else {
+            list.into_any_element()
+        })
+}
+
 fn paint_of(pedal: Pedal) -> Hsla {
     match pedal {
         Pedal::Reverb => theme::big_bottom(),
@@ -548,66 +401,64 @@ fn pedal_box(voice: &Voice, of_pad: bool, pedal: Pedal, cx: &mut Context<MicApp>
         if of_pad { "pad-pedal" } else { "pedal" },
         pedal.label().to_lowercase()
     );
-    let mut dials = div().flex().flex_wrap().justify_center().gap_1();
+    let mut dials = div().flex().flex_wrap().justify_center();
     for &param in pedal.params() {
         let control = if of_pad { Control::PadVoice(param) } else { Control::Voice(param) };
         let diameter = match pedal.params().len() {
-            1 => 96.,
-            2 => 60.,
-            _ => 44.,
+            _ if of_pad => 48.,
+            1 => 84.,
+            5.. => 44.,
+            _ => 62.,
         };
         dials = dials.child(dial(control, param.get(voice), diameter, on_plate().lit(on), cx));
     }
-    plate(if on { colour } else { theme::faded(colour) })
-        .flex_1()
-        .min_w(px(if of_pad { 180. } else { 186. }))
-        .items_center()
-        .gap_2()
-        .px(px(12.))
-        .pt(px(14.))
-        .pb(px(18.))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_2()
-                .child(lamp(on, theme::red(), 12.))
-                .child(title(pedal.label(), 24.))
-                .child(about(pedal.about()).text_center().px_2().min_h(px(38.))),
-        )
-        .child(dials)
-        .when(on && pedal == Pedal::Reverb, |s| {
+    let kind = match pedal {
+        _ if !on => None,
+        Pedal::Reverb => {
             let room = voice.reverb.as_ref().map(|r| r.room).unwrap_or_default();
             let at = ROOMS.iter().position(|(r, _)| *r == room).unwrap_or(0);
             let id = if of_pad { "pad-room" } else { "room" };
-            s.child(
-                button(id, None, ROOMS[at].1, Look::Ink, cx, move |app, _, cx| {
-                    app.edit_voice(of_pad, cx, |v| {
-                        if let Some(reverb) = &mut v.reverb {
-                            reverb.room = ROOMS[(at + 1) % ROOMS.len()].0;
-                        }
-                    })
+            let next = button(id, None, ROOMS[at].1, Look::Ink, cx, move |app, _, cx| {
+                app.edit_voice(of_pad, cx, |v| {
+                    if let Some(reverb) = &mut v.reverb {
+                        reverb.room = ROOMS[(at + 1) % ROOMS.len()].0;
+                    }
                 })
-                .tooltip(tip("The size of the space. Click for the next one.")),
-            )
-        })
-        .when(on && pedal == Pedal::Robot, |s| {
+            });
+            Some(next.tooltip(tip("The size of the space. Click for the next one.")))
+        }
+        Pedal::Robot => {
             let kind = voice.robot.as_ref().map_or(1, |r| r.kind);
             let id = if of_pad { "pad-robot-kind" } else { "robot-kind" };
-            s.child(
-                button(id, None, format!("Robot {kind}"), Look::Ink, cx, move |app, _, cx| {
-                    app.edit_voice(of_pad, cx, |v| {
-                        if let Some(robot) = &mut v.robot {
-                            robot.kind = kind % 3 + 1;
-                        }
-                    })
+            let next = button(id, None, format!("Robot {kind}"), Look::Ink, cx, move |app, _, cx| {
+                app.edit_voice(of_pad, cx, |v| {
+                    if let Some(robot) = &mut v.robot {
+                        robot.kind = kind % 3 + 1;
+                    }
                 })
-                .tooltip(tip("There are three robots. Click for the next one.")),
-            )
-        })
-        .child(div().flex_1())
-        .child(foot_switch(id, pedal, of_pad, on, cx))
+            });
+            Some(next.tooltip(tip("There are three robots. Click for the next one.")))
+        }
+        _ => None,
+    };
+    plate(if on { colour } else { theme::faded(colour) })
+        .flex_1()
+        .min_w(px(if of_pad { 180. } else { 186. }))
+        .gap_1()
+        .px(px(18.))
+        .py(px(12.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(lamp(on, theme::live(), 12.))
+                .child(title(pedal.label(), 24.).flex_1().min_w_0())
+                .children(kind)
+                .child(foot_switch(id, pedal, of_pad, on, cx)),
+        )
+        .child(about(pedal.about()))
+        .child(div().flex_1().flex().items_center().justify_center().child(dials))
 }
 
 /// The big round stomp switch.
@@ -627,7 +478,7 @@ fn foot_switch(
         .aria_label(pedal.label())
         .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
         .tab_index(0)
-        .mt_1()
+        .flex_none()
         .size(px(46.))
         .rounded_full()
         .flex()
