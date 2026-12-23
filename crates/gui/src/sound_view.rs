@@ -693,7 +693,12 @@ fn sign(app: &MicApp, step: Step, part: f32) -> Div {
         return gauge(app, step, part);
     }
     let colour = if is_open(app, step) { theme::ink() } else { step.colour() };
-    // The mic does not say how much it adds in dB, so the first two show where and roughly how much.
+    // The mic does not say how much it adds in dB, so the first two show where and roughly how much. Muted they stay.
+    let part = match step {
+        Step::Exciter => app.sound().get(Param::ExciterMix) as f32 / 100.0,
+        Step::BigBottom => app.sound().get(Param::BigBottomDrive) as f32 / 100.0,
+        _ => part,
+    };
     let heights: Vec<f32> = match step {
         Step::Equaliser => studio_view::curve_of(&app.studio.eq.bands),
         _ => (0..=24)
@@ -811,8 +816,8 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
         .min_h_0()
         .gap_3()
         .child(
-            div().flex().flex_none().items_center().gap_2().child(title("Sounds", 23.)).when(app.naming.is_none(), |s| {
-                s.child(div().flex_1()).when(xdm, |s| {
+            div().flex().flex_none().items_center().gap(px(6.)).child(title("Sounds", 23.).flex_1()).when(app.naming.is_none(), |s| {
+                s.when(xdm, |s| {
                     s.child(
                         button("compare-sounds", (!tight).then_some("headphones"), "Compare", Look::Lit(theme::amber()), cx, |app, window, cx| {
                             window.focus(&app.ground, cx);

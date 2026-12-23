@@ -554,6 +554,8 @@ fn who(app: &MicApp, small: bool, roomy: bool, cx: &mut Context<MicApp>) -> Stat
 /// The sound in use, to change or to save from any page.
 fn sound(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     let (name, changed) = app.sound_name();
+    // A take is made with the steps off, and they come back by themselves.
+    let changed = changed && app.state.compare.recording.is_none();
     let names = app.sound_names();
     let now = app.base.clone();
     let items: Vec<_> = names
