@@ -502,16 +502,24 @@ fn the_mic_check_starts_repeats_and_stops(cx: &mut TestAppContext) {
                 phase,
                 level_db: Some(-34),
                 raised_db: Some(14),
+                as_call: false,
             });
             app.receive(Update::Service(Event::State(state)), cx);
         });
         cx.run_until_parked();
     }
     click(cx, "mic-check-again");
+    click(cx, "check-call");
+    app.read_with(cx, |app, _| assert!(app.state.check.unwrap().as_call));
     click(cx, "mic-check");
     assert_eq!(
         requests(&sent),
-        vec![Request::MicCheck(true), Request::MicCheckReplay, Request::MicCheck(false)]
+        vec![
+            Request::MicCheck(true),
+            Request::MicCheckReplay,
+            Request::MicCheckAsCall(true),
+            Request::MicCheck(false)
+        ]
     );
 }
 

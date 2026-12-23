@@ -87,6 +87,7 @@ enum EngineCmd {
     SeekRecording(f64),
     MicCheck(bool),
     MicCheckReplay,
+    MicCheckAsCall(bool),
     Tune(bool),
     Shutdown,
 }
@@ -148,6 +149,11 @@ impl AudioHandle {
 
     pub fn mic_check_replay(&self) {
         let _ = self.tx.send(EngineCmd::MicCheckReplay);
+    }
+
+    /// Play the mic check as a call sends it.
+    pub fn mic_check_as_call(&self, on: bool) {
+        let _ = self.tx.send(EngineCmd::MicCheckAsCall(on));
     }
 
     pub fn set_mixer(&self, mixer: Mixer) {
@@ -849,6 +855,13 @@ fn run_pipewire_loop(
                 EngineCmd::MicCheckReplay => {
                     if let Some(check) = &mut st.engine.check {
                         check.replay();
+                    }
+                }
+                EngineCmd::MicCheckAsCall(on) => {
+                    if let Some(check) = &mut st.engine.check
+                        && let Err(e) = check.as_call(on)
+                    {
+                        err = Some(e);
                     }
                 }
                 EngineCmd::Audition(player) => st.engine.recorder.audition = player,

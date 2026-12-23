@@ -717,6 +717,11 @@ impl Service {
                     audio.mic_check_replay();
                 }
             }
+            Request::MicCheckAsCall(on) => {
+                if let Some(audio) = &self.audio {
+                    audio.mic_check_as_call(on);
+                }
+            }
             Request::SetStudio(studio) => {
                 self.state.studio = studio.complete();
                 if let Some(audio) = &self.audio {

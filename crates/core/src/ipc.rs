@@ -58,6 +58,8 @@ pub enum Request {
     MicCheck(bool),
     /// Play the last words of the mic check again.
     MicCheckReplay,
+    /// Play the mic check as a call sends it: through Opus at 24 kbit/s.
+    MicCheckAsCall(bool),
     /// Move the recording being played to this many seconds from its start.
     SeekRecording(f64),
     RenameRecording {
@@ -172,6 +174,8 @@ pub struct CheckState {
     pub level_db: Option<i32>,
     /// How much louder they are played.
     pub raised_db: Option<i32>,
+    /// It is played as a call sends it.
+    pub as_call: bool,
 }
 
 /// What a program that uses a microphone hears.

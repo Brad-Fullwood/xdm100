@@ -305,6 +305,20 @@ fn mic_check(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             .child(lamp(true, colour, 14.))
             .child(title(words, 24.).flex_1().min_w(px(200.)))
             .child(studio)
+            .child(
+                toggle("check-call", "Like a call", check.as_call, on_rack(theme::live()), cx, |app, cx| {
+                    let Some(check) = &mut app.state.check else { return };
+                    check.as_call = !check.as_call;
+                    let on = check.as_call;
+                    app.send(Request::MicCheckAsCall(on));
+                    cx.notify();
+                })
+                .tooltip(tip(
+                    "Plays your voice the way a call sends it: squeezed to 24 kbit/s with Opus, which most \
+                     call programs use. What survives this is what people hear. Teams also cleans the \
+                     sound in its own way, and that is not copied here.",
+                )),
+            )
             .when(check.level_db.is_some(), |s| {
                 s.child(
                     button("mic-check-again", Some("play"), "Play it again", Look::Quiet, cx, |app, _, _| {

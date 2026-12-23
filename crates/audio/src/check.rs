@@ -5,6 +5,7 @@
 //! plays, so a change during playback is heard at once. What runs inside the mic is already in the
 //! take and needs new words.
 use crate::{
+    call_codec::CallCodec,
     dsp::{SAMPLE_RATE, db_to_lin},
     studio::StudioChain,
     voice_fx::VoiceFxProcessor,
@@ -52,6 +53,8 @@ pub struct MicCheck {
     gain_db: f32,
     studio: StudioChain,
     voice: VoiceFxProcessor,
+    /// Set while the take is played as a call sends it.
+    call: Option<CallCodec>,
 }
 
 impl Default for MicCheck {
@@ -70,6 +73,7 @@ impl Default for MicCheck {
             gain_db: 0.0,
             studio: StudioChain::default(),
             voice: VoiceFxProcessor::new(SAMPLE_RATE),
+            call: None,
         }
     }
 }
@@ -80,7 +84,17 @@ impl MicCheck {
             phase: self.phase,
             level_db: self.level_db.map(|db| db.round() as i32),
             raised_db: self.level_db.map(|_| self.gain_db.round() as i32),
+            as_call: self.call.is_some(),
         }
+    }
+
+    /// Play as a call sends it, or as it is. A take that plays goes on, so the two can be compared.
+    pub fn as_call(&mut self, on: bool) -> Result<(), String> {
+        self.call = match on {
+            true => Some(CallCodec::new().map_err(|e| format!("The call sound does not work: {e}"))?),
+            false => None,
+        };
+        Ok(())
     }
 
     /// Play the last take again, with the pedals as they are now.
@@ -183,6 +197,17 @@ impl MicCheck {
         if pedals.is_active() {
             self.voice.process(&mut block, pedals);
         }
+        if let Some(call) = &mut self.call {
+            if self.pos == 0 {
+                call.reset();
+            }
+            // A call has one channel.
+            for (to, from) in mono.iter_mut().zip(&block) {
+                *to = (from[0] + from[1]) / 2.0;
+            }
+            call.process(&mut mono);
+            block.iter_mut().zip(&mono).for_each(|(to, s)| *to = [*s; 2]);
+        }
         for (to, from) in out.iter_mut().zip(&block) {
             for c in 0..2 {
                 to[c] = (to[c] + from[c]).clamp(-1.0, 1.0);
@@ -248,6 +273,19 @@ mod tests {
         assert_eq!(check.state().phase, CheckPhase::Waiting);
         check.replay();
         assert!(peak(&feed(&mut check, 1.0, 0.0005)) > 0.1);
+    }
+
+    #[test]
+    fn a_take_can_be_heard_as_a_call_sends_it() {
+        let mut check = MicCheck::default();
+        check.as_call(true).unwrap();
+        feed(&mut check, 1.0, 0.0005);
+        feed(&mut check, 2.0, 0.02);
+        let played = feed(&mut check, 4.0, 0.0005);
+        assert!((0.08..0.25).contains(&peak(&played)), "{}", peak(&played));
+        assert!(check.state().as_call);
+        check.as_call(false).unwrap();
+        assert!(!check.state().as_call);
     }
 
     #[test]
