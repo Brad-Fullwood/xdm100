@@ -177,6 +177,8 @@ impl TalkLog {
 #[serde(default)]
 pub struct Call {
     pub app: String,
+    /// Its [`Listener::id`](crate::ipc::Listener::id). `None` while it does not use a microphone.
+    pub listener: Option<u32>,
     pub started_unix: u64,
     pub secs: f64,
     pub talk: Talk,

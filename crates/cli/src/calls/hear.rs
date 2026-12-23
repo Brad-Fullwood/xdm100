@@ -228,14 +228,14 @@ mod tests {
         let mut echo = Echo::new(None);
         // Nothing is known about you yet.
         assert!(!echo.is_you(slot(true, -40.0), true));
-        (0..20).for_each(|_| drop(echo.is_you(slot(false, -70.0), false)));
+        (0..20).for_each(|_| { let _ = echo.is_you(slot(false, -70.0), false); });
         // You talk at -30 dB, with softer parts.
         for i in 0..50 {
             assert!(echo.is_you(slot(true, if i % 3 == 0 { -45.0 } else { -30.0 }), false));
         }
         assert!((echo.usual.unwrap() + 31.0).abs() < 2.0, "{:?}", echo.usual);
         // They talk, and your mic hears them at -45 dB.
-        (0..6).for_each(|_| drop(echo.is_you(slot(false, -60.0), true)));
+        (0..6).for_each(|_| { let _ = echo.is_you(slot(false, -60.0), true); });
         assert!((0..50).all(|_| !echo.is_you(slot(true, -45.0), true)));
         // The room is still sounding just after.
         assert!((0..5).all(|_| !echo.is_you(slot(true, -45.0), false)));

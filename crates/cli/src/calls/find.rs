@@ -9,6 +9,8 @@ pub struct Found {
     pub app: String,
     /// It records right now. If not, it has lost its microphone and waits for another.
     pub recording: bool,
+    /// PipeWire's number for the stream that records.
+    pub stream: u32,
     /// Serial of the microphone to listen to.
     pub mic: Option<String>,
     /// That is the XDM-100.
@@ -45,9 +47,9 @@ pub fn find(
         let linked: Vec<&Node> = programs.sources(*id).collect();
         let recording = node.running && linked.iter().any(|n| is_mic(n));
         (recording || linked.is_empty()).then_some(())?;
-        Some((recording, node, entry(node)?, linked.into_iter().find(|n| is_mic(n))))
+        Some((recording, (*id, node), entry(node)?, linked.into_iter().find(|n| is_mic(n))))
     });
-    let (recording, stream, app, linked) = calls.max_by_key(|(recording, ..)| *recording)?;
+    let (recording, (id, stream), app, linked) = calls.max_by_key(|(recording, ..)| *recording)?;
     let of_call = |node: &&Node| {
         let same_process = node.pid.is_some() && node.pid == stream.pid && node.binary == stream.binary;
         !node.is_ours() && (same_process || entry(node).as_ref() == Some(&app))
@@ -59,6 +61,7 @@ pub fn find(
     let mic = direct.or(linked);
     Some(Found {
         recording,
+        stream: id,
         xdm100: mic.is_some_and(own),
         mic: mic.map(|n| n.serial.clone()),
         mixed,

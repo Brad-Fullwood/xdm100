@@ -61,7 +61,7 @@ pub enum Do {
 
 pub enum News {
     /// `often` comes ten times a second.
-    Tell { event: Event, often: bool },
+    Tell { event: Box<Event>, often: bool },
     Started,
     Ended,
     /// The recording being made for notes.
@@ -159,6 +159,7 @@ impl Live {
         let [you, them] = self.now;
         Event::Call(Some(Call {
             app: title(&self.saved.app),
+            listener: self.found.as_ref().map(|f| f.stream),
             started_unix: self.saved.started_unix,
             secs: self.saved.log.secs(),
             talk: self.saved.log.talk(),
@@ -425,7 +426,7 @@ impl Calls {
             if self.live.as_ref().is_some_and(|l| l.is_call) {
                 self.nudge();
                 let event = self.live.as_ref().expect("a call").event();
-                self.tell(News::Tell { event, often: !second });
+                self.tell(News::Tell { event: Box::new(event), often: !second });
                 if slots.is_multiple_of(50) {
                     self.save();
                 }
@@ -530,12 +531,12 @@ impl Calls {
 
     fn tell_call(&self) {
         let event = self.live.as_ref().filter(|l| l.is_call).map_or(Event::Call(None), Live::event);
-        self.tell(News::Tell { event, often: false });
+        self.tell(News::Tell { event: Box::new(event), often: false });
     }
 
     fn tell_past(&self) {
         match past() {
-            Ok(past) => self.tell(News::Tell { event: Event::PastCalls(past), often: false }),
+            Ok(past) => self.tell(News::Tell { event: Box::new(Event::PastCalls(past)), often: false }),
             Err(e) => self.tell(News::Error(format!("{e:#}"))),
         }
     }
