@@ -465,11 +465,15 @@ pub fn render(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Co
                         }))
                         .child(always(app, "transcribe-new", cx))
                 } else {
+                    let (label, more) = match words.model {
+                        Model::Downloading { .. } => ("See the download", "The speech model is on its way."),
+                        _ => ("Get the speech model", "This needs a one-time download."),
+                    };
                     div().flex().flex_wrap().items_center().gap_3()
-                        .child(button("get-model", Some("download"), "Get the speech model", Look::Lit(theme::live()), cx, |app, _, cx| {
+                        .child(button("get-model", Some("download"), label, Look::Lit(theme::live()), cx, |app, _, cx| {
                             app.open_page(Page::Dictation, cx)
                         }))
-                        .child(note("This needs a one-time download."))
+                        .child(note(more))
                 })
         }
     }
@@ -600,7 +604,7 @@ fn tools(app: &MicApp, transcript: &Transcript, length: f64, cx: &mut Context<Mi
         })
         .child(match reading.fillers.len() {
             0 => blocked("cut-fillers", "No um or uh", "None are in the text. The speech model often skips them by itself, so you may still hear some."),
-            n => button("cut-fillers", Some("scissors"), format!("Remove {n} um and uh"), Look::Quiet, cx, |app, _, cx| {
+            n => button("cut-fillers", Some("scissors"), format!("Remove um and uh ({n})"), Look::Quiet, cx, |app, _, cx| {
                 let parts = app.reading.fillers.clone();
                 app.leave_out(&parts, cx);
             }),
