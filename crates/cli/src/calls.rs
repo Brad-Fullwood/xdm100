@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{ErrorKind, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -39,6 +39,9 @@ const START: Duration = Duration::from_secs(3);
 const PAUSE: Duration = Duration::from_secs(6);
 /// The same, for a program that waits for a microphone or after a restart of the service.
 const LONG_PAUSE: Duration = Duration::from_secs(30);
+/// A call that was last saved longer ago than this is over. The service is back within seconds after a fault, and a
+/// call is saved every 5 seconds, so only a computer that was switched off in a call comes here.
+const STALE: Duration = Duration::from_secs(120);
 /// Shorter calls are not worth a place in the history.
 const SHORTEST: f64 = 60.0;
 const SHOWN: usize = 200;
@@ -257,6 +260,18 @@ impl Live {
     }
 }
 
+/// The call from before a restart, and how many slots of silence stand for the time away. An old one gets none:
+/// it ended at some time nobody knows.
+fn taken_up(saved: Saved, away: Duration) -> (Live, usize) {
+    let mut live = Live::new(saved);
+    live.is_call = true;
+    live.lost = Some(Instant::now());
+    live.restarted = true;
+    let missed = if away > STALE { 0 } else { (away.min(LONG_PAUSE).as_secs_f64() / SLOT) as usize };
+    live.meanwhile = vec![[false; 2]; missed];
+    (live, missed)
+}
+
 fn add(to: &mut Vec<f32>, sound: &[f32], gain: f32) {
     if to.len() < sound.len() {
         to.resize(sound.len(), 0.0);
@@ -322,12 +337,7 @@ impl Calls {
         let _ = self.desktop.send(Ask::Paused(saved.paused.clone()));
         let away = Duration::from_secs(now_unix().saturating_sub(saved.saved_unix));
         let notes = saved.notes.take();
-        let mut live = Live::new(saved);
-        live.is_call = true;
-        live.lost = Some(Instant::now());
-        live.restarted = true;
-        let missed = (away.min(LONG_PAUSE).as_secs_f64() / SLOT) as usize;
-        live.meanwhile = vec![[false; 2]; missed];
+        let (mut live, missed) = taken_up(saved, away);
         if let Some(dir) = notes {
             let mut recorder = Recorder::new();
             recorder.voices = true;
@@ -342,6 +352,10 @@ impl Calls {
             }
         }
         self.live = Some(live);
+        if away > STALE {
+            // Stored with the length it had, and its notes get their length. The call that is on now starts as a new one.
+            self.end();
+        }
     }
 
     fn tell(&self, news: News) {
@@ -608,14 +622,20 @@ fn remove(path: PathBuf) -> Result<()> {
 
 /// Add a call to the history: one line of JSON.
 fn remember(call: &PastCall) -> Result<()> {
-    let path = file("calls.jsonl")?;
     fs::create_dir_all(data_dir()?)?;
+    remember_in(&file("calls.jsonl")?, call)
+}
+
+fn remember_in(path: &Path, call: &PastCall) -> Result<()> {
+    // A crash can cut the last line off. This call must not be joined to it, or both are lost.
+    let cut_off = fs::read(path).is_ok_and(|old| old.last().is_some_and(|b| *b != b'\n'));
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(path)
         .with_context(|| format!("write {}", path.display()))?;
-    file.write_all((serde_json::to_string(call)? + "\n").as_bytes())?;
+    let line = serde_json::to_string(call)? + "\n";
+    file.write_all((if cut_off { "\n".to_owned() + &line } else { line }).as_bytes())?;
     Ok(())
 }
 
@@ -682,6 +702,28 @@ pub fn forget_before() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_after_a_line_that_was_cut_off_is_kept() {
+        let path = std::env::temp_dir().join(format!("xdm100-calls-cut-{}.jsonl", std::process::id()));
+        fs::write(&path, "{\"app\":\"Teams\",\"started_un").unwrap();
+        let call = PastCall { app: "Zoom".into(), started_unix: 7, secs: 60.0, talk: Talk::default(), recording: None };
+        remember_in(&path, &call).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let read: Vec<PastCall> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        assert_eq!(read.iter().map(|c| c.started_unix).collect::<Vec<_>>(), [7]);
+    }
+
+    #[test]
+    fn a_call_from_long_ago_is_not_gone_on_with() {
+        let saved = || Saved { app: "teams".into(), started_unix: 5, ..Saved::default() };
+        let (live, missed) = taken_up(saved(), Duration::from_secs(8));
+        assert_eq!((missed, live.meanwhile.len(), live.restarted), (80, 80, true), "a restart: the gap is silence");
+        let (live, missed) = taken_up(saved(), Duration::from_secs(3600));
+        assert_eq!((missed, live.meanwhile.len()), (0, 0), "an hour later it gets no silence added");
+        assert!(Duration::from_secs(3600) > STALE && Duration::from_secs(8) < STALE);
+    }
 
     #[test]
     fn a_mark_without_notes_does_nothing_and_says_so() {

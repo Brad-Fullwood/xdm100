@@ -47,6 +47,9 @@ const APPS_INTERVAL: Duration = Duration::from_secs(2);
 const HEARTBEAT_GAP: Duration = Duration::from_millis(2500);
 const SESSION_END: Duration = Duration::from_secs(4);
 
+/// The longest request by far is a set of 64 pads, some thousands of bytes.
+const REQUEST_MAX: usize = 4 << 20;
+
 struct Peer {
     stream: UnixStream,
     pending: Vec<u8>,
@@ -931,6 +934,8 @@ impl Peer {
         let here = loop {
             match self.stream.read(&mut buf) {
                 Ok(0) => break false,
+                // Looked at after every piece: a client that never stops writing never lets this loop end.
+                Ok(_) if self.pending.len() > REQUEST_MAX => break true,
                 Ok(n) => self.pending.extend_from_slice(&buf[..n]),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break true,
                 Err(_) => break false,
@@ -950,6 +955,12 @@ impl Peer {
                     return false;
                 }
             }
+        }
+        // What is left is the start of one request. No request is near this long, so it is not one of ours, and
+        // keeping it would fill the memory.
+        if self.pending.len() > REQUEST_MAX {
+            eprintln!("a request without an end, {} bytes: the client is dropped", self.pending.len());
+            return false;
         }
         here
     }
@@ -1025,5 +1036,20 @@ mod tests {
         let mut requests = vec![];
         assert!(!peer.read(&mut requests));
         assert!(matches!(requests[..], [Request::Get]));
+    }
+
+    #[test]
+    fn a_request_without_an_end_is_not_kept() {
+        let (stream, mut client) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let mut peer = Peer { stream, pending: vec![], unsent: vec![], meters: false, spectrum: false, study: false };
+        let (piece, mut requests, mut kept) = (vec![b'x'; 1 << 16], vec![], true);
+        for _ in 0..(3 * REQUEST_MAX >> 16) {
+            let _ = client.write(&piece);
+            kept = kept && peer.read(&mut requests);
+            assert!(peer.pending.len() <= REQUEST_MAX + (1 << 16), "{} bytes are held", peer.pending.len());
+        }
+        assert!(!kept, "the client stays for ever");
     }
 }
