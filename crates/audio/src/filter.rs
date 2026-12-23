@@ -12,8 +12,9 @@ use pipewire::{
     stream::{StreamFlags, StreamListener, StreamRc},
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use xdm100_core::{apps::STUDIO_NODE, mixer::Voice, studio::Studio};
 
@@ -168,5 +169,95 @@ impl StudioFilter {
             _source: source,
             target: target.to_owned(),
         })
+    }
+}
+
+/// Lets programs that use the PulseAudio interface, such as Teams and browsers, start on the filter.
+///
+/// pipewire-pulse only tells such a program that its recording has started once it is linked to a
+/// class it knows (`pw_manager_object_is_recordable`). It does not know `Audio/Source/Internal`, so
+/// the program waits for five seconds and gives up. The classes it knows would put a second
+/// microphone in every list of devices. So each of these programs is linked to the mic as well for
+/// a moment. That also makes the program see the mic itself as its source.
+#[derive(Default)]
+pub struct Introductions {
+    /// Nodes that pipewire-pulse made.
+    pulse: HashSet<u32>,
+    /// The mic's node and port.
+    mic: Option<(u32, u32)>,
+    /// Input ports that wait for an introduction.
+    waiting: Vec<u32>,
+    /// They end when they are dropped.
+    links: Vec<(Instant, pw::link::Link)>,
+}
+
+/// pipewire-pulse needs one round trip to see the link.
+const INTRODUCTION: Duration = Duration::from_millis(400);
+
+/// A link that PipeWire announced: node and port of both ends.
+#[derive(Clone, Copy)]
+pub struct Linked {
+    pub from: (u32, u32),
+    pub to: (u32, u32),
+}
+
+impl Introductions {
+    pub fn pulse_node(&mut self, id: u32) {
+        self.pulse.insert(id);
+    }
+
+    pub fn gone(&mut self, id: u32) {
+        self.pulse.remove(&id);
+        self.mic.take_if(|(node, _)| *node == id);
+    }
+
+    /// `mic` and `studio` are the ids of those nodes.
+    pub fn linked(&mut self, link: Linked, mic: Option<u32>, studio: Option<u32>) {
+        if Some(link.from.0) == mic {
+            self.mic = Some(link.from);
+        } else if Some(link.from.0) == studio && self.pulse.contains(&link.to.0) && !self.waiting.contains(&link.to.1) {
+            self.waiting.push(link.to.1);
+        }
+    }
+
+    pub fn tick(&mut self, core: &pw::core::CoreRc, now: Instant) {
+        self.links.retain(|(since, _)| now.duration_since(*since) < INTRODUCTION);
+        let Some((node, port)) = self.mic else { return };
+        for input in self.waiting.drain(..) {
+            let made = core.create_object::<pw::link::Link>(
+                "link-factory",
+                &properties! {
+                    "link.output.node" => node.to_string(),
+                    "link.output.port" => port.to_string(),
+                    "link.input.port" => input.to_string(),
+                    "link.passive" => "true",
+                },
+            );
+            match made {
+                Ok(link) => self.links.push((now, link)),
+                Err(e) => eprintln!("failed to introduce a program to the mic: {e}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_pulse_programs_on_the_filter_are_introduced() {
+        let (mic, studio, teams, native) = (1, 2, 3, 4);
+        let mut meet = Introductions::default();
+        meet.pulse_node(teams);
+        let mut link = |from, to| meet.linked(Linked { from, to }, Some(mic), Some(studio));
+        link((studio, 20), (teams, 30));
+        link((studio, 20), (teams, 30));
+        link((studio, 20), (native, 40));
+        link((mic, 10), (teams, 31));
+        assert_eq!(meet.waiting, [30]);
+        assert_eq!(meet.mic, Some((mic, 10)));
+        meet.gone(mic);
+        assert_eq!(meet.mic, None);
     }
 }

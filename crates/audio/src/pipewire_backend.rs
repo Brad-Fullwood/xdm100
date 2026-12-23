@@ -2,7 +2,7 @@
 //! sinks and sources ONLY while the mixer is enabled, leaving the raw XDM-100 untouched.
 //! With the mixer off, the mic captures and the Monitor playback stream open only while something
 //! needs them, and close after `DEMAND_HOLD` of quiet.
-use crate::{check::MicCheck, dsp::SAMPLE_RATE, engine::MixEngine, filter::{FilterSound, LINK_GROUP, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring, tune::{Heard, Listener}};
+use crate::{check::MicCheck, dsp::SAMPLE_RATE, engine::MixEngine, filter::{FilterSound, Introductions, LINK_GROUP, Linked, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring, tune::{Heard, Listener}};
 use anyhow::{Context, Result};
 use pipewire::{
     self as pw,
@@ -27,6 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 use xdm100_core::{
+    apps::STUDIO_NODE,
     ipc::{AudioDevice, AudioDevices, CheckState, Meters},
     mixer::{ActiveActions, Mix, Mixer, PadStatus, Pads, Source, Tracks},
     protocol::Firmware,
@@ -264,6 +265,7 @@ struct GraphState {
     filter: Option<StudioFilter>,
     filter_sound: Arc<Mutex<FilterSound>>,
     filter_wanted: Demand,
+    introductions: Introductions,
 }
 
 impl GraphState {
@@ -286,6 +288,12 @@ impl GraphState {
         let mixer = &self.engine.mixer;
         let demanded = mix == Mix::Monitor && self.speakers.open;
         mix != Mix::Recording && (demanded || (mixer.enabled && mixer.output(mix).enabled))
+    }
+
+    fn linked(&mut self, link: Linked) {
+        let id = |wanted: &dyn Fn(&str) -> bool| self.nodes.iter().find(|(_, n)| wanted(&n.name)).map(|(id, _)| *id);
+        let (mic, studio) = (id(&|n| n.starts_with(XDM_PREFIX)), id(&|n| n == STUDIO_NODE));
+        self.introductions.linked(link, mic, studio);
     }
 
     /// Close the streams that were tied to a device that is gone.
@@ -725,6 +733,7 @@ fn run_pipewire_loop(
         filter: None,
         filter_sound: Arc::default(),
         filter_wanted: Demand::default(),
+        introductions: Introductions::default(),
     }));
 
     // Follow devices that are unplugged and plugged in again.
@@ -739,6 +748,18 @@ fn run_pipewire_loop(
             let registry = registry.downgrade();
             move |global| {
                 let prop = |key| global.props.and_then(|p| p.get(key));
+                if global.type_ == pw::types::ObjectType::Link {
+                    let end = |node, port| Some((prop(node)?.parse().ok()?, prop(port)?.parse().ok()?));
+                    if let Some(from) = end("link.output.node", "link.output.port")
+                        && let Some(to) = end("link.input.node", "link.input.port")
+                    {
+                        state.borrow_mut().linked(Linked { from, to });
+                    }
+                    return;
+                }
+                if prop("client.api") == Some("pipewire-pulse") {
+                    state.borrow_mut().introductions.pulse_node(global.id);
+                }
                 let (pw::types::ObjectType::Node, Some(name)) = (&global.type_, prop("node.name")) else {
                     return;
                 };
@@ -775,6 +796,7 @@ fn run_pipewire_loop(
             move |id| {
                 mics.borrow_mut().remove(&id);
                 let mut st = state.borrow_mut();
+                st.introductions.gone(id);
                 let Some(device) = st.nodes.remove(&id) else { return };
                 let count = st.outputs.len();
                 st.device_gone(&device.name);
@@ -919,6 +941,7 @@ fn run_pipewire_loop(
             if changed {
                 update_streams(&core, &mut st);
             }
+            st.introductions.tick(&core, now);
             if !st.active() {
                 let mut snap = snapshot.lock().unwrap();
                 snap.running = false;
