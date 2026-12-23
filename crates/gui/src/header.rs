@@ -2,12 +2,12 @@
 use crate::{
     app::{MicApp, Page},
     controls::{Look, button, duration, icon, lamp, tip, title},
+    light::{self, Way},
     theme,
     voice::Pedal,
 };
 use gpui::{
-    Bounds, Context, Div, FontWeight, Hsla, Role, SharedString, Toggled, canvas, div, fill, point,
-    prelude::*, px, size,
+    Context, Div, FontWeight, Hsla, Role, SharedString, Toggled, canvas, div, prelude::*, px,
 };
 use xdm100_core::ipc::Request;
 
@@ -47,39 +47,29 @@ fn status(app: &MicApp) -> Status {
     }
 }
 
-/// The last few seconds of the mic, newest on the right.
+/// The last few seconds of the mic as light, newest on the left.
 fn scope(app: &MicApp, colour: Hsla) -> impl IntoElement {
-    let bars: Vec<f32> = app
-        .scope
-        .iter()
-        .map(|&peak| ((crate::controls::decibels(peak) + 60.0) / 60.0).clamp(0.03, 1.0))
-        .collect();
+    let (trail, screen, clock) = (app.output_trail.clone(), app.ribbon.clone(), app.clock());
+    let live = app.state.mic.as_ref().is_some_and(|m| !m.muted);
+    let way = Way {
+        start: 0.0,
+        gates: [2.0; 3],
+        colours: [Some(light::rgb(colour)); 4],
+        effects: false,
+        apps: 1,
+        live,
+        swing: 0.45,
+        ground: light::rgb(theme::well()),
+    };
     div()
         .id("scope")
         .flex_1()
         .min_w(px(120.))
-        .h(px(54.))
-        .p_2()
-        .rounded_md()
-        .bg(theme::well())
-        .tooltip(tip("What the mic hears now. Speak normally: the bars should reach well past halfway."))
+        .h(px(56.))
+        .tooltip(tip("What the mic hears now. Speak normally: the light should swing widely."))
         .child(
             canvas(|_, _, _| (), move |area, (), window, _| {
-                let pitch = area.size.width / bars.len() as f32;
-                let middle = area.center().y;
-                for (i, bar) in bars.iter().enumerate() {
-                    let height = area.size.height * *bar;
-                    let mark = Bounds::new(
-                        point(area.left() + pitch * i as f32, middle - height / 2.),
-                        size(pitch * 0.62, height),
-                    );
-                    let colour = match bar {
-                        b if *b > 0.95 => theme::red(),
-                        b if *b > 0.75 => theme::amber(),
-                        _ => colour,
-                    };
-                    window.paint_quad(fill(mark, colour).corner_radii(px(1.5)));
-                }
+                light::paint_way(area, 0.5, &way, &trail.borrow(), clock, &screen, window);
             })
             .size_full(),
         )

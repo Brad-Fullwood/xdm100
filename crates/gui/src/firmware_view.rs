@@ -2,16 +2,13 @@
 use crate::{
     app::{Confirm, MicApp},
     controls::{Look, blocked, button, icon, lamp, note, panel, plate, title},
-    theme,
+    hero, theme,
     workers::{FirmwareRequest, FirmwareTask, Progress},
 };
-use gpui::{
-    Bounds, BoxShadow, Context, Corners, Div, FontWeight, canvas, div, fill, linear_color_stop,
-    linear_gradient, point, prelude::*, px, quad, size,
-};
+use gpui::{Context, Div, FontWeight, Window, div, prelude::*, px};
 use xdm100_core::protocol::Firmware;
 
-pub fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let check = app.firmware_check.as_ref().and_then(|c| c.as_ref().ok());
     let update_mode = check.is_some_and(|c| c.update_mode);
     let current = app
@@ -27,7 +24,7 @@ pub fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         .flex()
         .flex_col()
         .gap_5()
-        .child(summary(current, &latest, up_to_date, update_mode));
+        .child(summary(app, current, &latest, up_to_date, update_mode, window));
     match &app.firmware_check {
         Some(Err(why)) => page.child(
             panel()
@@ -48,7 +45,14 @@ fn again(cx: &mut Context<MicApp>) -> Div {
     }))
 }
 
-fn summary(current: Option<String>, latest: &str, up_to_date: bool, update_mode: bool) -> Div {
+fn summary(
+    app: &MicApp,
+    current: Option<String>,
+    latest: &str,
+    up_to_date: bool,
+    update_mode: bool,
+    window: &Window,
+) -> Div {
     let (heading, story) = if update_mode {
         (
             "The mic is waiting to finish an update".to_owned(),
@@ -85,7 +89,8 @@ fn summary(current: Option<String>, latest: &str, up_to_date: bool, update_mode:
         .gap_6()
         .px(px(30.))
         .py(px(24.))
-        .child(microphone())
+        // The stand goes down to the edge of the plate.
+        .child(hero::portrait(250., app.state.mic.is_some().then(theme::live), window).mb(px(-24.)).mt(px(-12.)))
         .child(
             div()
                 .flex()
@@ -107,42 +112,6 @@ fn summary(current: Option<String>, latest: &str, up_to_date: bool, update_mode:
                         }),
                 ),
         )
-}
-
-/// A drawing of the XDM-100: a barrel mic on its stand.
-fn microphone() -> impl IntoElement {
-    canvas(|_, _, _| (), |area, (), window, _| {
-        let at = |x: f32, y: f32, w: f32, h: f32| {
-            Bounds::new(point(area.left() + px(x), area.top() + px(y)), size(px(w), px(h)))
-        };
-        let metal = linear_gradient(
-            90.,
-            linear_color_stop(gpui::rgb(0x0f0d0c), 0.),
-            linear_color_stop(gpui::rgb(0x4a4541), 0.5),
-        );
-        window.paint_drop_shadows(
-            at(10., 158., 110., 14.),
-            Corners::all(px(7.)),
-            &[BoxShadow::new(px(0.), px(4.), gpui::black().opacity(0.4)).blur_radius(px(8.))],
-        );
-        window.paint_quad(fill(at(10., 158., 110., 14.), theme::knob()).corner_radii(px(7.)));
-        window.paint_quad(fill(at(60., 118., 10., 44.), theme::knob()));
-        let part = |bounds, radius: f32| {
-            quad(bounds, px(radius), metal, px(0.), gpui::transparent_black(), gpui::BorderStyle::Solid)
-        };
-        window.paint_quad(part(at(33., 0., 64., 126.), 26.));
-        for row in 0..7 {
-            let y = 14. + row as f32 * 7.;
-            window.paint_quad(fill(at(41., y, 48., 3.), theme::text().opacity(0.24)).corner_radii(px(1.5)));
-        }
-        window.paint_quad(fill(at(33., 68., 64., 4.), gpui::rgb(0xd9a441)));
-        window.paint_quad(fill(at(51., 84., 28., 28.), theme::ink()).corner_radii(px(14.)));
-        window.paint_quad(fill(at(55., 88., 20., 20.), gpui::rgb(0x6b645d)).corner_radii(px(10.)));
-        window.paint_quad(fill(at(64., 89., 2.5, 8.), theme::text()));
-    })
-    .flex_none()
-    .w(px(130.))
-    .h(px(176.))
 }
 
 #[derive(Clone, Copy, PartialEq)]

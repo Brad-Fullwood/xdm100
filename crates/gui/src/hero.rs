@@ -61,6 +61,19 @@ fn layer(kind: Layer, colour: Hsla, width: u32) -> Arc<RenderImage> {
     })
 }
 
+/// The microphone by itself, for other pages.
+pub fn portrait(width: f32, ring: Option<Hsla>, window: &Window) -> Div {
+    let fine = (width * window.scale_factor()).round() as u32;
+    let shown = |layer| img(layer).absolute().inset_0().size_full().object_fit(ObjectFit::Fill);
+    div()
+        .relative()
+        .flex_none()
+        .w(px(width))
+        .h(px(width * 533.0 / 640.0))
+        .child(shown(layer(Layer::Body, theme::text(), fine)))
+        .children(ring.map(|colour| shown(layer(Layer::Ring, colour, fine))))
+}
+
 struct Stop {
     stage: Stage,
     name: &'static str,
@@ -135,6 +148,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                     effects,
                     apps,
                     live: there && !muted,
+                    swing: 0.265,
                     ground: [0.070, 0.063, 0.058],
                 };
                 light::paint_way(area, MIDDLE, &way, &trail.borrow(), clock, &screen, window);
@@ -244,7 +258,9 @@ fn mic_check(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             })
             .child(small("Hear yourself while you change the sound, or let it find your sound in half a minute.".into()));
     };
+    let muted = app.state.mic.as_ref().is_some_and(|m| m.muted);
     let (words, colour) = match (check.phase, check.level_db) {
+        _ if muted => ("Unmute to go on", theme::red()),
         (CheckPhase::Waiting, None) => ("Say something", theme::live()),
         (CheckPhase::Waiting, _) => ("Change a dial, or talk again", theme::live()),
         (CheckPhase::Speaking, _) => ("Stop talking to hear it back", theme::red()),
@@ -264,7 +280,6 @@ fn mic_check(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         };
         format!("Your voice was {words} ({level} dB on average).{played}")
     });
-    let muted = app.state.mic.as_ref().is_some_and(|m| m.muted);
     let studio = toggle(
         "check-studio",
         "Studio sound",

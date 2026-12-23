@@ -829,6 +829,10 @@ pub fn toggle(
                 .p(px(2.))
                 .rounded_md()
                 .bg(theme::well())
+                // On a black surface only its edge shows.
+                .border_1()
+                .border_color(theme::line())
+                .p(px(1.))
                 .when(on, |s| s.justify_end())
                 .child(
                     div()

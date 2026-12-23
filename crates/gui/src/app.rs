@@ -18,7 +18,7 @@ use gpui::{
 };
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
@@ -42,8 +42,6 @@ const FRAME: Duration = Duration::from_millis(30);
 const LOCAL_EDIT: Duration = Duration::from_millis(500);
 const PEAK_HOLD: Duration = Duration::from_millis(1200);
 pub const SILENT: f32 = -120.0;
-/// Bars in the header's scope.
-pub const SCOPE: usize = 72;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -180,7 +178,9 @@ pub struct MicApp {
     gain_edited: Option<Instant>,
     pub(crate) assist: Assist,
     pub(crate) output: Peak,
-    pub(crate) scope: VecDeque<f32>,
+    /// The mic's own meter, for the header.
+    pub(crate) output_trail: Shared<Trail>,
+    pub(crate) ribbon: Shared<Screen>,
     pub(crate) gate: [Peak; 2],
     pub(crate) compressor: [Peak; 2],
     pub(crate) channel_meters: BTreeMap<String, [Peak; 2]>,
@@ -281,7 +281,8 @@ impl MicApp {
             gain_edited: None,
             assist: Assist::Idle,
             output: Peak::new(),
-            scope: VecDeque::from([0.0; SCOPE]),
+            output_trail: Rc::new(RefCell::new(Trail::new())),
+            ribbon: hero::screen(),
             gate: [Peak::new(); 2],
             compressor: [Peak::new(); 2],
             channel_meters: BTreeMap::new(),
@@ -364,8 +365,7 @@ impl MicApp {
                 let [before, after] = meters.studio.peaks;
                 self.trail.borrow_mut().hear(before, after);
                 self.studio_meters = meters.studio;
-                self.scope.pop_front();
-                self.scope.push_back(meters.output);
+                self.output_trail.borrow_mut().hear(meters.output, meters.output);
                 update_all(&mut self.channel_meters, meters.channels);
                 update_all(&mut self.mix_meters, meters.mixes);
             }
@@ -963,7 +963,7 @@ impl Render for MicApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.move_needles();
         // Readings come 20 times a second, which is smooth enough for a window in the background.
-        if self.page == Page::Mic && self.connected && window.is_window_active() && self.frame.is_none() {
+        if self.connected && window.is_window_active() && self.frame.is_none() {
             self.frame = Some(cx.spawn(async |this, cx| {
                 cx.background_executor().timer(FRAME).await;
                 let _ = this.update(cx, |app, cx| {
@@ -979,7 +979,7 @@ impl Render for MicApp {
             Page::Mixer => mixer_view::render(self, cx),
             Page::Pads => pads_view::render(self, window, cx),
             Page::Recordings => recordings_view::render(self, window, cx),
-            Page::Firmware => firmware_view::render(self, cx),
+            Page::Firmware => firmware_view::render(self, window, cx),
         };
         div()
             .size_full()

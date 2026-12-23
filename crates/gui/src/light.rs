@@ -153,6 +153,8 @@ pub struct Way {
     /// Programs that listen. With none the light fades away.
     pub apps: usize,
     pub live: bool,
+    /// How far the loudest voice swings to each side, as a part of the height.
+    pub swing: f32,
     pub ground: Rgb,
 }
 
@@ -340,7 +342,7 @@ impl Column {
         let born = smooth(0.0, 70.0, x as f32 * STEP as f32 - (start * STEP) as f32);
         let end = if way.apps == 0 { 1.0 - smooth(way.gates[2] - 0.05, way.gates[2] + 0.06, across) } else { 1.0 };
         let there = if way.live { born * end } else { 0.0 };
-        let tall = h as f32 * (0.012 + 0.265 * voice.powf(1.2)) * there;
+        let tall = h as f32 * (0.012 + way.swing * voice.powf(1.2)) * there;
         let twist = if way.effects { passed[1] } else { 0.0 };
         let fx = (x * STEP) as f32;
         let strands = std::array::from_fn(|k| {
@@ -524,6 +526,7 @@ mod tests {
             effects: true,
             apps: 1,
             live: true,
+            swing: 0.265,
             ground: [0.07; 3],
         };
         let curves = [vec![0.5; 96], vec![0.4; 96]];

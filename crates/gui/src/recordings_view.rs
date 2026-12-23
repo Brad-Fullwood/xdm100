@@ -2,7 +2,7 @@
 use crate::{
     app::{Confirm, InputField, MicApp, SILENT},
     controls::{
-        Control, Look, blocked, button, choices, dial, duration, icon, led_row, note, on_rack,
+        Control, Look, blocked, button, choices, dial, duration, icon, lamp, led_row, note, on_rack,
         panel, tip, title,
     },
     theme,
@@ -78,11 +78,16 @@ fn recorder(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 });
             }
         }))
-        .child(if on {
-            div().size(px(34.)).rounded_md().bg(theme::red())
-        } else {
-            div().size(px(58.)).rounded_full().bg(theme::red())
-        });
+        .relative()
+        // Dark glass that lights up while it records.
+        .child(lamp(on, theme::red(), 74.))
+        .child(
+            div().absolute().inset_0().flex().items_center().justify_center().child(if on {
+                div().size(px(24.)).rounded_sm().bg(gpui::white())
+            } else {
+                div().size(px(26.)).rounded_full().bg(theme::red())
+            }),
+        );
     let right = if on {
         div()
             .flex()
