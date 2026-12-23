@@ -16,6 +16,11 @@ pub fn day(unix: u64) -> String {
     day_from(&local(unix), &Zoned::now())
 }
 
+/// "22 December 2026", for text that is read on another day.
+pub fn date(unix: u64) -> String {
+    local(unix).strftime("%-d %B %Y").to_string()
+}
+
 /// "Tue 22".
 pub fn short_day(unix: u64) -> String {
     local(unix).strftime("%a %-d").to_string()

@@ -38,7 +38,7 @@ pub fn paragraphs(who: Option<Who>, words: Vec<Word>) -> Vec<Said> {
     said
 }
 
-fn ends_sentence(text: &str) -> bool {
+pub(crate) fn ends_sentence(text: &str) -> bool {
     text.ends_with(['.', '?', '!'])
 }
 

@@ -3,6 +3,7 @@ pub mod apps;
 pub mod calls;
 pub mod compare;
 pub mod device;
+pub mod followup;
 pub mod gain;
 pub mod ipc;
 pub mod mixer;

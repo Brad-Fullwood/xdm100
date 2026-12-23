@@ -8,6 +8,7 @@ mod controls;
 mod dictation_view;
 mod editors;
 mod firmware_view;
+mod followup_view;
 mod header;
 mod hero;
 mod history;

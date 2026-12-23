@@ -908,6 +908,18 @@ pub fn choices<T: PartialEq + Clone + 'static>(
     choose: impl Fn(&mut MicApp, T, &mut Context<MicApp>) + Clone + 'static,
 ) -> Div {
     let id = id.into();
+    let named = options.into_iter().enumerate().map(|(i, (value, label))| (format!("{id}-{i}"), value, label));
+    choices_by_id(named, chosen, colour, cx, choose)
+}
+
+/// The same, for options that come and go: each has its own id, whatever stands beside it.
+pub fn choices_by_id<T: PartialEq + Clone + 'static>(
+    options: impl IntoIterator<Item = (String, T, SharedString)>,
+    chosen: &T,
+    colour: Hsla,
+    cx: &mut Context<MicApp>,
+    choose: impl Fn(&mut MicApp, T, &mut Context<MicApp>) + Clone + 'static,
+) -> Div {
     let mut row = div()
         .flex()
         .flex_wrap()
@@ -916,10 +928,9 @@ pub fn choices<T: PartialEq + Clone + 'static>(
         .p(px(3.))
         .rounded_lg()
         .bg(theme::well());
-    for (i, (value, label)) in options.into_iter().enumerate() {
+    for (selector, value, label) in options {
         let on = value == *chosen;
         let choose = choose.clone();
-        let selector = format!("{id}-{i}");
         row = row.child(
             div()
                 .id(SharedString::from(selector.clone()))

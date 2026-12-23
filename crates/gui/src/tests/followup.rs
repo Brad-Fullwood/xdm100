@@ -1,0 +1,166 @@
+//! After a call: the sentences to come back to, above the transcript.
+use super::*;
+
+fn said(who: Option<Who>, from: f64, text: &str) -> Said {
+    let word = |(i, text): (usize, &str)| Word { start: from + i as f64 * 0.5, end: from + i as f64 * 0.5 + 0.4, text: text.into() };
+    Said { who, words: text.split(' ').enumerate().map(word).collect() }
+}
+
+fn call() -> Transcript {
+    Transcript {
+        said: vec![
+            said(Some(Who::Them), 1.0, "Good. Who tells the baker?"),
+            said(Some(Who::You), 10.0, "The oven is fine. I will ring the baker today."),
+            said(Some(Who::Them), 20.0, "Can you bring the cake?"),
+        ],
+        cuts: vec![],
+    }
+}
+
+fn open_with(cx: &mut TestAppContext, transcript: Transcript) -> (Entity<MicApp>, Sent, &mut VisualTestContext) {
+    let (app, sent, cx) = open_transcript(cx);
+    app.update(cx, |app, cx| {
+        let answer = Event::Transcript { dir: "/recordings/one".into(), transcript: Some(transcript) };
+        app.receive(Update::Service(answer), cx);
+    });
+    cx.run_until_parked();
+    requests(&sent);
+    (app, sent, cx)
+}
+
+fn copied(cx: &mut VisualTestContext) -> Vec<String> {
+    let text = cx.read_from_clipboard().and_then(|c| c.text()).expect("text on the clipboard");
+    text.lines().map(String::from).collect()
+}
+
+#[gpui::test]
+fn a_choice_shows_only_those_sentences_and_copies_them(cx: &mut TestAppContext) {
+    let (app, _, cx) = open_with(cx, call());
+    assert!(!on_screen(cx, "said-copy-list"), "Copy all is there for everything");
+    click(cx, "said-asked");
+    assert!(on_screen(cx, "said-1") && !on_screen(cx, "said-2"));
+    click(cx, "said-copy-list");
+    let lines = copied(cx);
+    assert!(lines[0].starts_with("one, ") && lines[0].ends_with(" 1970"), "{lines:?}");
+    assert_eq!(lines[1..], ["0:01 Who tells the baker?", "0:20 Can you bring the cake?"]);
+    click(cx, "said-promised");
+    assert!(on_screen(cx, "said-0") && !on_screen(cx, "said-1"));
+    click(cx, "said-copy-list");
+    assert_eq!(copied(cx)[1..], ["0:12 I will ring the baker today."]);
+    click(cx, "said-all");
+    assert!(on_screen(cx, "said-2"));
+    app.read_with(cx, |app, _| assert_eq!(app.reading.transcript, Some(call())));
+}
+
+#[gpui::test]
+fn a_click_on_a_sentence_plays_it_and_chooses_nothing(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open_with(cx, call());
+    let at = first_word(cx, "said-0");
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+    assert!(on_screen(cx, "cut-words") && on_screen(cx, "cut-pauses"));
+    click(cx, "said-promised");
+    assert!(!on_screen(cx, "cut-words") && !on_screen(cx, "cut-pauses"));
+    let at = first_word(cx, "said-0");
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+    assert!(!on_screen(cx, "cut-words"));
+    assert_eq!(requests(&sent), [Request::PlayRecording(Some("/recordings/one/mix.wav".into()))]);
+    app.update(cx, |app, cx| {
+        let mut state = app.state.clone();
+        state.recorder.playing = Some("/recordings/one/mix.wav".into());
+        state.recorder.play_duration_secs = 60.0;
+        app.receive(Update::Service(Event::State(state)), cx);
+        app.follow(cx);
+    });
+    assert_eq!(requests(&sent), [Request::SeekRecording(12.0)]);
+    // Words can be chosen again, and the right ones.
+    click(cx, "said-all");
+    let at = first_word(cx, "said-2");
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+    click(cx, "copy-words");
+    assert_eq!(copied(cx), ["Can"]);
+}
+
+#[gpui::test]
+fn the_search_looks_in_what_is_shown(cx: &mut TestAppContext) {
+    let (app, _, cx) = open_with(cx, call());
+    let hits = |cx: &mut VisualTestContext| app.read_with(cx, |app, _| app.reading.place_in_hits().1);
+    click(cx, "search-words");
+    cx.simulate_input("baker");
+    cx.run_until_parked();
+    assert_eq!(hits(cx), 2);
+    click(cx, "said-asked");
+    assert_eq!(hits(cx), 1);
+    click(cx, "said-all");
+    assert_eq!(hits(cx), 2);
+}
+
+#[gpui::test]
+fn a_choice_with_nothing_in_it_is_not_there(cx: &mut TestAppContext) {
+    let (app, _, cx) = open_transcript(cx);
+    assert!(!on_screen(cx, "said-all"), "nothing was promised or asked");
+    let mut transcript = call();
+    transcript.said.truncate(2);
+    transcript.said.remove(0);
+    let receive = |cx: &mut VisualTestContext, transcript: &Transcript| {
+        app.update(cx, |app, cx| {
+            let answer = Event::Transcript { dir: "/recordings/one".into(), transcript: Some(transcript.clone()) };
+            app.receive(Update::Service(answer), cx);
+        });
+        cx.run_until_parked();
+    };
+    receive(cx, &transcript);
+    assert!(on_screen(cx, "said-promised") && !on_screen(cx, "said-asked"));
+    click(cx, "said-promised");
+    // The same text again, now with a cut over the whole list: the choice stays, and there is nothing to copy.
+    transcript.cuts = vec![[0.0, 60.0]];
+    receive(cx, &transcript);
+    app.read_with(cx, |app, _| assert_eq!(app.reading.shown, crate::followup_view::Shown::Promised));
+    assert!(on_screen(cx, "said-promised") && !on_screen(cx, "said-copy-list"));
+    receive(cx, &Transcript::default());
+    assert!(!on_screen(cx, "said-all"));
+}
+
+#[gpui::test]
+fn everything_comes_back_where_it_was(cx: &mut TestAppContext) {
+    let mut long = call();
+    long.said.extend((0..80).map(|i| said(Some(Who::You), 30.0 + 10.0 * f64::from(i), "The tent is up.")));
+    let (_, _, cx) = open_with(cx, long);
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    cx.run_until_parked();
+    let over = centre(cx, "transcript");
+    cx.simulate_event(gpui::ScrollEvent {
+        position: over,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-900.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(on_screen(cx, "said-25") && !on_screen(cx, "said-1"));
+    click(cx, "said-promised");
+    assert!(on_screen(cx, "said-0") && !on_screen(cx, "said-25"));
+    click(cx, "said-all");
+    assert!(on_screen(cx, "said-25") && !on_screen(cx, "said-1"));
+}
+
+#[gpui::test]
+fn the_choices_and_the_text_fit_a_small_window_together(cx: &mut TestAppContext) {
+    let mut long = call();
+    long.said.extend((0..80).map(|i| said(Some(Who::You), 30.0 + 10.0 * f64::from(i), "The tent is up.")));
+    let (_, _, cx) = open_with(cx, long);
+    cx.simulate_resize(size(px(760.), px(540.)));
+    cx.run_until_parked();
+    let area = |cx: &mut VisualTestContext, id| cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} is not there"));
+    // The header takes 60 of the 540.
+    let before = (area(cx, "said-all"), area(cx, "transcript"));
+    assert!(before.1.bottom() - before.0.top() < px(480.), "{before:?}");
+    assert!(area(cx, "said-asked").right() < px(750.));
+    // Taller, so that the choices are in view to be clicked.
+    cx.simulate_resize(size(px(760.), px(1000.)));
+    cx.run_until_parked();
+    let before = (area(cx, "said-all").origin, area(cx, "transcript"));
+    click(cx, "said-promised");
+    assert_eq!((area(cx, "said-all").origin, area(cx, "transcript")), before, "nothing jumps");
+    assert!(area(cx, "said-copy-list").right() < px(750.));
+}
