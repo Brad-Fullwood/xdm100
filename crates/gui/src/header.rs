@@ -129,7 +129,7 @@ fn meter(app: &MicApp, live: bool, muted: bool, lost: bool) -> Stateful<Div> {
         .pt(px(8.))
         .rounded_md()
         .bg(theme::well())
-        .tooltip(tip("How loud you are now. The line is your loudest moment, and it belongs in the green part when you talk."))
+        .tooltip(tip("How loud the mic hears you now, before the steps on this computer. The line is your loudest moment, and it belongs in the green part when you talk."))
         .child(bar(app, live, 15.))
         .child(
             div()
@@ -416,7 +416,7 @@ fn level(app: &MicApp, live: bool) -> Div {
         .flex_none()
         .w(px(66.))
         .child(title(words, 21.).text_color(colour))
-        .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(theme::dim()).child("peak"))
+        .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(theme::dim()).child("mic peak"))
 }
 
 /// A yellow warning on every page: this must not be forgotten when a call starts.

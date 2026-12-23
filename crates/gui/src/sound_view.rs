@@ -248,7 +248,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         return compare_view::render(app, comparing, window, cx);
     }
     let editor = match tune {
-        Some(tune) => tune_view::render(app, tune, small, wide, cx),
+        Some(tune) => tune_view::render(app, tune, small, wide, window, cx),
         None => editors::render(app, window, cx),
     };
     let low = !small && header::low(window);
@@ -481,12 +481,12 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
                     .when(!small, |s| s.child(note("Your sound comes back by itself. Changes you make now are used then."))),
             )
         })
-        .child(div().absolute().left(px(left)).right(px(right)).top(px(if short { 6. } else { 10. })).child(tools(app, xdm, small, header::tight(window), cx)))
+        .child(div().absolute().left(px(left)).right(px(right)).top(px(if short { 6. } else { 10. })).child(tools(app, xdm, small, header::tight(window), editors::wide(window), cx)))
         .child(div().absolute().left(px(left)).right(px(right)).bottom(px(if short { 6. } else if small { 10. } else { 12. })).child(steps))
 }
 
 /// What helps to judge the sound: hear it, let it be set, compare it, take a change back.
-fn tools(app: &MicApp, xdm: bool, small: bool, tight: bool, cx: &mut Context<MicApp>) -> Div {
+fn tools(app: &MicApp, xdm: bool, small: bool, tight: bool, roomy: bool, cx: &mut Context<MicApp>) -> Div {
     let there = app.connected && app.state.mic.is_some();
     let checking = app.state.check.is_some();
     let busy = checking || app.state.tune.is_some();
@@ -499,15 +499,21 @@ fn tools(app: &MicApp, xdm: bool, small: bool, tight: bool, cx: &mut Context<Mic
     let hear = if small { "Hear yourself" } else { "Hear yourself back" };
     let row = if let Some(why) = silent.filter(|_| !checking) {
         row.child(blocked("mic-check", hear, why))
-            .child(blocked("tune", "Set up my voice", why))
+            .child(blocked("tune", if small { "Set up" } else { "Set up my voice" }, why))
             // Without a mic the light says so in large.
             .when(!small && there, |s| s.child(note("You are muted, so these wait.")))
     } else if app.confirm == Some(Confirm::TuneInCall) && !busy {
         let who = app.hearing().join(" and ");
-        let words = if small { format!("{who} hears it too.") } else { format!("{who} hears the plain mic while it listens, and then your new sound.") };
+        let words = if small { format!("{who} will hear this.") } else { format!("{who} will hear this, the plain mic first. Mute yourself there before you start, not here.") };
         return row
-            .child(icon("triangle-alert", 20., theme::amber()))
-            .child(div().min_w_0().px(px(6.)).rounded_sm().bg(theme::well().opacity(0.72)).child(title(words, 18.).truncate()))
+            .px_3()
+            .py(px(5.))
+            .rounded_md()
+            .bg(theme::panel())
+            .border_2()
+            .border_color(theme::amber())
+            .child(icon("triangle-alert", 20., theme::amber()).flex_none())
+            .child(title(words, if small { 16. } else { 18. }).flex_1().min_w_0().truncate())
             .child(button("tune-yes", None, "Start", Look::Lit(theme::amber()), cx, |app, _, _| tune_view::begin(app)))
             .child(button("tune-no", None, "Not now", Look::Quiet, cx, |app, _, cx| {
                 app.confirm = None;
@@ -525,12 +531,19 @@ fn tools(app: &MicApp, xdm: bool, small: bool, tight: bool, cx: &mut Context<Mic
             })
             .tooltip(tip("Say something, and it plays back what you sounded like, again and again while you turn dials.")),
         )
-        .child(button("tune", Some("wand"), "Set up my voice", Look::Quiet, cx, tune_view::start).tooltip(tip(
+        .child(button("tune", Some("wand"), if small { "Set up" } else { "Set up my voice" }, Look::Quiet, cx, tune_view::start).tooltip(tip(
             "Read a few lines aloud. It listens to your room and your voice, and sets the gain, the equaliser and \
              the rest to match. You can go back.",
         )))
     };
+    let back = app.going_back(false);
+    // With the room for it, the button says what it takes back. It stands first, so that nothing beside it moves.
+    let says = back.clone().filter(|_| roomy && !busy);
+    let turns = |s: Div, cx: &mut Context<MicApp>| {
+        s.child(turn_back("undo", false, back.clone(), says.clone(), cx)).child(turn_back("redo", true, app.going_back(true), None, cx))
+    };
     row.when(small || !checking, |s| s.child(div().flex_1()))
+        .when(roomy && !busy, |s| turns(s, cx).child(div().w(px(10.))))
         .when(!busy, |s| {
             let compare = compare(app, small, tight, cx);
             // It keeps its place while there is nothing to compare.
@@ -544,8 +557,7 @@ fn tools(app: &MicApp, xdm: bool, small: bool, tight: bool, cx: &mut Context<Mic
                     .child(div().id("compare-waits").absolute().inset_0().occlude().cursor_not_allowed().tooltip(tip(why))),
             })
         })
-        .child(turn_back("undo", false, app.going_back(false), cx))
-        .child(turn_back("redo", true, app.going_back(true), cx))
+        .when(!roomy || busy, |s| turns(s, cx))
 }
 
 /// Your sound against the plain mic, or against another saved sound.
@@ -561,6 +573,8 @@ fn compare(app: &MicApp, small: bool, tight: bool, cx: &mut Context<MicApp>) -> 
     // What is chosen here is what goes out, so it says to whom.
     let to = match app.hearing().as_slice() {
         [] => "Going out:".to_owned(),
+        [one] if small => format!("{one}:"),
+        more if small => format!("{} apps:", more.len()),
         [one] => format!("{one} hears:"),
         more => format!("{} apps hear:", more.len()),
     };
@@ -569,9 +583,7 @@ fn compare(app: &MicApp, small: bool, tight: bool, cx: &mut Context<MicApp>) -> 
         .flex_none()
         .items_center()
         .gap_1()
-        .when(!small, |s| {
-            s.child(div().px(px(6.)).rounded_sm().bg(theme::well().opacity(0.72)).text_size(px(14.)).whitespace_nowrap().child(to))
-        })
+        .child(div().px(px(if small { 3. } else { 6. })).rounded_sm().bg(theme::well().opacity(0.72)).text_size(px(14.)).max_w(px(if small { 66. } else { 220. })).truncate().child(to))
         .child(
             choices(
                 "compare",
@@ -592,7 +604,7 @@ fn compare(app: &MicApp, small: bool, tight: bool, cx: &mut Context<MicApp>) -> 
         }))
 }
 
-fn turn_back(id: &'static str, forward: bool, what: Option<String>, cx: &mut Context<MicApp>) -> Stateful<Div> {
+fn turn_back(id: &'static str, forward: bool, what: Option<String>, says: Option<String>, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let (glyph, does, keys) =
         if forward { ("redo-2", "Do again", "Ctrl+Shift+Z") } else { ("undo-2", "Take back", "Ctrl+Z") };
     let able = what.is_some();
@@ -601,7 +613,7 @@ fn turn_back(id: &'static str, forward: bool, what: Option<String>, cx: &mut Con
         None if forward => "Nothing to do again".into(),
         None => "Nothing to take back yet".into(),
     };
-    button(id, Some(glyph), "", Look::Quiet, cx, move |app, _, cx| app.go_back(forward, cx))
+    button(id, Some(glyph), says.map_or(String::new(), |what| format!("{does}: {what}")), Look::Quiet, cx, move |app, _, cx| app.go_back(forward, cx))
         .when(able, |s| s.border_color(theme::dim()))
         .when(!able, |s| s.opacity(0.55))
         .tooltip(tip(words))
@@ -674,11 +686,43 @@ fn gauge(app: &MicApp, step: Step, part: f32) -> Div {
     }))
 }
 
+/// The mark of a step: lamps for what it does now, and for the three that only shape the tone their shape, which moves
+/// with their dials and not with the voice.
+fn sign(app: &MicApp, step: Step, part: f32) -> Div {
+    if !step.is_on(app) || !matches!(step, Step::Exciter | Step::BigBottom | Step::Equaliser) {
+        return gauge(app, step, part);
+    }
+    let colour = if is_open(app, step) { theme::ink() } else { step.colour() };
+    // The mic does not say how much it adds in dB, so the first two show where and roughly how much.
+    let heights: Vec<f32> = match step {
+        Step::Equaliser => studio_view::curve_of(&app.studio.eq.bands),
+        _ => (0..=24)
+            .map(|i| {
+                let x = i as f32 / 24.0;
+                let x = if step == Step::Exciter { x } else { 1.0 - x };
+                0.12 + part.clamp(0.0, 1.0) * 0.8 / (1.0 + (-(x - 0.68) * 16.0).exp())
+            })
+            .collect(),
+    };
+    div().h(px(14.)).child(
+        canvas(|_, _, _| (), move |area, (), window, _| {
+            let at = |i: usize| {
+                gpui::point(
+                    area.left() + area.size.width * (i as f32 / (heights.len() - 1) as f32),
+                    area.bottom() - area.size.height * heights[i].clamp(0.04, 0.96),
+                )
+            };
+            let line: Vec<_> = (0..heights.len()).map(at).collect();
+            history::stroke(&line, 2.0, colour, window);
+        })
+        .size_full(),
+    )
+}
+
 /// Its name and what it does, for where a long word would be cut off.
 fn briefly(step: Step, now: &str) -> (&'static str, String) {
     let name = match step {
         Step::Compressor => "Comp.",
-        Step::BigBottom => "Bottom",
         Step::Equaliser => "EQ",
         _ => step.name(),
     };
@@ -702,7 +746,7 @@ fn tile(app: &MicApp, step: Step, xdm: bool, tight: bool, cx: &mut Context<MicAp
         .pb(px(if open { 5. } else { 6. }))
         .child(
             div()
-                .child(title(name, 18.).truncate().when(quiet, |s| s.text_color(theme::dim())))
+                .child(title(name, if tight { 15.5 } else { 18. }).truncate().when(quiet, |s| s.text_color(theme::dim())))
                 .child(
                     div()
                         .text_size(px(13.5))
@@ -713,10 +757,10 @@ fn tile(app: &MicApp, step: Step, xdm: bool, tight: bool, cx: &mut Context<MicAp
                 ),
         )
         // Beside a switch it needs more room than a narrow tile has.
-        .when(tight && flips, |s| s.child(gauge(app, step, bar)))
+        .when(tight && flips, |s| s.child(sign(app, step, bar)))
         .child(
             div().flex().items_center().gap_2().justify_end().h(px(if tight && flips { 20. } else { 24. }))
-                .when(!(tight && flips), |s| s.child(gauge(app, step, bar).flex_1())).when(flips, |s| {
+                .when(!(tight && flips), |s| s.child(sign(app, step, bar).flex_1())).when(flips, |s| {
                 s.child(
                     toggle(step.id(), "", on, on_rack(theme::live()), cx, move |app, cx| step.flip(app, cx))
                         .tooltip(tip(format!("{} {}", step.name(), if on { "off" } else { "on" }))),
@@ -735,7 +779,7 @@ fn chip(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Statef
         .pt(px(if is_open(app, step) { 3. } else { 4. }))
         .pb(px(if is_open(app, step) { 5. } else { 6. }))
         .tooltip(tip(format!("{}: {}", step.name(), now.to_lowercase())))
-        .child(title(briefly(step, "").0, 14.).text_center().truncate().when(quiet, |s| s.text_color(theme::dim())))
+        .child(title(briefly(step, "").0, 13.).text_center().truncate().when(quiet, |s| s.text_color(theme::dim())))
         .child(
             div()
                 .text_size(px(11.5))
@@ -745,15 +789,16 @@ fn chip(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Statef
                 .when(quiet, |s| s.text_color(theme::dim()))
                 .child(briefly(step, &now).1),
         )
-        .child(gauge(app, step, bar))
+        .child(sign(app, step, bar))
 }
 
 /// The saved sounds, as a list to click.
 fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let xdm = app.sound_of == Source::Xdm100;
     let (base, changed) = app.sound_name();
-    let list = div().id("sounds").flex().flex_col().gap(px(6.));
-    let mut list = if small { list } else { list.flex_shrink_1().min_h(px(130.)).overflow_y_scroll() };
+    let tight = !small && header::tight(window);
+    let list = div().id("sounds").flex().flex_col().gap(px(5.));
+    let mut list = if small { list } else { list.flex_shrink_1().max_h_full().min_h(px(130.)).overflow_y_scroll() };
     for name in app.sound_names() {
         let own = app.presets.contains_key(&name);
         let on = if xdm { base == name } else { app.presets.get(&name).is_some_and(|p| p.sound == *app.sound()) };
@@ -766,10 +811,10 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
         .min_h_0()
         .gap_3()
         .child(
-            div().flex().flex_none().items_center().justify_between().child(title("Sounds", 23.)).when(app.naming.is_none(), |s| {
+            div().flex().flex_none().items_center().gap_2().child(title("Sounds", 23.)).when(app.naming.is_none(), |s| {
                 s.child(div().flex_1()).when(xdm, |s| {
                     s.child(
-                        button("compare-sounds", Some("headphones"), "Compare", Look::Lit(theme::amber()), cx, |app, window, cx| {
+                        button("compare-sounds", (!tight).then_some("headphones"), "Compare", Look::Lit(theme::amber()), cx, |app, window, cx| {
                             window.focus(&app.ground, cx);
                             app.open_compare(cx)
                         })
@@ -777,7 +822,7 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
                     )
                 })
                 .child(
-                    button("save-preset", Some("plus"), "Save new", Look::Quiet, cx, |app, window, cx| {
+                    button("save-preset", Some("plus"), if tight { "New" } else { "Save new" }, Look::Quiet, cx, |app, window, cx| {
                         app.naming = Some(String::new());
                         app.type_into(InputField::PresetName, window, cx);
                     })
@@ -828,7 +873,7 @@ fn inside(app: &MicApp, name: &str, cx: &mut Context<MicApp>) -> Div {
             .items_center()
             .gap_2()
             .flex_1()
-            .min_h(px(24.))
+            .min_h(px(22.))
             .max_h(px(36.))
             .px(px(8.))
             .rounded_sm()
@@ -862,8 +907,9 @@ fn inside(app: &MicApp, name: &str, cx: &mut Context<MicApp>) -> Div {
         .flex()
         .flex_col()
         .flex_1()
-        .min_h(px(224.))
-        .pt(px(10.))
+        // The list of sounds comes first, and this takes what it leaves.
+        .min_h(px(216.))
+        .pt(px(6.))
         .border_t_1()
         .border_color(theme::line())
         .child(title(if name.is_empty() { "In use now".to_owned() } else { format!("In {name}") }, 18.).flex_none().px(px(8.)).pb(px(4.)))
@@ -1039,7 +1085,7 @@ fn sound_row(
         .flex_none()
         .gap(px(1.))
         .px_3()
-        .py(px(6.))
+        .py(px(4.))
         .rounded_md()
         .cursor_pointer()
         .text_color(ink)

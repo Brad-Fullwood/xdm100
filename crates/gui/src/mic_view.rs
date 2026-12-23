@@ -133,7 +133,7 @@ fn level_story(app: &MicApp) -> Div {
     let past = app.history.clone();
     let there = app.state.mic.is_some();
     let view = history::View { levels: |r| [r.input; 2], colour: theme::live(), on: true };
-    let words = |text: &'static str| div().absolute().text_size(px(12.)).line_height(px(14.)).child(text);
+    let words = |text: String| div().absolute().text_size(px(12.)).line_height(px(14.)).child(text);
     let [low, high] = crate::header::GOOD.map(history::level_height);
     div()
         .absolute()
@@ -154,7 +154,12 @@ fn level_story(app: &MicApp) -> Div {
                     .inset_0(),
             )
         })
-        .child(words("Loud words belong in the green").text_color(theme::text()).left(px(8.)).top(px(3.)))
+        .child(words("Loud words belong in the green".into()).text_color(theme::text()).left(px(8.)).top(px(3.)))
+        .children(crate::header::GOOD.map(|db| {
+            // Inside the green at its two ends, clear of the words over it.
+            let at = words(format!("{db:.0} dB")).text_color(theme::text()).px(px(4.)).rounded_sm().bg(theme::well().opacity(0.8)).right(px(6.)).top(relative(1.0 - history::level_height(db)));
+            if db == crate::header::GOOD[0] { at.mt(px(-15.)) } else { at.mt(px(2.)) }
+        }))
 }
 
 /// A blocked button on a painted plate, where grey words are hard to read.
@@ -163,7 +168,7 @@ fn on_paint(button: gpui::Stateful<Div>) -> gpui::Stateful<Div> {
 }
 
 /// Whether the level is right, in words, from what was said in the last seconds.
-fn verdict(app: &MicApp) -> (String, Hsla) {
+pub fn verdict(app: &MicApp) -> (String, Hsla) {
     if app.state.mic.is_none() {
         return ("The mic is not plugged in".into(), theme::amber());
     }
@@ -241,7 +246,8 @@ pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context
     let gap = px(if small || (low && !wide) { 10. } else { 12. });
     // A line each, and with room for two beside each other the live voice stands under them. A laptop has the height for
     // boxes only.
-    let lines = !small && !below && !crate::header::low(window);
+    // A large monitor has the height for them to be high, with large dials.
+    let lines = !small && (!below || huge) && !low;
     // A laptop between the two has room for neither: two columns, with the words beside the dials.
     let compact = low && !wide && !small;
     let large = if crate::header::huge(window) { 96. } else { 72. };
@@ -258,7 +264,8 @@ pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context
             Pedal::Disguise => (Shape::Strip, 6),
             _ => (Shape::Box(62.), 2),
         };
-        pedal_box(&app.mixer.voice, shape, pedal, cx).min_w_0().col_span(columns)
+        let line = lines && huge;
+        pedal_box(&app.mixer.voice, if line { Shape::Tall } else { shape }, pedal, cx).min_w_0().col_span(columns)
     });
     let there = app.state.mic.is_some() && !app.muted() && app.state.check.is_none();
     let head = div()
@@ -298,11 +305,11 @@ pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context
                 (false, true) => 12,
                 _ => 6,
             });
-            if lines && wide {
+            if lines && wide && !huge {
                 let live = div().flex().flex_col().flex_1().min_h(px(220.)).child(crate::editors::voice(app).flex_1());
                 s.child(grid.flex_none().children(boxes)).child(live)
             } else {
-                s.child(grid.map(|s| if lines { s.flex_none() } else { s.flex_1() }).children(boxes))
+                s.child(grid.map(|s| if lines && !huge { s.flex_none() } else { s.flex_1() }).children(boxes))
             }
         })
         .when(huge, |s| s.child(scene_cards(app, cx)))
@@ -313,8 +320,8 @@ fn scenes(app: &MicApp) -> Vec<Choice> {
     let hall = |mix| Reverb { room: Room::LargeHall, mix, ..Reverb::default() };
     let echo = |delay, mix| Echo { delay, mix, ..Echo::default() };
     let scenes: [(&str, &str, Voice); 6] = [
-        ("Great hall", "A church or a theatre around you.", Voice { reverb: Some(hall(0.45)), ..Voice::default() }),
-        ("Old phone", "Thin, as down a long line.", Voice { megaphone: Some(Megaphone { mix: 1.0, drive: 0.15 }), ..Voice::default() }),
+        ("Hall", "A church or a theatre around you.", Voice { reverb: Some(hall(0.45)), ..Voice::default() }),
+        ("Phone", "Thin, as down a long line.", Voice { megaphone: Some(Megaphone { mix: 1.0, drive: 0.15 }), ..Voice::default() }),
         ("Stadium", "Over the speakers, with the echo of the stands.", Voice {
             megaphone: Some(Megaphone { mix: 0.7, drive: 0.35 }),
             echo: Some(echo(0.38, 0.4)),
@@ -332,7 +339,7 @@ fn scenes(app: &MicApp) -> Vec<Choice> {
     scenes
         .into_iter()
         .map(|(name, words, voice)| Choice {
-            id: format!("scene-{}", name.to_lowercase().replace(' ', "-")),
+            id: format!("scene-{}", name.to_lowercase()),
             name,
             words,
             chosen: app.mixer.voice == voice,
@@ -343,31 +350,7 @@ fn scenes(app: &MicApp) -> Vec<Choice> {
 
 /// The same with their words in sight, for a large monitor.
 fn scene_cards(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
-    let cards = scenes(app).into_iter().map(|Choice { id, name, words, chosen, pick }| {
-        let selector = id.clone();
-        let ink = if chosen { theme::ink() } else { theme::text() };
-        div()
-            .id(gpui::SharedString::from(id))
-            .debug_selector(move || selector)
-            .role(gpui::Role::Button)
-            .aria_label(name)
-            .tab_index(0)
-            .flex_1()
-            .min_w_0()
-            .px_4()
-            .py_3()
-            .rounded_md()
-            .cursor_pointer()
-            .bg(if chosen { theme::phones() } else { theme::raised() })
-            .text_color(ink)
-            .hover(|s| s.border_color(theme::text()))
-            .border_1()
-            .border_color(theme::line())
-            .focus_visible(|s| s.border_color(theme::amber()))
-            .on_click(cx.listener(move |app, _, _, cx| pick(app, cx)))
-            .child(title(name, 22.))
-            .child(div().text_size(px(15.)).line_height(px(20.)).opacity(0.85).child(words))
-    });
+    let cards: Vec<_> = scenes(app).into_iter().map(|c| crate::editors::choice_card(c, true, cx)).collect();
     div()
         .flex()
         .flex_col()
@@ -396,7 +379,7 @@ pub fn hearers(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             Hears::Other(mic) => (format!("Uses {mic}"), theme::amber()),
             _ if !there => ("No mic".into(), theme::amber()),
             _ if muted => ("Hears nothing".into(), theme::red()),
-            _ => ("Hears you now".into(), theme::live()),
+            _ => ("Hears you now, this loud".into(), theme::live()),
         };
         let level = match &first.hears {
             _ if muted || other || !there => 0.0,
@@ -485,17 +468,20 @@ enum Shape {
     Strip,
     /// All in one row.
     Line,
+    /// The same with large dials, over the height that there is.
+    Tall,
     /// Its name over its words and its dials, side by side.
     Compact,
 }
 
 fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>) -> Div {
-    let (of_pad, strip, line) = (shape == Shape::Pad, shape == Shape::Strip, shape == Shape::Line);
+    let (of_pad, strip, line) = (shape == Shape::Pad, shape == Shape::Strip, matches!(shape, Shape::Line | Shape::Tall));
     let size = match shape {
         Shape::Pad => 48.,
         Shape::Box(size) => size,
         Shape::Strip | Shape::Line => 40.,
         Shape::Compact => 36.,
+        Shape::Tall => 72.,
     };
     let on = pedal.is_on(voice);
     let colour = paint_of(pedal);
@@ -565,17 +551,17 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
     let plate = plate(if on { colour } else { theme::faded(colour) });
     if line {
         // Five dials leave room for a few words.
-        let words = about(if pedal == Pedal::Echo { "Repeats what you say." } else { pedal.about() });
+        let words = about(if pedal == Pedal::Echo && shape == Shape::Line { "Repeats what you say." } else { pedal.about() });
         // Without dials its choice stands where they are.
         let (kind, choice) = if pedal.params().is_empty() { (None, kind) } else { (kind, None) };
         return plate
             .flex_row()
             .items_center()
             .gap_3()
-            .h(px(86.))
-            .px(px(14.))
+            .map(|s| if shape == Shape::Tall { s.min_h(px(124.)).px(px(22.)).gap_5() } else { s.h(px(86.)).px(px(14.)) })
             .child(switch)
-            .child(div().flex_1().min_w_0().child(title(pedal.label(), 21.)).map(|s| match kind {
+            .child(div().flex_1().min_w_0().child(title(pedal.label(), if shape == Shape::Tall { 26. } else { 21. })).map(|s| match kind {
+                Some(kind) if shape == Shape::Tall => s.child(words).child(div().flex().pt(px(6.)).child(kind)),
                 Some(kind) => s.child(div().flex().pt(px(3.)).child(kind)),
                 None => s.child(words),
             }))

@@ -958,6 +958,28 @@ fn a_starting_point_sets_the_dials_and_switches_the_step_on(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn a_number_can_be_typed_into_a_dial(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
+    show(&app, cx, Step::Compressor);
+    click(cx, "Param(CompressorThreshold)-value");
+    // The old number is marked, so the first key replaces it.
+    cx.simulate_input("-31.5");
+    cx.simulate_keystrokes("enter");
+    assert!((last_settings(&sent).sound.get(Param::CompressorThreshold) + 31.5).abs() < 0.01);
+    // Nonsense and Escape change nothing.
+    click(cx, "Param(CompressorThreshold)-value");
+    cx.simulate_input("loud");
+    cx.simulate_keystrokes("enter");
+    click(cx, "Param(CompressorThreshold)-value");
+    cx.simulate_input("-5");
+    cx.simulate_keystrokes("escape");
+    app.update(cx, |app, _| {
+        assert!(app.typed.is_none());
+        assert!((app.sound().get(Param::CompressorThreshold) + 31.5).abs() < 0.01);
+    });
+}
+
+#[gpui::test]
 fn a_change_is_taken_back_and_done_again(cx: &mut TestAppContext) {
     let (_, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
     let param = Param::CompressorGain;

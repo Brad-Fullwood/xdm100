@@ -21,7 +21,7 @@ from me. Thanks for listening.";
 
 const LIGHTS: usize = 40;
 
-pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, cx: &mut Context<MicApp>) -> Div {
+pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui::Window, cx: &mut Context<MicApp>) -> Div {
     match tune {
         Tune::Quiet { left } => {
             let part = 1.0 - left / 3.0;
@@ -55,7 +55,7 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, cx: &mut Conte
             .child(says("Working out your sound", "This takes a second.", small))
             .child(lights("Working out your sound", 1.0, "Nearly done".into()))
             .child(levels(app, "Your voice, live", small)),
-        Tune::Done(report) => done(app, report, small, wide, cx),
+        Tune::Done(report) => done(app, report, small, wide, window, cx),
         Tune::Failed(why) => sheet(0, small, wide, cx)
             .child(says("That did not work", why.clone(), small))
             .child(
@@ -224,21 +224,13 @@ fn levels(app: &MicApp, name: &'static str, small: bool) -> Div {
     .map(|s| if small { s.flex_none().h(px(150.)) } else { s.flex_1().min_h(px(130.)) })
 }
 
-fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, cx: &mut Context<MicApp>) -> Div {
+fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpui::Window, cx: &mut Context<MicApp>) -> Div {
     let poor = report.findings.iter().filter(|f| f.grade == Grade::Poor).count();
     let (head, words) = match poor {
         0 => ("Your mic is set up for your voice", "The new sound is on now, for every app. This is what it heard and what it did."),
         _ => ("Set up, with something for you to change", "The new sound is on now. What needs you is marked red."),
     };
-    let row = |pair: &[Finding]| {
-        div()
-            .flex()
-            .flex_grow_1()
-            .flex_shrink_0()
-            .gap_3()
-            .children(pair.iter().map(|f| card(app, f)))
-    };
-    let across = if small { 1 } else if wide { 4 } else { 2 };
+    let across = if small { 1 } else { 2 };
     let next = div()
         .flex()
         .flex_none()
@@ -277,7 +269,43 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, cx: &mut Con
     sheet(2, small, wide, cx)
         .child(says(head, words, small))
         .child(next)
-        .child(div().flex().flex_col().flex_grow_1().flex_shrink_0().gap_3().children(report.findings.chunks(across).map(row)))
+        .map(|s| {
+            let rows = |found: Vec<&Finding>| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_grow_1()
+                    .flex_shrink_0()
+                    .gap_3()
+                    .children(found.chunks(across).map(|pair| {
+                        div().flex().flex_grow_1().flex_shrink_0().gap_3().children(pair.iter().map(|f| card(app, f)))
+                    }))
+                    .into_any_element()
+            };
+            if !wide {
+                return s.child(rows(report.findings.iter().collect()));
+            }
+            // What was done is seen on the left, the tone and the level, and the rest is read beside it.
+            let (tone, rest): (Vec<_>, Vec<_>) = report.findings.iter().partition(|f| f.what == "Tone");
+            s.child(
+                div()
+                    .flex()
+                    .flex_grow_1()
+                    .flex_shrink_0()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_3()
+                            .children(tone.into_iter().map(|f| card(app, f).flex_none()))
+                            .child(crate::editors::levels_plot(app, crate::sound_view::Step::Out, false, window, cx).flex_1().min_h(px(200.))),
+                    )
+                    .child(div().flex().flex_1().min_w_0().flex_col().child(rows(rest))),
+            )
+        })
 }
 
 /// The new sound goes into the one that was in use, or gets a name of its own. A built-in sound cannot be changed.
@@ -318,7 +346,7 @@ fn card(app: &MicApp, found: &Finding) -> Div {
         .flex_col()
         .gap_1()
         .px_4()
-        .py_4()
+        .py(px(10.))
         .rounded_md()
         .bg(theme::well())
         .text_color(theme::text())
@@ -342,7 +370,13 @@ fn card(app: &MicApp, found: &Finding) -> Div {
                     .items_center()
                     .gap_3()
                     .pt_1()
-                    .child(crate::studio_view::small_curve(old.map(|s| s.eq.bands), app.studio.eq.bands).flex_1().min_w_0().h(px(52.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(crate::studio_view::small_curve(old.map(|s| s.eq.bands), app.studio.eq.bands).h(px(64.)))
+                            .child(div().flex().justify_between().text_size(px(12.)).line_height(px(14.)).text_color(theme::dim()).children(["Deep", "Middle", "Sharp"])),
+                    )
                     .child(div().flex_none().child(key(theme::text().opacity(0.45), "Old")).child(key(theme::live(), "New"))),
             )
         })

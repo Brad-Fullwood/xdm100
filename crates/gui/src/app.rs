@@ -169,6 +169,15 @@ pub enum InputField {
     /// The name of a recording to find.
     Library,
     Term,
+    /// The number of a dial.
+    Value,
+}
+
+/// A number being typed for a dial, and where on the window.
+pub(crate) struct Typed {
+    pub control: Control,
+    pub text: String,
+    pub at: gpui::Point<Pixels>,
 }
 
 /// Something that needs a second click.
@@ -310,6 +319,7 @@ pub struct MicApp {
     /// The sound from before the set-up, to compare the new one with.
     pub(crate) before_tune: Option<Whole>,
     active_input: Option<InputField>,
+    pub(crate) typed: Option<Typed>,
     /// The whole text of that field is marked, and the next key replaces it.
     all_marked: bool,
     input_focus: FocusHandle,
@@ -440,6 +450,7 @@ impl MicApp {
             comparing: None,
             compare_played: None,
             active_input: None,
+            typed: None,
             all_marked: false,
             input_focus: cx.focus_handle(),
             ground: cx.focus_handle(),
@@ -1280,6 +1291,7 @@ impl MicApp {
             InputField::Search => self.reading.search.clone(),
             InputField::Library => self.library_search.clone(),
             InputField::Term => self.term.clone(),
+            InputField::Value => self.typed.as_ref().map(|t| t.text.clone()).unwrap_or_default(),
         }
     }
 
@@ -1301,6 +1313,11 @@ impl MicApp {
             }
             InputField::Library => self.library_search = value,
             InputField::Term => self.term = value,
+            InputField::Value => {
+                if let Some(typed) = &mut self.typed {
+                    typed.text = value;
+                }
+            }
         }
     }
 
@@ -1315,6 +1332,13 @@ impl MicApp {
     pub(crate) fn type_over(&mut self, field: InputField, window: &mut Window, cx: &mut Context<Self>) {
         self.type_into(field, window, cx);
         self.all_marked = true;
+    }
+
+    /// A click on the number under a dial: type another one there.
+    pub(crate) fn type_value(&mut self, control: Control, value: f64, at: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let text = crate::controls::format(&control.spec(), value);
+        self.typed = Some(Typed { control, text, at });
+        self.type_over(InputField::Value, window, cx);
     }
 
     fn undo_key(&mut self, forward: bool, window: &Window, cx: &mut Context<Self>) {
@@ -1360,6 +1384,15 @@ impl MicApp {
                 }
             }
             InputField::PadName => self.active_input = None,
+            InputField::Value => {
+                self.active_input = None;
+                let Some(typed) = self.typed.take() else { return };
+                let spec = typed.control.spec();
+                // What cannot be read changes nothing.
+                if let Some(value) = crate::controls::read(&spec, &text) {
+                    self.turn_to(typed.control, spec.position(value) as f32, cx);
+                }
+            }
             InputField::CallApp => {
                 self.call_app.clear();
                 if !text.is_empty() {
@@ -1412,6 +1445,7 @@ impl MicApp {
                 self.naming = None;
                 self.renaming_sound = None;
                 self.renaming = None;
+                self.typed = None;
                 self.active_input = None;
                 if matches!(field, InputField::Search | InputField::Library) {
                     self.set_field_value(field, String::new(), cx);
@@ -1593,5 +1627,32 @@ impl Render for MicApp {
                     .child(header::strip(self, window, cx))
                     .child(body),
             )
+            .children(self.typed.as_ref().map(|typed| {
+                let words = typed.control.spec().label;
+                gpui::deferred(
+                    // Over the number, because the help of the dial opens under the mouse.
+                    gpui::anchored().position(typed.at - gpui::point(px(50.), px(66.))).snap_to_window_with_margin(px(8.)).child(
+                        div()
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .p_2()
+                            .rounded_md()
+                            .bg(theme::raised())
+                            .border_1()
+                            .border_color(theme::amber())
+                            .shadow_lg()
+                            .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                                app.typed = None;
+                                app.active_input = None;
+                                cx.notify();
+                            }))
+                            .child(words)
+                            .child(self.text_field("dial-value", InputField::Value, "A number", px(104.), window, cx)),
+                    ),
+                )
+                .with_priority(1)
+            }))
     }
 }

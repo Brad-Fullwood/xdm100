@@ -193,6 +193,16 @@ pub fn format(spec: &Spec, value: f64) -> String {
     }
 }
 
+/// A number that was typed, with its unit or without. "3.5k" and "3.5 kHz" are 3500 Hz.
+pub fn read(spec: &Spec, text: &str) -> Option<f64> {
+    let text = text.trim().to_lowercase().replace(',', ".").replace('\u{2212}', "-");
+    let end = text.find(|c: char| !(c.is_ascii_digit() || "+-.".contains(c))).unwrap_or(text.len());
+    let value: f64 = text[..end].parse().ok()?;
+    let unit = text[end..].trim_start();
+    let value = if spec.unit == "Hz" && unit.starts_with('k') { value * 1000.0 } else { value };
+    value.is_finite().then_some(value)
+}
+
 /// Colours for a control: on paint, or on the dark rack.
 #[derive(Clone, Copy)]
 pub struct Skin {
@@ -245,7 +255,7 @@ fn adjustable(
         .aria_value(value.map_or(String::new(), |v| format(&spec, v)))
         .tooltip(tip_with(
             control.about(),
-            "Drag up or down, Shift for fine steps, double-click to reset",
+            "Drag up or down, Shift for fine steps, double-click to reset, click the number to type one",
         ));
     let Some(value) = value else { return base };
     let position = spec.position(value) as f32;
@@ -442,10 +452,22 @@ pub fn dial_in(
         )
         .child(
             div()
+                .id("value")
+                .debug_selector(move || format!("{control:?}-value"))
+                .px_1()
+                .rounded_sm()
                 .text_size(px(13.))
                 .line_height(px(16.))
                 .whitespace_nowrap()
                 .text_color(skin.text)
+                .when_some(value, |s, value| {
+                    s.cursor_text()
+                        .hover(|s| s.bg(skin.text.opacity(0.16)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |app, event: &gpui::ClickEvent, window, cx| {
+                            app.type_value(control, value, event.position(), window, cx);
+                        }))
+                })
                 .child(match (value, control) {
                     (Some(v), _) => format(&spec, v),
                     // An effect that is off starts from here.
@@ -1161,6 +1183,22 @@ pub fn duration(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_numbers_are_understood() {
+        let hertz = Control::Param(xdm100_core::settings::Param::ExciterTune).spec();
+        let level = Control::Param(xdm100_core::settings::Param::CompressorThreshold).spec();
+        assert_eq!(read(&hertz, "3.5 kHz"), Some(3500.0));
+        assert_eq!(read(&hertz, "3,5k"), Some(3500.0));
+        assert_eq!(read(&hertz, "900"), Some(900.0));
+        assert_eq!(read(&level, " -24.5 dB"), Some(-24.5));
+        assert_eq!(read(&level, "loud"), None);
+        assert_eq!(read(&level, ""), None);
+        // What a dial shows can be read back.
+        for spec in [&hertz, &level] {
+            assert!((read(spec, &format(spec, spec.default)).unwrap() - spec.default).abs() < 0.06);
+        }
+    }
 
     #[test]
     fn values_read_naturally() {

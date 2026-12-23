@@ -100,6 +100,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         Step::Equaliser => {
             let starts = choose(studio_view::curves(app), match () {
                 () if small => Starts::Row,
+                () if header::huge(window) => Starts::Cards,
                 () if wide(window) => Starts::Stack,
                 () => Starts::Line,
             }, cx);
@@ -159,6 +160,7 @@ fn sheet(app: &MicApp, step: Step, words: &'static str, meter: Option<Meter>, st
                 .gap_3()
                 .tooltip(tip(words))
                 .child(title(step.name(), 21.))
+                .when(matches!(step, Step::Gate | Step::Compressor) && on, |s| s.child(about(step.now(app).0).whitespace_nowrap()))
                 .child(div().flex_1())
                 .children(starts)
                 .child(switch),
@@ -196,12 +198,20 @@ fn sheet(app: &MicApp, step: Step, words: &'static str, meter: Option<Meter>, st
 /// In a small window the mic's own gain comes first, because its plate is further down the page.
 fn gain_first(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<Div> {
     (small && app.sound_of == Source::Xdm100).then(|| {
+        let verdict = mic_view::verdict(app);
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap_3()
-            .child(dial(Control::Gain, app.gain.map(f64::from), 58., on_plate(), cx))
+            .child(
+                div()
+                    .id("gain-verdict")
+                    .relative()
+                    .tooltip(tip(verdict.0))
+                    .child(dial(Control::Gain, app.gain.map(f64::from), 58., on_plate(), cx))
+                    .child(div().absolute().top_0().right_0().child(lamp(true, verdict.1, 13.))),
+            )
             .child(div().w(px(1.)).h(px(64.)).bg(theme::ink().opacity(0.3)))
     })
 }
@@ -226,7 +236,21 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
             .flex()
             .gap_3()
             .child(levels_plot(app, step, small, window, cx).flex_1().min_w_0())
-            .when(width > 1300.0, |s| s.child(rule_plot(app, step).w(px(square(window))).flex_none()))
+            .when(width > 1300.0, |s| {
+                let (wide, high) = (square(window), rule_height(window));
+                // It stays about square, so that no change is a line of 45 degrees. A high window has numbers under it.
+                let numbers = high > wide + 170.0;
+                s.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .gap_3()
+                        .w(px(wide))
+                        .child(rule_plot(app, step).map(|s| if numbers { s.flex_none().h(px(wide)) } else { s.flex_1().min_h_0() }))
+                        .when(numbers, |s| s.child(sums(app, step))),
+                )
+            })
     } else {
         tone_plot(app, step, small, cx)
     };
@@ -240,7 +264,8 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
     }
     let starts = starts(app, step, face.starts, match () {
         () if small => Starts::Row,
-        () if wide || few => Starts::Stack,
+        () if wide => Starts::Cards,
+        () if few => Starts::Stack,
         () => Starts::Line,
     }, cx);
     let row = div().flex().flex_none().items_center();
@@ -263,10 +288,40 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
 /// The width at which the picture of the rule is as wide as it is high, from what the page leaves for it.
 fn square(window: &Window) -> f32 {
     let width = f32::from(window.viewport_size().width);
-    let height = crate::sound_view::row_height(window, crate::sound_view::voice_below(window));
-    let high = height - if header::huge(window) { 264.0 } else { 240.0 } - if wide(window) { 0.0 } else { 62.0 };
     // The voice itself keeps the larger part.
-    high.min((width - 860.0) * 0.42).clamp(230.0, 640.0)
+    rule_height(window).min((width - 860.0) * 0.42).clamp(230.0, 640.0)
+}
+
+/// What the page leaves for the pictures of an editor.
+fn rule_height(window: &Window) -> f32 {
+    let height = crate::sound_view::row_height(window, crate::sound_view::voice_below(window));
+    height - if header::huge(window) { 264.0 } else { 240.0 } - if wide(window) { 0.0 } else { 62.0 }
+}
+
+/// What a gate or a compressor came to over the last seconds, under the picture of its rule.
+fn sums(app: &MicApp, step: Step) -> Div {
+    let past = app.history.borrow();
+    let heard = app.state.mic.is_some() && !app.muted() && step.is_on(app);
+    let db = |level: Option<f32>| level.filter(|_| heard).map_or("...".to_owned(), |db| format!("{db:.0} dB"));
+    fn pair(r: &history::Reading, step: Step) -> [f32; 2] {
+        if step == Step::Gate { r.gate } else { r.compressor }.unwrap_or([r.input; 2])
+    }
+    let rows = match step {
+        Step::Gate => [
+            ("Your room, before", db(past.under(0.1, |r| pair(r, step)[0]))),
+            ("Your room, after", db(past.under(0.1, |r| pair(r, step)[1]).map(|db| db.max(FLOOR)))),
+        ],
+        _ => [
+            ("Your words, before", db(past.words(|r| pair(r, step)[0]))),
+            ("Your words, after", db(past.words(|r| pair(r, step)[1]))),
+        ],
+    };
+    let most = ("The most it cut", db(Some(past.deepest(|r| history::taken(pair(r, step))))));
+    div().flex().flex_col().flex_1().min_h_0().justify_around().px_4().py_2().rounded_md().bg(theme::well()).text_color(theme::text()).children(
+        rows.into_iter().chain([most]).map(|(name, value)| {
+            div().flex().items_center().justify_between().gap_2().child(note(name)).child(title(value, 22.))
+        }),
+    )
 }
 
 /// The height of a picture in a small window, so that a whole step fits in one.
@@ -296,11 +351,55 @@ pub enum Starts {
     Bare,
     /// The same in two.
     Stack,
+    /// Each with when to pick it in sight, over the width that is left.
+    Cards,
+}
+
+/// A choice with its words in sight, on paint or on the dark rack.
+pub fn choice_card(choice: Choice, dark: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+    let Choice { id, name, words, chosen, pick } = choice;
+    let selector = id.clone();
+    let (ground, ink, edge) = match (dark, chosen) {
+        (true, true) => (theme::phones(), theme::ink(), theme::line()),
+        (true, false) => (theme::raised(), theme::text(), theme::line()),
+        (false, true) => (theme::ink(), theme::cream(), theme::ink()),
+        (false, false) => (gpui::transparent_black(), theme::ink(), theme::ink().opacity(0.45)),
+    };
+    div()
+        .id(SharedString::from(id))
+        .debug_selector(move || selector)
+        .role(Role::Button)
+        .aria_label(name)
+        .tab_index(0)
+        .flex_1()
+        .min_w_0()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(ground)
+        .text_color(ink)
+        .border_1()
+        .border_color(edge)
+        .hover(move |s| s.border_color(ink))
+        .focus_visible(|s| s.border_2().border_color(theme::amber()))
+        .on_click(cx.listener(move |app, _, _, cx| pick(app, cx)))
+        .child(title(name, 19.))
+        .child(div().text_size(px(14.)).line_height(px(18.)).opacity(0.85).child(words))
 }
 
 /// Every step shows them the same way: the names in a row, and when to pick the one in use.
 pub fn choose(choices: Vec<Choice>, shape: Starts, cx: &mut Context<MicApp>) -> Div {
     let said = choices.iter().find(|c| c.chosen).map(|c| c.words);
+    if shape == Starts::Cards {
+        let own = said.is_none().then(|| about("Now: your own settings"));
+        return div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().flex().items_center().gap_3().child(title("Start from", 18.)).children(own))
+            .child(div().flex().gap_2().children(choices.into_iter().map(|c| choice_card(c, false, cx))));
+    }
     let dark = matches!(shape, Starts::Dark | Starts::Bare);
     let row = div().flex().flex_none().gap_2().children(choices.into_iter().map(|Choice { id, name, words, chosen, pick }| {
         let look = match (dark, chosen) {
@@ -318,7 +417,7 @@ pub fn choose(choices: Vec<Choice>, shape: Starts, cx: &mut Context<MicApp>) -> 
     match shape {
         Starts::Row | Starts::Bare => row,
         Starts::Line | Starts::Dark => div().flex().items_center().gap_3().child(head).child(row).child(said),
-        Starts::Stack => div()
+        _ => div()
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -433,7 +532,7 @@ fn one_dial(app: &MicApp, step: Step, module: Module, window: &Window, cx: &mut 
             .child(
                 row.gap_6()
                     .child(turn)
-                    .child(choose(choices, Starts::Stack, cx).flex_1().min_w_0())
+                    .child(choose(choices, if wide(window) { Starts::Cards } else { Starts::Stack }, cx).flex_1().min_w_0())
                     .when(on && f32::from(window.viewport_size().width) > 1500.0, |s| s.child(facts(app, module))),
             )
     };
@@ -465,7 +564,7 @@ pub fn level_marks(small: bool) -> Marks {
 const QUIETER: f32 = 24.0;
 
 /// The last seconds, scrolling by, and under them what this step does to the level.
-fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
+pub fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let on = step.is_on(app) || step == Step::Out;
     let wide = wide(window);
     // What apps hear is green everywhere, and the tile of this step is too close to the plain voice.
@@ -871,32 +970,34 @@ fn out(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -> 
                 .flex_col()
                 .gap_3()
                 .p_4()
-                .child(title("Apps that hear you", if small { 21. } else { 28. }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(title("Apps that hear you", if small { 21. } else { 28. }))
+                                .child(div().flex().items_center().gap_2().child(lamp(muted || peak > 0.12, lit, 12.)).child(note(words))),
+                        )
+                        .child(
+                            button("record-sample", Some("audio-waveform"), "Study your voice", Look::Quiet, cx, to(crate::app::Page::Voice))
+                                .tooltip(tip("Opens a recording as a landscape, with what it says about your voice, and other sounds to try on it.")),
+                        ),
+                )
                 .child(mic_view::hearers(app, cx)),
         )
         .map(|s| {
             if crate::sound_view::voice_below(window) {
                 // The live voice stands under all columns, so here is what all the steps did together.
-                s.child(levels_plot(app, Step::Out, false, window, cx).flex_1().min_h(px(190.)).mx_4())
+                s.child(levels_plot(app, Step::Out, false, window, cx).flex_1().min_h(px(190.)).mx_4().mb_4())
             } else {
                 s.when(!small && !header::low(window), |s| {
-                    s.child(levels_plot(app, Step::Out, false, window, cx).flex_none().h(px(216.)).mx_4().mb_3())
+                    s.child(levels_plot(app, Step::Out, false, window, cx).flex_1().min_h(px(216.)).mx_4().mb_3())
                 })
-                .child(voice(app).flex_1().min_h(px(if small { 190. } else { 170. })).rounded_none())
+                .child(voice(app).map(|s| if small || header::low(window) { s.flex_1().min_h(px(190.)) } else { s.flex_none().h(px(190.)) }).rounded_none())
             }
         })
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .p_4()
-                .child(div().flex().items_center().gap_3().child(lamp(muted || peak > 0.12, lit, 14.)).child(note(words)))
-                .child(
-                    button("record-sample", Some("audio-waveform"), "Study your voice", Look::Quiet, cx, to(crate::app::Page::Voice))
-                        .tooltip(tip("Opens a recording as a landscape, with what it says about your voice, and other sounds to try on it.")),
-                ),
-        )
 }

@@ -148,7 +148,7 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
     }
     let row = row.child(dials).child(chosen);
     let page = page.child(screen.flex_1().min_h(px(crate::editors::lowest(window))));
-    if wide { page.child(row.children(starts.map(|s| s.flex_none().w(px(400.))))) } else { page.child(row).children(starts.map(|s| s.flex_none())) }
+    if wide { page.child(row.children(starts.map(|s| s.flex_none().w(px(if crate::header::huge(window) { 1050. } else { 400. }))))) } else { page.child(row).children(starts.map(|s| s.flex_none())) }
 }
 
 /// Change which modules run. When studio sound as a whole was off, only the changed one comes on, so
@@ -399,6 +399,11 @@ pub fn small_curve(old: Option<[Band; 5]>, new: [Band; 5]) -> Div {
         })
         .size_full(),
     )
+}
+
+/// The curve of all points as heights, for a small mark.
+pub fn curve_of(bands: &[Band; 5]) -> Vec<f32> {
+    gains(bands).into_iter().step_by(4).collect()
 }
 
 /// What points do to every pitch, as heights in the picture.
