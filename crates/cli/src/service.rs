@@ -330,6 +330,8 @@ impl Service {
                 }
                 News::Recording(dir) => {
                     self.call_recording = dir;
+                    // First, or the finished recording is not seen as a new one.
+                    self.sync_words();
                     self.send_recordings();
                 }
                 News::Error(error) => self.request_error = Some(error),
@@ -376,7 +378,8 @@ impl Service {
     /// Passes on what the speech threads did.
     fn sync_words(&mut self) {
         let muted = self.state.mic.as_ref().is_some_and(|m| m.muted);
-        self.words.tick(muted, self.state.recorder.recording);
+        let recording = self.state.recorder.recording || self.call_recording.is_some();
+        self.words.tick(muted, recording);
         while let Some(event) = self.words.event() {
             self.broadcast(&event, |_| true);
         }

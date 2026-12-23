@@ -138,7 +138,8 @@ impl Words {
         let newest = list.first();
         if let (Some(before), Some(entry)) = (&self.before, newest)
             && !self.was_recording
-            && before.as_ref() != Some(&entry.id)
+            // Still behind it, or the newest was only deleted.
+            && before.as_ref().is_none_or(|old| list[1..].iter().any(|e| e.id == *old))
             && !entry.peaks.is_empty()
         {
             self.before = None;

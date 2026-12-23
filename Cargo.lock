@@ -7587,7 +7587,7 @@ checksum = "083a6e8d274c0502e7dc9b37f9bc26fdaf666efc9002c38815ea50d19a179aac"
 
 [[package]]
 name = "xdm100-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "hound",
@@ -7604,7 +7604,7 @@ dependencies = [
 
 [[package]]
 name = "xdm100-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "rustix",
@@ -7614,7 +7614,7 @@ dependencies = [
 
 [[package]]
 name = "xdm100-firmware"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cab",
@@ -7633,7 +7633,7 @@ dependencies = [
 
 [[package]]
 name = "xdm100-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -7647,7 +7647,7 @@ dependencies = [
 
 [[package]]
 name = "xdm100-words"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "rustix",
@@ -7658,7 +7658,7 @@ dependencies = [
 
 [[package]]
 name = "xdm100d"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "hound",

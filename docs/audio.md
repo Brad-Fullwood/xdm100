@@ -8,3 +8,4 @@
 - `crates/audio/src/programs.rs` follows PipeWire's list of programs without polling. `crates/cli/src/calls.rs` decides from it when a call starts and ends, and listens to both sides with the speech detector.
 - Speech from loudspeakers comes back through the microphone. While the others talk, you only count as talking when your microphone is near the level you usually have (`Echo` in `crates/cli/src/calls/hear.rs`).
 - A mute inside the call program cannot be seen from outside. What you say then still counts as talking.
+- The voice set-up (`crates/audio/src/tune.rs`) measures the plain microphone, so the modules inside it are switched off while it listens and that is never saved. A call that starts or ends then stops the listening first, because it swaps the sound itself.
