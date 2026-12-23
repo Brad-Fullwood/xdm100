@@ -189,12 +189,15 @@ impl Step {
 /// From this height there is room for the live voice under the editor.
 const TALL: f32 = 1240.0;
 const VOICE: f32 = 300.0;
+/// The lists and dials beside the editor need no more than this, so the live voice takes the rest.
+const EDITOR: f32 = 800.0;
 
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let size = window.viewport_size();
     let (small, tall) = (header::narrow(window), f32::from(size.height) >= TALL);
     let gap = px(if small { 10. } else { 16. });
     let xdm = app.sound_of == Source::Xdm100;
+    let below = tall && !small && app.step != Step::Out;
     let tune = app.state.tune.as_ref().filter(|_| xdm);
     let editor = match tune {
         Some(tune) => tune_view::render(app, tune, small, cx),
@@ -237,8 +240,12 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .flex_col()
         .gap(gap)
         .child(chain(app, xdm, window, cx))
-        .child(page.child(columns).flex_none().when(!small, |s| s.flex_grow_1()))
-        .when(tall && !small && app.step != Step::Out, |s| s.child(editors::voice(app).flex_none().h(px(VOICE))))
+        .child(page.child(columns).flex_none().map(|s| match (small, below) {
+            (true, _) => s,
+            (_, true) => s.h(px(EDITOR.min(f32::from(size.height) - 380.0 - VOICE))),
+            _ => s.flex_grow_1(),
+        }))
+        .when(below, |s| s.child(editors::voice(app).flex_1().min_h(px(VOICE))))
 }
 
 /// Whether a mic check may show: the voice set up runs one of its own while it listens.
