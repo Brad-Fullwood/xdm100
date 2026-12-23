@@ -29,6 +29,12 @@ use xdm100_core::{
     words::{Dictation, Model, Said, Transcript, Who, Word, WordsSettings, WordsState},
 };
 
+mod find;
+mod followup;
+mod marks;
+mod other_mic;
+mod said;
+
 struct Sent {
     service: Receiver<Request>,
     gain: Receiver<GainRequest>,

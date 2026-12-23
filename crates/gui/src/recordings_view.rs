@@ -6,7 +6,7 @@ use crate::{
         title,
     },
     page::{self, Width, filled},
-    theme, transcript_view, when,
+    said_view, theme, transcript_view, when,
 };
 use gpui::{
     Bounds, Context, Div, FontWeight, Hsla, MouseButton, MouseDownEvent, Role, Stateful, Window, canvas,
@@ -14,6 +14,7 @@ use gpui::{
 };
 use xdm100_core::{
     ipc::Request,
+    marks,
     mixer::{Mix, Tracks},
     recording::{ExportFormat, ExportPreset, RecordingEntry},
 };
@@ -36,7 +37,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .gap_4()
             .child(head(app, Some(entry), window, cx))
             .child(listen(app, entry, if width == Width::Small { 100. } else { 150. }, cx))
-            .child(transcript_view::render(app, entry, window, cx)),
+            .child(transcript_view::render(app, entry, window, cx).id("what-was-said").anchor_scroll(Some(app.finding.text.clone()))),
         None => panel()
             .items_center()
             .justify_center()
@@ -364,6 +365,15 @@ fn is_call(app: &MicApp, entry: &RecordingEntry) -> bool {
     app.past_calls.iter().any(|call| call.recording.as_ref() == Some(&entry.dir))
 }
 
+/// Whether the list shows this kind of recording now.
+pub fn of_kind(app: &MicApp, entry: &RecordingEntry) -> bool {
+    match app.library_kind {
+        Kind::All => true,
+        Kind::Calls => is_call(app, entry),
+        Kind::Yours => !is_call(app, entry),
+    }
+}
+
 /// Seconds between the numbers along a recording of this length.
 fn step(length: f64) -> f64 {
     const STEPS: [f64; 13] = [1., 2., 5., 10., 15., 30., 60., 120., 300., 600., 900., 1800., 3600.];
@@ -441,12 +451,12 @@ pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, cx: &mut Contex
     let mut row = div().flex().flex_wrap().items_center().gap_2().child(play.min_h(px(36.)).px(px(16.))).child(title(time, 21.).mx_2());
     for (i, marker) in entry.markers.iter().enumerate() {
         let at = marker.time_secs;
-        let label = if marker.label.is_empty() { "Marker" } else { &marker.label };
+        let marks::Named { label, from } = marks::name(marker, i, app.reading.transcript.as_ref());
         row = row.child(
             button(format!("marker-{i}"), Some("flag"), format!("{label} {}", duration(at)), Look::Quiet, cx, move |app, _, _| {
-                app.play_from(at)
+                app.play_from(from)
             })
-            .tooltip(tip("Play from here")),
+            .tooltip(tip(if from < at { "Play the words before this mark" } else { "Play from here" })),
         );
     }
     div()
@@ -585,12 +595,7 @@ fn share(app: &MicApp, entry: &RecordingEntry, strip: bool, cx: &mut Context<Mic
 fn shelf(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let wanted = app.library_search.trim().to_lowercase();
     let fits = |entry: &RecordingEntry| {
-        let kind = match app.library_kind {
-            Kind::All => true,
-            Kind::Calls => is_call(app, entry),
-            Kind::Yours => !is_call(app, entry),
-        };
-        kind && (wanted.is_empty() || entry.name.to_lowercase().contains(&wanted))
+        of_kind(app, entry) && (wanted.is_empty() || entry.name.to_lowercase().contains(&wanted))
     };
     let found: Vec<(usize, &RecordingEntry)> = app.recordings.iter().enumerate().filter(|(_, r)| fits(r)).collect();
     let kinds = [(Kind::All, "All".into()), (Kind::Yours, "Yours".into()), (Kind::Calls, "Calls".into())];
@@ -644,6 +649,7 @@ fn shelf(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -
         );
     }
     let some = app.recordings.len() > 1;
+    let said = said_view::render(app, !found.is_empty(), cx);
     panel()
         .when(some, |s| {
             s.child(
@@ -657,17 +663,20 @@ fn shelf(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -
                     .child(title("Recordings", 22.))
                     .child(choices("library-kind", kinds, &app.library_kind, theme::cream(), cx, |app, to, cx| {
                         app.library_kind = to;
+                        app.ask_said();
                         cx.notify();
                     })),
             )
-            .child(app.text_field("library-search", InputField::Library, "Find by name", if small { px(260.) } else { px(308.) }, window, cx))
+            .child(app.text_field("library-search", InputField::Library, "Find a name or something said", if small { px(260.) } else { px(308.) }, window, cx))
         })
         .when(!some, |s| s.child(title("Recordings", 22.)))
         .child(match found.len() {
             0 if app.recordings.is_empty() => note("Each recording is listed here."),
+            0 if said.is_some() => div().hidden(),
             0 => note("Nothing fits this search."),
             _ => list,
         })
+        .children(said)
 }
 
 #[cfg(test)]

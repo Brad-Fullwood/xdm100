@@ -855,6 +855,7 @@ impl Service {
                 }
             }
             Request::CallNotes(on) => self.call(Do::Notes(on)),
+            Request::CallMark => self.call(Do::Mark),
             Request::ListCalls => return self.call(Do::List),
             Request::ClearCalls => self.call(Do::Clear),
             Request::ForgetCall(started) => self.call(Do::Forget(started)),
@@ -874,7 +875,8 @@ impl Service {
             | Request::StopTranscript(_)
             | Request::GetTranscript(_)
             | Request::SetCuts { .. }
-            | Request::SaveTranscript { .. }) => {
+            | Request::SaveTranscript { .. }
+            | Request::FindSaid(_)) => {
                 self.words.handle(request);
                 self.state.words = self.words.state();
             }

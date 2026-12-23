@@ -5,6 +5,7 @@ use crate::{
     controls::{
         Look, button, duration, icon, menu, note, on_rack, tip, title, toggle,
     },
+    followup_view::{self, Shown},
     page::{Width, filled},
     theme,
 };
@@ -21,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 use xdm100_core::{
+    followup::{FollowUp, Sentence, answered, follow_up},
     ipc::Request,
     recording::RecordingEntry,
     transcript::{clock, cut_at, is_cut, kept, leave_out},
@@ -38,10 +40,36 @@ const HEIGHT: f32 = 380.;
 /// A row of the text and a word in it.
 type Place = (usize, usize);
 
+/// A paragraph, or one sentence of it when only some are shown.
 struct Row {
+    from: Sentence,
     text: SharedString,
     /// Where each word is in `text`.
     words: Vec<Range<usize>>,
+    /// What this short promise answers. It stands in `text` after the words, so that the search finds it too.
+    answers: Option<Sentence>,
+}
+
+impl Row {
+    fn new(transcript: &Transcript, from: Sentence) -> Self {
+        let said = from.of(transcript);
+        let mut at = 0;
+        let words = said.iter().map(|word| {
+            let range = at..at + word.text.len();
+            at = range.end + 1;
+            range
+        });
+        let words = words.collect();
+        Self { words, text: said.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ").into(), from, answers: None }
+    }
+
+    fn with_answered(mut self, transcript: &Transcript) -> Self {
+        self.answers = answered(transcript, &self.from);
+        if let Some(to) = &self.answers {
+            self.text = format!("{}  to: {}", self.text, to.kept(transcript)).into();
+        }
+        self
+    }
 }
 
 pub struct Reading {
@@ -49,7 +77,13 @@ pub struct Reading {
     /// Whether the service has said if there is a transcript.
     known: bool,
     pub transcript: Option<Transcript>,
+    pub follow_up: FollowUp,
+    pub shown: Shown,
     rows: Vec<Row>,
+    /// How high the whole text would be, about.
+    height: f32,
+    /// Where the whole text was scrolled to, while only some of it is shown.
+    place: ListOffset,
     list: ListState,
     scrolled: Rc<Cell<Option<Instant>>>,
     pub search: String,
@@ -69,6 +103,8 @@ pub struct Reading {
     start: Option<f64>,
     ticking: bool,
     row_now: Option<usize>,
+    /// The first and the last moment of a sentence to show, once the text is there.
+    wanted: Option<[f64; 2]>,
     pub saving: Option<PathBuf>,
     pub saved: Option<Result<PathBuf, String>>,
 }
@@ -83,7 +119,11 @@ impl Reading {
             dir: None,
             known: false,
             transcript: None,
+            follow_up: FollowUp::default(),
+            shown: Shown::Everything,
             rows: vec![],
+            height: 0.,
+            place: ListOffset::default(),
             list,
             scrolled,
             search: String::new(),
@@ -100,6 +140,7 @@ impl Reading {
             start: None,
             ticking: false,
             row_now: None,
+            wanted: None,
             saving: None,
             saved: None,
         }
@@ -110,17 +151,42 @@ impl Reading {
     }
 
     fn word(&self, (row, word): Place) -> Option<&Word> {
-        self.transcript.as_ref()?.said.get(row)?.words.get(word)
+        self.words_of(row)?.get(word)
+    }
+
+    fn words_of(&self, row: usize) -> Option<&[Word]> {
+        Some(self.rows.get(row)?.from.of(self.transcript.as_ref()?))
+    }
+
+    /// Only what is on screen changes: the transcript, its cuts and the undo stay.
+    pub fn show(&mut self, shown: Shown) {
+        let Some(transcript) = &self.transcript else { return };
+        if self.rows.is_empty() {
+            self.place = ListOffset::default();
+        } else if self.shown == Shown::Everything {
+            self.place = self.list.logical_scroll_top();
+        }
+        let whole = || transcript.said.iter().enumerate().map(|(said, s)| Sentence { said, words: 0..s.words.len() }).collect();
+        let parts = shown.sentences(&self.follow_up).map_or_else(whole, <[_]>::to_vec);
+        self.rows = parts.into_iter().map(|from| Row::new(transcript, from)).collect();
+        if shown == Shown::Promised {
+            self.rows = std::mem::take(&mut self.rows).into_iter().map(|row| row.with_answered(transcript)).collect();
+        }
+        self.shown = shown;
+        self.list.reset(self.rows.len());
+        self.list.scroll_to(if shown == Shown::Everything { self.place } else { ListOffset::default() });
+        self.chosen = None;
+        self.pressed = None;
+        self.row_now = None;
+        self.find();
     }
 
     /// The chosen words, row by row.
     fn chosen_words(&self) -> Vec<&[Word]> {
-        let (Some((from, to)), Some(transcript)) = (self.chosen, &self.transcript) else {
-            return vec![];
-        };
+        let Some((from, to)) = self.chosen else { return vec![] };
         (from.0..=to.0)
             .filter_map(|row| {
-                let words = &transcript.said.get(row)?.words;
+                let words = self.words_of(row)?;
                 let first = if row == from.0 { from.1 } else { 0 };
                 let last = if row == to.0 { to.1 + 1 } else { words.len() };
                 words.get(first..last)
@@ -158,6 +224,35 @@ impl Reading {
         }
     }
 
+    /// Show the words from one moment to another and choose them, now or when the text is there.
+    pub fn go_to(&mut self, part: [f64; 2]) {
+        self.wanted = Some(part);
+        self.show_wanted();
+    }
+
+    fn show_wanted(&mut self) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let Some([start, end]) = self.wanted.take() else { return };
+        if self.shown != Shown::Everything {
+            self.show(Shown::Everything);
+        }
+        let same = |a: f64, b: f64| (a - b).abs() < 1e-3;
+        // Two people can talk at the same time, so the row is the one that has both ends.
+        let found = (0..self.rows.len()).find_map(|row| {
+            let words = self.words_of(row)?;
+            let first = words.iter().position(|w| same(w.start, start))?;
+            let last = words.iter().rposition(|w| same(w.end, end))?;
+            (first <= last).then_some(((row, first), (row, last)))
+        });
+        if let Some((from, to)) = found {
+            self.chosen = Some((from, to));
+            self.scrolled.set(Some(Instant::now()));
+            self.list.scroll_to(ListOffset { item_ix: from.0.saturating_sub(1), offset_in_item: px(0.) });
+        }
+    }
+
     /// The hit on screen and how many there are.
     pub fn place_in_hits(&self) -> (usize, usize) {
         (self.hit, self.hits.len())
@@ -191,24 +286,18 @@ impl MicApp {
             return;
         }
         reading.known = true;
-        let rows: Vec<Row> = transcript.iter().flat_map(|t| &t.said).map(|said| {
-            let mut from = 0;
-            let words = said.words.iter().map(|word| {
-                let range = from..from + word.text.len();
-                from = range.end + 1;
-                range
-            });
-            Row { words: words.collect(), text: said.text().into() }
-        }).collect();
-        if !rows.iter().map(|r| &r.text).eq(reading.rows.iter().map(|r| &r.text)) {
-            reading.list.reset(rows.len());
-            reading.rows = rows;
-            reading.chosen = None;
-            reading.undo.clear();
-            reading.find();
-        }
+        let same = transcript.as_ref().map(|t| &t.said) == reading.transcript.as_ref().map(|t| &t.said);
         reading.transcript = transcript;
+        if !same {
+            reading.follow_up = reading.transcript.as_ref().map(follow_up).unwrap_or_default();
+            reading.rows.clear();
+            reading.undo.clear();
+            reading.show(Shown::Everything);
+            // A guess on the high side: a list knows its height after it is drawn.
+            reading.height = 24. + reading.rows.iter().map(|r| 12. + 24. * r.text.len().div_ceil(95) as f32).sum::<f32>();
+        }
         reading.count_edits();
+        reading.show_wanted();
     }
 
     fn set_cuts(&mut self, cuts: Vec<[f64; 2]>, cx: &mut Context<Self>) {
@@ -300,7 +389,8 @@ impl MicApp {
         let (Some(at), Some(transcript)) = (self.play_position(), &self.reading.transcript) else {
             return true;
         };
-        let row = transcript.said.partition_point(|s| s.start() <= at).checked_sub(1);
+        let start = |row: &Row| row.from.of(transcript).first().map_or(0., |w| w.start);
+        let row = self.reading.rows.partition_point(|r| start(r) <= at).checked_sub(1);
         if row != self.reading.row_now {
             self.reading.row_now = row;
             if let Some(row) = row
@@ -323,6 +413,16 @@ impl MicApp {
     }
 
     fn click_word(&mut self, place: Place, cx: &mut Context<Self>) {
+        if self.reading.shown != Shown::Everything {
+            // From its first word, or from what it answers, so that it can be understood.
+            let reading = &self.reading;
+            let first = |s: &Sentence| Some(s.of(reading.transcript.as_ref()?).first()?.start);
+            let start = reading.rows.get(place.0).and_then(|row| first(row.answers.as_ref().unwrap_or(&row.from)));
+            if let Some(start) = start {
+                self.play_from(start);
+            }
+            return;
+        }
         let Some(word) = self.reading.word(place).cloned() else { return };
         if is_cut(self.reading.cuts(), &word) {
             self.reading.chosen = None;
@@ -540,9 +640,9 @@ fn pane(
                 })),
         );
     let scrolls = reading.list.max_offset_for_scrollbar().y > px(0.);
-    // Room for a short text only. A guess on the high side: a list knows its height after it is drawn.
+    // Room for a short text only. The same for a few sentences of it, or the choices above would move when pressed.
     let small = Width::of(window) == Width::Small;
-    let height = 24. + reading.rows.iter().map(|r| 12. + 24. * r.text.len().div_ceil(95) as f32).sum::<f32>();
+    let height = reading.height;
     let text = div()
         .debug_selector(|| "transcript".into())
         .map(|s| match small {
@@ -561,7 +661,7 @@ fn pane(
         ));
     tools(app, transcript, length, cx)
         .into_iter()
-        .fold(div().flex().flex_col().gap_3().child(top).child(text), |s, row| s.child(row))
+        .fold(div().flex().flex_col().gap_3().child(top).children(followup_view::row(app, entry, cx)).child(text), |s, row| s.child(row))
         .children(reading.saved.as_ref().map(result_line))
 }
 
@@ -569,6 +669,9 @@ fn pane(
 fn tools(app: &MicApp, transcript: &Transcript, length: f64, cx: &mut Context<MicApp>) -> Vec<Div> {
     let reading = &app.reading;
     let line = || div().flex().flex_wrap().items_center().gap_2().min_h(px(32.));
+    if reading.shown != Shown::Everything {
+        return vec![line().child(note("Click a sentence to hear it. To choose words, go back to Everything."))];
+    }
     let chosen = reading.chosen_words();
     let count = chosen.iter().map(|w| w.len()).sum::<usize>();
     let any = |cut: bool| chosen.iter().copied().flatten().any(|w| is_cut(&transcript.cuts, w) == cut);
@@ -658,7 +761,7 @@ fn tools(app: &MicApp, transcript: &Transcript, length: f64, cx: &mut Context<Mi
 
 /// Marks that may overlap, as the separate ranges GPUI wants. The later mark wins. `gpui::combine_highlights` gives no
 /// order: the background of one mark could end up under the text colour of another.
-fn layered(marks: &[(Range<usize>, HighlightStyle)]) -> Vec<(Range<usize>, HighlightStyle)> {
+pub(crate) fn layered(marks: &[(Range<usize>, HighlightStyle)]) -> Vec<(Range<usize>, HighlightStyle)> {
     let mut edges: Vec<usize> = marks.iter().flat_map(|(range, _)| [range.start, range.end]).collect();
     edges.sort_unstable();
     edges.dedup();
@@ -676,15 +779,12 @@ fn layered(marks: &[(Range<usize>, HighlightStyle)]) -> Vec<(Range<usize>, Highl
 /// One paragraph: when, who, and the words.
 fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
     let reading = &app.reading;
-    let (Some(row), Some(said)) = (
-        reading.rows.get(index),
-        reading.transcript.as_ref().and_then(|t| t.said.get(index)),
-    ) else {
-        return div();
-    };
+    let (Some(row), Some(words)) = (reading.rows.get(index), reading.words_of(index)) else { return div() };
+    let who = reading.transcript.as_ref().and_then(|t| t.said.get(row.from.said)?.who);
+    let whole = reading.shown == Shown::Everything;
     let span = |from: usize, to: usize| row.words[from].start..row.words[to].end;
     let mut crossed: Vec<(Range<usize>, HighlightStyle)> = vec![];
-    for (i, word) in said.words.iter().enumerate() {
+    for (i, word) in words.iter().enumerate() {
         if !is_cut(reading.cuts(), word) {
             continue;
         }
@@ -704,7 +804,7 @@ fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
     };
     let chosen = reading.chosen.filter(|(from, to)| (from.0..=to.0).contains(&index)).map(|(from, to)| {
         let first = if index == from.0 { from.1 } else { 0 };
-        let last = if index == to.0 { to.1 } else { said.words.len() - 1 };
+        let last = if index == to.0 { to.1 } else { words.len() - 1 };
         (span(first, last), marked(theme::mix(theme::well(), theme::amber(), 0.38), None))
     });
     let first = reading.hits.partition_point(|(r, _)| *r < index);
@@ -713,13 +813,17 @@ fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
         (range.clone(), marked(colour, Some(theme::ink())))
     });
     let now = app.play_position().and_then(|at| {
-        let i = said.words.partition_point(|w| w.start <= at).checked_sub(1)?;
-        (at < said.words[i].end + 0.25).then(|| (span(i, i), marked(theme::live(), Some(theme::ink()))))
+        let i = words.partition_point(|w| w.start <= at).checked_sub(1)?;
+        (at < words[i].end + 0.25).then(|| (span(i, i), marked(theme::live(), Some(theme::ink()))))
     });
-    let marks: Vec<_> = crossed.into_iter().chain(chosen).chain(hits).chain(now).collect();
+    let quiet = row.answers.is_some().then(|| {
+        let from = row.words.last().map_or(0, |w| w.end);
+        (from..row.text.len(), HighlightStyle { color: Some(theme::dim()), ..Default::default() })
+    });
+    let marks: Vec<_> = quiet.into_iter().chain(crossed).chain(chosen).chain(hits).chain(now).collect();
     let text = StyledText::new(row.text.clone()).with_highlights(layered(&marks));
     let layout = text.layout().clone();
-    let who = said.who.map(|who| match who {
+    let who = who.map(|who| match who {
         Who::You => ("You", theme::amber()),
         Who::Them => ("Them", theme::big_bottom()),
     });
@@ -728,7 +832,7 @@ fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
         .w_full()
         .gap_3()
         .pb_3()
-        .child(div().flex_none().w(px(58.)).text_size(px(13.)).text_color(theme::dim()).child(clock(said.start())))
+        .child(div().flex_none().w(px(58.)).text_size(px(13.)).text_color(theme::dim()).child(clock(words.first().map_or(0., |w| w.start))))
         .children(who.map(|(name, colour)| {
             div().flex_none().w(px(44.)).font_weight(FontWeight::SEMIBOLD).text_color(colour).child(name)
         }))
@@ -741,12 +845,12 @@ fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
                 .max_w(px(860.))
                 .text_size(px(16.))
                 .line_height(px(24.))
-                .cursor_text()
+                .map(|s| if whole { s.cursor_text() } else { s.cursor_pointer() })
                 .on_mouse_down(MouseButton::Left, {
                     let layout = layout.clone();
                     cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
                         let place = (index, app.word_at(index, &layout, event.position));
-                        app.reading.chosen = Some((place, place));
+                        app.reading.chosen = whole.then_some((place, place));
                         app.reading.pressed = Some(place);
                         cx.notify();
                     })
@@ -754,7 +858,7 @@ fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
                 .on_mouse_move({
                     let layout = layout.clone();
                     cx.listener(move |app, event: &MouseMoveEvent, _, cx| {
-                        if event.pressed_button != Some(MouseButton::Left) {
+                        if !whole || event.pressed_button != Some(MouseButton::Left) {
                             return;
                         }
                         if let Some(from) = app.reading.pressed {

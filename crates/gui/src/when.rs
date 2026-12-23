@@ -16,9 +16,24 @@ pub fn day(unix: u64) -> String {
     day_from(&local(unix), &Zoned::now())
 }
 
+/// "22 December 2026", for text that is read on another day.
+pub fn date(unix: u64) -> String {
+    local(unix).strftime("%-d %B %Y").to_string()
+}
+
 /// "Tue 22".
 pub fn short_day(unix: u64) -> String {
     local(unix).strftime("%a %-d").to_string()
+}
+
+/// "Today", "Yesterday" or "21 Dec", with the year when it is another one.
+pub fn short_date(unix: u64) -> String {
+    let (at, now) = (local(unix), Zoned::now());
+    match day_from(&at, &now) {
+        near if near == "Today" || near == "Yesterday" => near,
+        _ if at.year() == now.year() => at.strftime("%-d %b").to_string(),
+        _ => at.strftime("%-d %b %Y").to_string(),
+    }
 }
 
 fn day_from(at: &Zoned, now: &Zoned) -> String {

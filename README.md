@@ -15,7 +15,7 @@ Linux software for the RØDE XDM-100 USB microphone. It replaces RØDE UNIFY, wh
 - **Mixer.** Combines the microphone, programs and pads, with a separate blend for a stream, a call, recordings, speakers and headphones. While it is on, it adds PipeWire devices whose names start with "Mixer:". They go away when it is turned off. The XDM-100 itself stays available as a normal microphone.
 - **Pads.** 64 buttons that play a sound, change your voice, control the mix or send MIDI.
 - **Recordings.** One WAV file, or one for each channel as well. The volume is set to -16 LUFS when you stop. Copies can be saved at the loudness Spotify, YouTube and other services ask for.
-- **Calls.** Notices when Teams, Zoom or another program you name uses the microphone. It shows who talks and for how long, keeps a history, and can change the sound, pause music and turn voice effects off for the call. Only the times are kept. The sound of a call is kept only after you press "Take notes" in it.
+- **Calls.** Notices when Teams, Zoom or another program you name uses the microphone. It shows who talks and for how long, keeps a history, and can change the sound, pause music and turn voice effects off for the call. Only the times are kept. The sound of a call is kept only after you press "Take notes" in it. While notes run, "Mark this moment" puts a flag there, named afterwards by the words that were being said. For a key of your desktop, use `xdm100d call mark`.
 - **Transcripts.** Get the text of a recording, read along while it plays, search in it, and cross out words that saved copies leave out. The recording itself keeps everything.
 - **Dictation.** Press a key, speak, and the words are typed into the focused window, or put on the clipboard on desktops that do not let apps type. Both use a speech model that you download once (672 MB) and that runs on your computer. Nothing you say is sent anywhere.
 - **Firmware.** Downloads the update from RØDE, tries it on a simulated microphone and installs it.
@@ -62,6 +62,7 @@ xdm100d record stop
 xdm100d record list
 xdm100d calls
 xdm100d call notes on|off
+xdm100d call mark
 xdm100d export <mix.wav> <out.wav> spotify wav24
 xdm100d transcribe <recording folder>
 xdm100d dictate on|off|toggle

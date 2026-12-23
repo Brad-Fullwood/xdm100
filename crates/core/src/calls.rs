@@ -191,6 +191,12 @@ pub struct Call {
     pub them_level: f32,
     /// The sound is being kept for notes.
     pub notes: bool,
+    /// How many moments of it are marked, and when the last one was.
+    pub marks: usize,
+    pub last_mark_unix: Option<u64>,
+    /// The call has used this microphone for a while although the XDM-100 is there. Empty when it has
+    /// no name.
+    pub other_mic: Option<String>,
 }
 
 /// A call that has ended.
@@ -219,6 +225,19 @@ mod tests {
         assert!(settings.is_call_app("Brave"));
         settings.apps = ["".to_owned()].into();
         assert!(!settings.is_call_app("Brave"));
+    }
+
+    #[test]
+    fn a_call_from_before_there_were_marks_has_none() {
+        let call: Call = serde_json::from_str(r#"{"app":"Teams","started_unix":5,"notes":true}"#).unwrap();
+        assert_eq!(call, Call { app: "Teams".into(), started_unix: 5, notes: true, ..Call::default() });
+        assert_eq!((call.marks, call.last_mark_unix), (0, None));
+    }
+
+    #[test]
+    fn a_call_from_an_older_service_says_nothing_of_another_mic() {
+        let call: Call = serde_json::from_str(r#"{"app":"Teams","listener":7,"marks":2,"last_mark_unix":9}"#).unwrap();
+        assert_eq!((call.listener, call.marks, call.other_mic), (Some(7), 2, None));
     }
 
     #[test]

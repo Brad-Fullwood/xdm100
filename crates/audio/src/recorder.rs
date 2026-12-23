@@ -231,6 +231,25 @@ impl Recorder {
         }
     }
 
+    /// Mark this moment without a name, and save it at once: the rest of the entry is only written
+    /// when the recording stops. Writes to the disk, so not for the audio thread.
+    pub fn mark(&mut self) -> Result<()> {
+        let session = self.active.as_mut().context("Nothing is being recorded")?;
+        let time_secs = session.frames_written as f64 / SAMPLE_RATE as f64;
+        session.entry.markers.push(Marker { time_secs, label: String::new() });
+        // It may have been renamed since it started.
+        if let Ok(saved) = load(&session.entry.dir) {
+            session.entry.name = saved.name;
+        }
+        save_recording_meta(&session.entry).context("The mark is not saved yet")
+    }
+
+    /// How many moments are marked, and when the last one was.
+    pub fn marks(&self) -> (usize, Option<u64>) {
+        let Some(ActiveSession { entry, .. }) = &self.active else { return (0, None) };
+        (entry.markers.len(), entry.markers.last().map(|m| entry.created_unix + m.time_secs as u64))
+    }
+
     /// Non-blocking push from the audio processing cycle.
     pub fn push_mix(&mut self, frames: &[[f32; 2]]) {
         if let Some(session) = &mut self.active {
@@ -647,6 +666,40 @@ mod tests {
         rec.seek(0.25);
         assert_eq!(play(&mut rec, 1_000).len(), 1_000);
         assert_eq!(rec.state().play_duration_secs, 1.0);
+    }
+
+    #[test]
+    fn marks_outlive_a_service_that_stops_in_the_middle() {
+        let wav = Temp::new("marks", &tone(0.1, 2));
+        let dir = wav.0.parent().unwrap();
+        // As written before calls had marks: without the field.
+        let old = serde_json::json!({
+            "id": "rec-1", "name": "Teams call", "dir": dir, "mix_file": wav.0, "track_files": [],
+            "created_unix": 1000, "duration_secs": 0.0, "tracks": "stereo", "sample_rate": 48000,
+        });
+        std::fs::write(dir.join("recording.json"), old.to_string()).unwrap();
+        let mut rec = Recorder::new();
+        assert!(rec.mark().is_err(), "nothing is recorded yet");
+        rec.resume(dir).unwrap();
+        assert_eq!(rec.marks(), (0, None));
+        rec.push_mix(&tone(0.1, 1));
+        rec.mark().unwrap();
+        assert_eq!(rec.marks(), (1, Some(1003)));
+        // Renamed in the window while it goes on.
+        let mut saved = load(dir).unwrap();
+        saved.name = "Warehouse".into();
+        save_recording_meta(&saved).unwrap();
+        rec.push_mix(&tone(0.1, 1));
+        rec.mark().unwrap();
+        // No stop: the service is gone.
+        drop(rec);
+        let saved = load(dir).unwrap();
+        assert_eq!(saved.name, "Warehouse");
+        let marks: Vec<_> = saved.markers.iter().map(|m| (m.time_secs, m.label.as_str())).collect();
+        assert_eq!(marks, [(3.0, ""), (4.0, "")]);
+        let mut again = Recorder::new();
+        again.resume(dir).unwrap();
+        assert_eq!(again.marks().0, 2);
     }
 
     #[test]

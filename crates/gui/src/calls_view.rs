@@ -7,12 +7,12 @@ use crate::{
         Look, button, choices, decibels, duration, icon, lamp, led_row, menu, note, on_rack, panel, plate, tip, title,
         toggle,
     },
-    editors,
+    editors, other_mic_view,
     page::{self, Width, filled},
     recordings_view, sound_view, theme, transcript_view, when,
 };
 use gpui::{
-    Bounds, Context, Div, FontWeight, Hsla, Role, SharedString, Stateful, Window, canvas, div, fill,
+    Bounds, Context, Div, FontWeight, Hsla, KeyDownEvent, Role, SharedString, Stateful, Window, canvas, div, fill,
     point, prelude::*, px, relative, size,
 };
 use std::{
@@ -30,6 +30,8 @@ const WEEK: u64 = 7 * 24 * 3600;
 const SHORTEST_LANE: usize = 60;
 /// Past calls shown before "Show all" is pressed: in a column of their own, and in a small window.
 const FEW: [usize; 2] = [40, 5];
+/// Seconds the button stays lit after a mark.
+const MARK_LIT: u64 = 4;
 
 pub fn you() -> Hsla {
     theme::compressor()
@@ -65,6 +67,35 @@ impl MicApp {
         cx.notify();
     }
 
+    /// A button that goes away when it is pressed, such as "Take notes", takes the keyboard with it, and
+    /// so does a text field that is left. M would then reach nobody.
+    pub(crate) fn keep_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let left = self.active_input.is_none() && self.input_focus.is_focused(window);
+        if self.page == Page::Calls
+            && self.call.as_ref().is_some_and(|c| c.notes)
+            && (left || window.focused(cx).is_none())
+        {
+            window.focus(&self.ground, cx);
+        }
+    }
+
+    /// M marks the moment while the button for it is on screen. True when the key was that.
+    pub(crate) fn mark_key(&mut self, event: &KeyDownEvent, window: &Window) -> bool {
+        let keys = &event.keystroke;
+        let there = matches!(shown(self), Shown::Live(call) if call.notes) && self.confirm != Some(Confirm::DropNotes);
+        let marks = keys.key == "m"
+            && !(keys.modifiers.modified() || event.is_held)
+            // A full text field lets letters through.
+            && !self.input_focus.is_focused(window)
+            && self.page == Page::Calls
+            && self.comparing.is_none()
+            && there;
+        if marks {
+            self.send(Request::CallMark);
+        }
+        marks
+    }
+
     /// The notes of the call on screen are the recording that plays and is read here.
     pub(crate) fn follow_call(&mut self, cx: &mut Context<Self>) {
         let Shown::Past(call) = shown(self) else { return };
@@ -84,9 +115,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let main = match shown(app) {
         Shown::Live(call) if tall => page::stack()
             .gap(px(16.))
-            .child(live(app, call, cx).flex_none().h(px(660.)))
+            .child(live(app, call, width == Width::Small, cx).flex_none().h(px(660.)))
             .child(filled(editors::voice(app)).min_h(px(320.))),
-        Shown::Live(call) => page::stack().child(filled(live(app, call, cx))),
+        Shown::Live(call) => page::stack().child(filled(live(app, call, width == Width::Small, cx))),
         Shown::Past(call) => opened(app, call, width, window, cx),
         Shown::Nothing => page::stack().child(filled(idle(app))),
     };
@@ -157,8 +188,9 @@ fn idle(app: &MicApp) -> Div {
         )
 }
 
-fn live(app: &MicApp, call: &Call, cx: &mut Context<MicApp>) -> Div {
-    let muted = app.muted();
+fn live(app: &MicApp, call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div {
+    // Another microphone is not muted with the XDM-100, so they do hear you.
+    let muted = app.muted() && call.other_mic.is_none();
     let turn = match call.your_turn_secs {
         _ if muted => "They cannot hear you".into(),
         secs if secs >= 5.0 => format!("Your turn for {}", duration(secs)),
@@ -167,7 +199,7 @@ fn live(app: &MicApp, call: &Call, cx: &mut Context<MicApp>) -> Div {
         _ if call.them_talking => "They are talking".into(),
         _ => "Nobody is talking".into(),
     };
-    let sound = app.sound_name().0;
+    let with = if call.other_mic.is_some() { "on another microphone".into() } else { format!("with the sound {}", app.sound_name().0) };
     let side_by_side = div()
         .flex()
         .flex_none()
@@ -180,6 +212,7 @@ fn live(app: &MicApp, call: &Call, cx: &mut Context<MicApp>) -> Div {
         .px_6()
         .py_5()
         .gap_4()
+        .children(other_mic_view::band(call, cx))
         .child(
             div()
                 .flex()
@@ -192,7 +225,7 @@ fn live(app: &MicApp, call: &Call, cx: &mut Context<MicApp>) -> Div {
                         .flex_1()
                         .min_w_0()
                         .child(title(if muted { "You are muted".into() } else { format!("{} call", call.app) }, 32.))
-                        .child(div().child(format!("Since {}, with the sound {sound}", when::clock(call.started_unix)))),
+                        .child(div().child(format!("Since {}, {with}", when::clock(call.started_unix)))),
                 )
                 .when(muted, |s| {
                     s.child(button("unmute-call", Some("mic"), "Unmute", Look::InkChosen, cx, |app, _, _| {
@@ -205,7 +238,7 @@ fn live(app: &MicApp, call: &Call, cx: &mut Context<MicApp>) -> Div {
         .child(filled(timeline(&call.talk, call.secs, true)).min_h(px(170.)))
         .child(side_by_side)
         .child(share(&call.talk).flex_none())
-        .child(notes(app, call.notes, cx).flex_none())
+        .child(notes(app, call, small, cx).flex_none())
 }
 
 /// One side of the call: lamp, name, time and meter.
@@ -229,9 +262,13 @@ fn side(name: &'static str, talking: bool, colour: Hsla, secs: f64, level: f32) 
 }
 
 /// The notes button, with what it does said before it is pressed.
-fn notes(app: &MicApp, on: bool, cx: &mut Context<MicApp>) -> Div {
+fn notes(app: &MicApp, call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div {
+    let on = call.notes;
     let sure = app.confirm == Some(Confirm::DropNotes);
-    let (text, control) = if on && sure {
+    if on && !sure {
+        return keeping(call, small, cx);
+    }
+    let (text, control) = if on {
         (
             "Throw away the sound kept so far? It cannot be brought back.",
             div()
@@ -246,17 +283,6 @@ fn notes(app: &MicApp, on: bool, cx: &mut Context<MicApp>) -> Div {
                     app.confirm = None;
                     cx.notify();
                 })),
-        )
-    } else if on {
-        (
-            "The sound of this call is being kept. When the call ends, you can play and read it here, with you and them \
-             as separate files.",
-            div().child(
-                button("notes-stop", Some("square"), "Stop and throw away", Look::InkChosen, cx, |app, _, cx| {
-                    app.confirm = Some(Confirm::DropNotes);
-                    cx.notify();
-                }),
-            ),
         )
     } else {
         (
@@ -277,6 +303,59 @@ fn notes(app: &MicApp, on: bool, cx: &mut Context<MicApp>) -> Div {
         .child(control.flex_none())
         .when(on, |s| s.child(lamp(true, theme::red(), 15.)))
         .child(div().min_w_0().flex_1().max_w(px(760.)).child(text))
+}
+
+/// While notes run: mark a moment, see that it is marked, or throw it all away.
+fn keeping(call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div {
+    let last = call.last_mark_unix;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    // The next picture takes the light away again. One comes at least once a second in a call.
+    let fresh = last.is_some_and(|at| now.saturating_sub(at) < MARK_LIT);
+    let marks = match last.map(when::clock) {
+        None => "Or press the M key".to_owned(),
+        Some(at) if call.marks == 1 => format!("1 mark, at {at}"),
+        Some(at) => format!("{} marks, the last at {at}", call.marks),
+    };
+    let look = if fresh { Look::Lit(theme::cream()) } else { Look::InkChosen };
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_4()
+        .gap_y_2()
+        .pt_4()
+        .border_t_1()
+        .border_color(theme::ink().opacity(0.28))
+        .child(
+            button("call-mark", Some("flag"), "Mark this moment", look, cx, |app, _, _| app.send(Request::CallMark))
+                .flex_none(),
+        )
+        // Not a tip of the button, where it would cover the count while the mouse is still on it.
+        .child(
+            title(marks, 18.)
+                .id("call-marks")
+                .flex_none()
+                .tooltip(tip("Each mark is a flag on the notes, named afterwards by the words that were just said.")),
+        )
+        .child(
+            div()
+                .id("notes-kept")
+                .flex()
+                .flex_1()
+                .when(!small, |s| s.min_w(px(190.)))
+                .items_center()
+                .gap_2()
+                .child(lamp(true, theme::red(), 15.))
+                .when(!small, |s| s.child(div().min_w_0().child("The sound is being kept.")))
+                .tooltip(tip("The sound of this call is being kept. When the call ends, you can play and read it here, with you and them as separate files.")),
+        )
+        .child(
+            button("notes-stop", Some("square"), "Stop and throw away", Look::Ink, cx, |app, _, cx| {
+                app.confirm = Some(Confirm::DropNotes);
+                cx.notify();
+            })
+            .flex_none(),
+        )
 }
 
 /// Who talked when, with the times under it.
@@ -418,7 +497,7 @@ fn option(control: impl IntoElement, why: &'static str) -> Div {
     div().flex().flex_col().gap_1().child(control).child(note(why).text_size(px(13.5)).line_height(px(18.)))
 }
 
-fn warning(text: String) -> Div {
+pub fn warning(text: String) -> Div {
     div()
         .flex()
         .items_center()

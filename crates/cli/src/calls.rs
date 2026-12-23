@@ -3,12 +3,14 @@
 mod before;
 mod find;
 mod hear;
+mod other;
 
 use crate::desktop::{self, Ask};
 use anyhow::{Context, Result};
 pub use before::Before;
 use find::{Found, data_folder, find};
 use hear::{Ear, Echo, FRAMES, SILENCE, Slot, Unhold, follow};
+use other::OtherMic;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -52,6 +54,7 @@ pub enum Do {
     Settings(CallSettings),
     Muted(Muted),
     Notes(bool),
+    Mark,
     List,
     Clear,
     /// The past call that started then.
@@ -103,6 +106,8 @@ struct Saved {
     usual: [Option<f32>; 2],
     paused: Vec<String>,
     notes: Option<PathBuf>,
+    /// The user knows that it uses another microphone.
+    told_other_mic: bool,
 }
 
 struct Live {
@@ -123,6 +128,7 @@ struct Live {
     echo: Echo,
     recorder: Option<Recorder>,
     nudged: bool,
+    other: OtherMic,
     now: [Slot; 2],
     /// Taken up after a restart, and its program not seen since.
     restarted: bool,
@@ -147,6 +153,7 @@ impl Live {
             unhold: Default::default(),
             recorder: None,
             nudged: false,
+            other: OtherMic::default(),
             now: [SILENCE; 2],
             restarted: false,
         }
@@ -159,6 +166,7 @@ impl Live {
 
     fn event(&self) -> Event {
         let [you, them] = self.now;
+        let (marks, last_mark_unix) = self.recorder.as_ref().map_or((0, None), Recorder::marks);
         Event::Call(Some(Call {
             app: title(&self.saved.app),
             listener: self.found.as_ref().map(|f| f.stream),
@@ -171,6 +179,9 @@ impl Live {
             you_level: you.peak.min(1.0),
             them_level: them.peak.min(1.0),
             notes: self.recorder.is_some(),
+            marks,
+            last_mark_unix,
+            other_mic: self.other.name(),
         }))
     }
 
@@ -360,6 +371,12 @@ impl Calls {
                 }
                 self.tell_call();
             }
+            Do::Mark => {
+                if let Err(e) = self.mark() {
+                    self.tell(News::Error(format!("{e:#}")));
+                }
+                self.tell_call();
+            }
             Do::List => {
                 self.tell_call();
                 self.tell_past();
@@ -433,6 +450,7 @@ impl Calls {
             }
             if self.live.as_ref().is_some_and(|l| l.is_call) {
                 self.nudge();
+                self.warn_of_other_mic(now);
                 let event = self.live.as_ref().expect("a call").event();
                 self.tell(News::Tell { event: Box::new(event), often: !second });
                 if slots.is_multiple_of(50) {
@@ -513,6 +531,11 @@ impl Calls {
         Ok(())
     }
 
+    fn mark(&mut self) -> Result<()> {
+        let recorder = self.live.as_mut().and_then(|l| l.recorder.as_mut());
+        recorder.context("Nothing was marked, because no notes are being taken. Press Take notes in a call first.")?.mark()
+    }
+
     /// Once in each long turn.
     fn nudge(&mut self) {
         let Some(live) = &mut self.live else { return };
@@ -526,6 +549,18 @@ impl Calls {
                 title: format!("You have talked for {minutes}"),
                 text: "A pause or a question gives the others a turn.".into(),
             });
+        }
+    }
+
+    /// Once in each call.
+    fn warn_of_other_mic(&mut self, now: Instant) {
+        let Some(live) = &mut self.live else { return };
+        live.other.look(live.found.as_ref().and_then(|f| f.other_mic.as_deref()), now);
+        if let Some(mic) = live.other.name()
+            && !live.saved.told_other_mic
+        {
+            live.saved.told_other_mic = true;
+            let _ = self.desktop.send(other::notice(&title(&live.saved.app), &mic));
         }
     }
 
@@ -647,6 +682,22 @@ pub fn forget_before() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mark_without_notes_does_nothing_and_says_so() {
+        let ((news, told), (desktop, _asked)) = (channel(), channel());
+        let mut calls = Calls::new(CallSettings::default(), news, desktop);
+        let mut said = || {
+            calls.handle(Do::Mark);
+            told.try_iter().collect::<Vec<_>>()
+        };
+        let is_refused = |news: &[News]| {
+            matches!(news, [News::Error(why), News::Tell { event, .. }]
+                if why.contains("Take notes") && matches!(**event, Event::Call(None)))
+        };
+        assert!(is_refused(&said()));
+        assert!(is_refused(&said()), "and again");
+    }
 
     #[test]
     fn one_call_is_left_out_and_the_rest_stays_as_it_was() {
