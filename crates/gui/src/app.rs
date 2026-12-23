@@ -2,7 +2,7 @@
 use crate::{
     calls_view, compare_view::Comparison,
     controls::{Control, Grab},
-    dictation_view, firmware_view, header,
+    dictation_view, find_view, firmware_view, header,
     hero::{self, Shared},
     history::History,
     lab::{Lab, Land},
@@ -41,7 +41,7 @@ use xdm100_core::{
     words::WordsSettings,
 };
 
-actions!(xdm100, [Tab, TabBack, Undo, Redo, FlipMute]);
+actions!(xdm100, [Tab, TabBack, Undo, Redo, FlipMute, Find]);
 
 pub fn bind_keys(cx: &mut gpui::App) {
     use gpui::KeyBinding;
@@ -52,6 +52,7 @@ pub fn bind_keys(cx: &mut gpui::App) {
         KeyBinding::new("ctrl-shift-z", Redo, None),
         KeyBinding::new("ctrl-y", Redo, None),
         KeyBinding::new("ctrl-m", FlipMute, None),
+        KeyBinding::new("ctrl-k", Find, None),
     ]);
     for (i, key) in ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6"].into_iter().enumerate() {
         cx.bind_keys([KeyBinding::new(key, GoTo(i), None)]);
@@ -169,6 +170,8 @@ pub enum InputField {
     Search,
     /// The name of a recording to find.
     Library,
+    /// The panel of Ctrl+K.
+    Find,
     Term,
 }
 
@@ -277,6 +280,8 @@ pub struct MicApp {
     pub(crate) library_kind: recordings_view::Kind,
     /// What the search box finds in the words of all recordings.
     pub(crate) finding: Finding,
+    /// The panel of Ctrl+K, while it is open.
+    pub(crate) find: Option<find_view::Finder>,
     pub(crate) lab: Lab,
     pub(crate) tracks: Tracks,
     pub(crate) export_preset: ExportPreset,
@@ -415,6 +420,7 @@ impl MicApp {
             library_search: String::new(),
             library_kind: recordings_view::Kind::All,
             finding: Finding::new(),
+            find: None,
             lab: Lab::new(),
             tracks: Tracks::Stereo,
             export_preset: ExportPreset::Spotify,
@@ -605,7 +611,10 @@ impl MicApp {
                 }
                 self.receive_transcript(dir, transcript);
             }
-            Update::Service(Event::FoundSaid(found)) => self.receive_said(found),
+            Update::Service(Event::FoundSaid(found)) => {
+                self.find_hears(&found);
+                self.receive_said(found);
+            }
             Update::Service(Event::Study(study)) => self.receive_study(*study),
             Update::Gain(gain) => {
                 if !recent(self.gain_edited) {
@@ -1287,6 +1296,7 @@ impl MicApp {
             InputField::CallApp => self.call_app.clone(),
             InputField::Search => self.reading.search.clone(),
             InputField::Library => self.library_search.clone(),
+            InputField::Find => self.find_typed(),
             InputField::Term => self.term.clone(),
         }
     }
@@ -1311,6 +1321,7 @@ impl MicApp {
                 self.library_search = value;
                 self.look_for_said(cx);
             }
+            InputField::Find => self.find_type(value, cx),
             InputField::Term => self.term = value,
         }
     }
@@ -1381,6 +1392,8 @@ impl MicApp {
             }
             InputField::Search => self.reading.next_hit(false),
             InputField::Library => self.active_input = None,
+            // The panel takes Enter itself.
+            InputField::Find => {}
             InputField::Term => {
                 self.term.clear();
                 self.edit_words(cx, |s| {
@@ -1396,7 +1409,7 @@ impl MicApp {
 
     fn handle_input_key(&mut self, field: InputField, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let max_len: usize = match field {
-            InputField::RecordingName | InputField::Search | InputField::Library | InputField::Term => 80,
+            InputField::RecordingName | InputField::Search | InputField::Library | InputField::Find | InputField::Term => 80,
             _ => 30,
         };
         let mut val = self.field_value(field);
@@ -1567,6 +1580,7 @@ impl Render for MicApp {
                     .child(if columns { page.flex_1().min_h_0() } else { page.flex_none().when(whole, |s| s.flex_grow_1()) }),
             );
         div()
+            .relative()
             .size_full()
             .flex()
             .bg(theme::chassis())
@@ -1590,12 +1604,13 @@ impl Render for MicApp {
                     cx.stop_propagation();
                 }
             }))
+            .on_action(cx.listener(|app, _: &Find, window, cx| app.flip_find(window, cx)))
             .on_action(cx.listener(|app, to: &GoTo, _, cx| {
                 if let Some(page) = header::page_at(app, to.0) {
                     app.open_page(page, cx);
                 }
             }))
-            .child(header::rail(self, window, cx))
+            .child(header::rail(self, window, cx).relative().children(find_view::entry(self, window, cx)))
             .child(
                 div()
                     .flex()
@@ -1606,5 +1621,6 @@ impl Render for MicApp {
                     .child(header::strip(self, window, cx))
                     .child(body),
             )
+            .children(find_view::layer(self, window, cx))
     }
 }

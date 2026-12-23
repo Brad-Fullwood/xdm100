@@ -7,6 +7,7 @@ mod compare_view;
 mod controls;
 mod dictation_view;
 mod editors;
+mod find_view;
 mod firmware_view;
 mod followup_view;
 mod header;
