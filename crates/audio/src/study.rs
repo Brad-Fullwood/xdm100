@@ -197,7 +197,9 @@ fn portrait(sound: &[f32]) -> (Portrait, Option<Studio>) {
 pub(crate) fn through(sound: &[f32], studio: &Studio) -> Vec<f32> {
     // Steady level and the noise remover first get used to the voice.
     let start = &sound[..sound.len().min(5 * RATE)];
-    let mut out = [start, sound, &[0.0; DELAY]].concat();
+    // They look ahead, and after an end in the middle of a word they must not find silence and cut its last sound.
+    let after: Vec<f32> = sound.iter().rev().copied().chain(std::iter::repeat(0.0)).take(DELAY).collect();
+    let mut out = [start, sound, &after].concat();
     StudioChain::of(&out, studio).process(&mut out, studio);
     out.drain(..start.len() + DELAY);
     out

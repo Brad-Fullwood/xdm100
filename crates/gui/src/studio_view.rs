@@ -120,7 +120,7 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
     let on = eq.on && app.studio.on;
     let i = app.band;
     let band = eq.bands[i];
-    let (name, words) = BANDS[i];
+    let words = BANDS[i].1;
     let mut dials = div().flex().flex_none().gap_1();
     for (control, value) in [(Control::BandGain(i), band.gain), (Control::BandFreq(i), band.freq), (Control::BandWidth(i), band.q)] {
         dials = dials.child(dial(control, Some(value), crate::editors::dial_size(small, window), on_plate().lit(on && band.on), cx));
@@ -136,9 +136,9 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
         .map(|s| if small { s.gap_2() } else if close { s.gap(px(6.)).mt(px(6.)) } else { s.flex_col().gap(px(6.)) })
         .child(listen(app, close, cx))
         .child(if eq.bands.iter().any(|b| b.gain.abs() > NEAR) {
-            blocked("eq-reach", "Scale: 12 dB", "A point is further than 6 dB, so the picture shows all")
+            blocked("eq-reach", "Shows 12 dB", "A point is further than 6 dB, so the picture shows all")
         } else {
-            button("eq-reach", None, format!("Scale: {:.0} dB", reach(app)), Look::Ink, cx, |app, _, cx| {
+            button("eq-reach", None, format!("Shows {:.0} dB", reach(app)), Look::Ink, cx, |app, _, cx| {
                 app.eq_far ^= true;
                 cx.notify();
             })
@@ -155,15 +155,7 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
             div()
                 .min_w_0()
                 .flex_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        // The same colour as its point in the picture, so that it is clear whose dials these are.
-                        .child(div().px(px(12.)).py(px(1.)).rounded_full().border_2().border_color(theme::ink()).bg(band_colour(i)).child(title(name, 20.)))
-                        .child(here),
-                )
+                .child(points(app, wide, here, cx))
                 .when(!small && !close, |s| s.child(about(words).mt(px(4.))))
                 .children(under),
         );
@@ -173,13 +165,43 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
     if small {
         return page.child(row.child(chosen).child(dials).children(beside)).child(screen.flex_none().h(px(140.)));
     }
-    let row = row.child(chosen.when(wide, |s| s.flex_none().w(px(330.)))).child(dials).children(beside).when(wide, |s| s.child(div().flex_1()));
+    let row = row.child(chosen.when(wide, |s| s.flex_none().w(px(430.)))).child(dials).children(beside).when(wide, |s| s.child(div().flex_1()));
     let page = page.child(screen.flex_1().min_h(px(crate::editors::lowest(window))));
     if wide { page.child(row.children(starts.map(|s| s.flex_none().w(px(if crate::header::huge(window) { 1050. } else { 400. }))))) } else { page.child(row).children(starts.map(|s| s.flex_none())) }
 }
 
 /// Change which modules run. When studio sound as a whole was off, only the changed one comes on, so
 /// what is heard is what was asked for.
+/// The five points by name, in their colours in the picture, and the switch of the chosen one, whose dials follow.
+fn points(app: &MicApp, wide: bool, here: Stateful<Div>, cx: &mut Context<MicApp>) -> Div {
+    let all = BANDS.iter().enumerate().map(|(i, (name, words))| {
+        let on = i == app.band;
+        let id = format!("pick-band-{i}");
+        div()
+            .id(SharedString::from(id.clone()))
+            .debug_selector(move || id)
+            .role(Role::RadioButton)
+            .aria_label(*name)
+            .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+            .tab_index(0)
+            .cursor_pointer()
+            .rounded_full()
+            .border_2()
+            .border_color(theme::ink().opacity(if on { 1.0 } else { 0.35 }))
+            .bg(band_colour(i).opacity(if on { 1.0 } else { 0.45 }))
+            .hover(|s| s.border_color(theme::ink()))
+            .focus_visible(|s| s.border_color(theme::text()))
+            .tooltip(tip(format!("{name}: {words}")))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.band = i;
+                cx.notify();
+            }))
+            // Without the room for five names only the chosen one has its own.
+            .map(|s| if wide || on { s.px(px(9.)).py(px(1.)).child(title(*name, 17.)) } else { s.size(px(20.)) })
+    });
+    div().flex().items_center().gap(px(5.)).children(all).child(here)
+}
+
 pub fn switch(studio: &mut Studio, change: impl FnOnce(&mut Studio)) {
     if !studio.on {
         for module in [Module::Clean, Module::Deess, Module::Steady] {
@@ -258,7 +280,7 @@ fn screen(app: &MicApp, on: bool, small: bool, tight: bool, cx: &mut Context<Mic
     Frame {
         keys: match (small, app.studio.on) {
             (true, _) => vec![],
-            (_, true) => std::iter::once((theme::live(), if tight { "What apps hear" } else { "What apps hear, on the right scale" }.into()))
+            (_, true) => std::iter::once((theme::live(), if tight { "What apps hear" } else { "What apps hear now, in the green numbers" }.into()))
                 .chain(on.then(|| (theme::cream(), if tight { "Equaliser" } else { "What the equaliser adds or takes away" }.into())))
                 .chain(takes.then(|| (gone(), if tight { "Taken out" } else { "Taken out on this computer" }.into())))
                 .collect(),

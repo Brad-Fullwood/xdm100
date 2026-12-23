@@ -36,7 +36,7 @@ pub fn which_mic(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
     })
 }
 
-pub fn input(app: &MicApp, xdm: bool, small: bool, low: bool, cx: &mut Context<MicApp>) -> Div {
+pub fn input(app: &MicApp, xdm: bool, small: bool, low: bool, tall: bool, cx: &mut Context<MicApp>) -> Div {
     let trim = app
         .mixer
         .channels
@@ -124,7 +124,23 @@ pub fn input(app: &MicApp, xdm: bool, small: bool, low: bool, cx: &mut Context<M
                 .child(judged),
         )
         .child(heard)
+        .when(tall, |s| s.child(levels(app)))
         .child(rumble)
+}
+
+/// The last seconds in numbers, where the picture leaves room for them.
+fn levels(app: &MicApp) -> Div {
+    let past = app.history.borrow();
+    let heard = app.state.mic.is_some() && !app.muted();
+    let rows = [
+        ("Your loudest word", past.loudness(history::SPAN).map(|[loudest, _]| loudest)),
+        ("Most of your words", past.words(|r| r.input)),
+        ("The room between them", past.under(0.1, |r| r.input)),
+    ];
+    div().flex().flex_col().flex_none().gap(px(2.)).children(rows.map(|(name, db)| {
+        let db = db.filter(|db| heard && *db > -90.0).map_or("...".to_owned(), |db| format!("{db:.0} dB"));
+        div().flex().items_center().justify_between().gap_2().child(about(name)).child(title(db, 19.))
+    }))
 }
 
 fn rumble_choice(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
@@ -192,13 +208,30 @@ fn on_paint(button: gpui::Stateful<Div>) -> gpui::Stateful<Div> {
     button.text_color(theme::ink().opacity(0.62)).border_color(theme::ink().opacity(0.35))
 }
 
+/// What the level of the last words in a mic check was like, and what to do about it.
+pub fn checked(app: &MicApp) -> Option<(&'static str, &'static str, Hsla)> {
+    let level = app.state.check.as_ref()?.level_db?;
+    let full = app.gain.is_some_and(|db| db > xdm100_core::gain::MAX_DB - 0.5);
+    Some(match level {
+        l if l < -45 => ("Very quiet", if full { "Come closer to the mic." } else { "Turn the gain up, or come closer." }, theme::red()),
+        l if l < -32 => ("A little quiet", if full { "Come a little closer." } else { "A little more gain helps." }, theme::amber()),
+        l if l < -14 && full => ("Loud enough", "No gain is left, so stay this close.", theme::live()),
+        l if l < -14 => ("Loud enough", "", theme::live()),
+        _ => ("Loud", "Turn the gain down.", theme::amber()),
+    })
+}
+
 /// Whether the level is right, in words, from what was said in the last seconds.
 fn verdict(app: &MicApp) -> (String, &'static str, Hsla) {
     if app.state.mic.is_none() {
-        return ("Not plugged in".into(), "", theme::amber());
+        return ("No level".into(), "", theme::amber());
     }
     if app.muted() {
         return ("Muted".into(), "", theme::red());
+    }
+    // During a check its last words count, and both places say the same.
+    if let Some((words, advice, colour)) = checked(app) {
+        return (words.into(), advice, colour);
     }
     let (words, advice, colour) = match app.history.borrow().loudness(6.0) {
         None => ("Say something", "to check your level.", theme::amber()),
@@ -254,14 +287,14 @@ pub fn knob_press(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         (ButtonMode::Mute, "Mutes the mic".into()),
         (ButtonMode::Monitor, "Turns hearing yourself on and off".into()),
     ];
-    panel().child(title("Pressing the knob on the mic", 22.)).child(choices(
-        "knob-press",
-        presses,
-        &app.settings.button,
-        theme::phones(),
-        cx,
-        |app, to, cx| app.edit(cx, |s| s.button = to),
-    ))
+    let story = match app.settings.button {
+        ButtonMode::Mute => "One press mutes you in every app. Press again to be heard.",
+        ButtonMode::Monitor => "One press lets you hear yourself in headphones plugged into the mic. Then mute from here, or with a key.",
+    };
+    panel()
+        .child(title("Pressing the knob on the mic", 22.))
+        .child(choices("knob-press", presses, &app.settings.button, theme::phones(), cx, |app, to, cx| app.edit(cx, |s| s.button = to)))
+        .child(note(story))
 }
 
 /// The six effects as the editor of their step.
@@ -593,8 +626,20 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
                     .child(switch),
             )
             .child(about(pedal.about()))
-            .when(picture, |s| s.child(crate::effect_view::picture(voice, pedal, colour, on)))
-            .when(!bare, |s| s.child(dials.flex_none().justify_start().gap(px(18.)).pt(px(8.))));
+            .map(|s| {
+                let few = pedal.params().len() <= 2;
+                let dials = (!bare).then(|| dials.flex_none().gap(px(18.)));
+                if !picture {
+                    return s.children(dials.map(|d| d.justify_start().pt(px(8.))));
+                }
+                let seen = crate::effect_view::picture(voice, pedal, colour, on);
+                if few {
+                    // One or two dials under the picture would leave the rest of their row empty.
+                    s.child(div().flex().flex_1().min_h_0().gap(px(22.)).child(seen.min_w_0()).children(dials))
+                } else {
+                    s.child(seen).children(dials.map(|d| d.justify_start().gap(px(30.)).pt(px(8.))))
+                }
+            });
     }
     if line {
         // Five dials leave room for a few words.

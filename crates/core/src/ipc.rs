@@ -2,7 +2,7 @@
 use crate::{
     calls::{Call, CallSettings, PastCall},
     compare::{CompareState, Comparing},
-    mixer::{ActiveActions, Mix, Mixer, PadStatus, Pads, Tracks, Virtual},
+    mixer::{ActiveActions, Mix, Mixer, PadSound, PadStatus, Pads, Tracks, Virtual},
     protocol::Firmware,
     recording::{ExportFormat, ExportPreset, RecorderState, RecordingEntry},
     said::{Found, Query},
@@ -43,6 +43,8 @@ pub enum Request {
     PadRelease(u8),
     /// Stop all active sound pads and momentary actions.
     PadStopAll,
+    /// Answered with an [`Event::PadSounds`].
+    ListPadSounds,
     /// Start recording the Recording mix (or multitrack).
     RecordStart {
         tracks: Tracks,
@@ -164,6 +166,9 @@ pub enum Event {
     FoundSaid(Found),
     /// Only to clients that have asked for one.
     Study(Box<Study>),
+    /// What the pads' files hold, by file, when asked and each time some are read. A file that is
+    /// missing here is still being read.
+    PadSounds(BTreeMap<PathBuf, PadSound>),
 }
 
 /// Peaks from 0.0 to 1.0. A stage that is off has no `[before, after]`.

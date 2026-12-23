@@ -122,7 +122,7 @@ fn device(app: &MicApp, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let there = app.connected && app.state.mic.is_some();
     let old = app.firmware().is_some_and(|f| f < Firmware::CURRENT);
     let (lit, words) = match app.firmware() {
-        _ if !there => (theme::amber(), "Not plugged in".to_owned()),
+        _ if !there => (theme::amber(), "not found".to_owned()),
         Some(f) if old => (theme::amber(), format!("USB, update {f}")),
         _ => (theme::live(), "USB, 48 kHz".into()),
     };
@@ -166,7 +166,7 @@ fn ends(area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
 }
 
 /// The meter with its scale.
-fn meter(app: &MicApp, live: bool, muted: bool, lost: bool) -> Stateful<Div> {
+fn meter(app: &MicApp, live: bool, silent: bool) -> Stateful<Div> {
     div()
         .id("scope")
         .debug_selector(|| "scope".into())
@@ -187,9 +187,9 @@ fn meter(app: &MicApp, live: bool, muted: bool, lost: bool) -> Stateful<Div> {
                 .mt(px(3.))
                 .h(px(14.))
                 // Under the words that say nobody hears you, numbers would show through.
-                .when(!muted && !lost, |s| s.child(canvas(|_, _, _| (), move |area, (), window, cx| scale(area, live, window, cx)).size_full())),
+                .when(!silent, |s| s.child(canvas(|_, _, _| (), move |area, (), window, cx| scale(area, live, window, cx)).size_full())),
         )
-        .when(muted || lost, |s| {
+        .when(silent, |s| {
             s.child(
                 div()
                     .absolute()
@@ -199,7 +199,7 @@ fn meter(app: &MicApp, live: bool, muted: bool, lost: bool) -> Stateful<Div> {
                     .px(px(12.))
                     .rounded_md()
                     .bg(theme::well().opacity(0.8))
-                    .child(title(if muted { "Nobody can hear you" } else { "Nobody can hear you: plug the mic in" }, 22.).truncate()),
+                    .child(title("Nobody can hear you", 22.).truncate()),
             )
         })
 }
@@ -283,6 +283,17 @@ fn places(app: &MicApp) -> [Place; 7] {
     ]
 }
 
+/// What goes on in a page while another is open.
+fn goes_on(app: &MicApp, page: Page) -> Option<(Hsla, &'static str)> {
+    use xdm100_core::words::Dictation;
+    match page {
+        Page::Calls if app.call.is_some() => Some((theme::live(), "you are in a call")),
+        Page::Recordings if app.state.recorder.recording => Some((theme::red(), "it records")),
+        Page::Dictation if matches!(app.state.words.dictation, Dictation::Listening) => Some((theme::amber(), "it types what you say")),
+        _ => None,
+    }
+}
+
 pub fn page_at(app: &MicApp, place: usize) -> Option<Page> {
     places(app).get(place).map(|p| p.0)
 }
@@ -298,21 +309,24 @@ pub fn rail(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .gap_1()
         .p(px(if small { 6. } else { 8. }))
         .bg(theme::rail());
-    for (i, (page, glyph, name, on)) in places(app).into_iter().enumerate() {
+    for (i, of) in places(app).into_iter().enumerate() {
+        let (page, _, _, on) = of;
         if page == Page::Firmware {
             rail = rail.child(div().flex_1());
         }
-        rail = rail.child(place(i, page, glyph, name, on, small, cx));
+        rail = rail.child(place(app, i, of, small, cx).children(goes_on(app, page).map(|(colour, _)| {
+            // On the paper of the open page the green needs an edge.
+            div().absolute().top(px(6.)).right(px(if small { 8. } else { 18. })).size(px(9.)).rounded_full().bg(colour).when(on, |s| s.border_1().border_color(theme::ink()))
+        })));
     }
     rail
 }
 
+/// `i` is its place in `places`.
 fn place(
+    app: &MicApp,
     i: usize,
-    page: Page,
-    glyph: &'static str,
-    name: &'static str,
-    on: bool,
+    (page, glyph, name, on): Place,
     small: bool,
     cx: &mut Context<MicApp>,
 ) -> Stateful<Div> {
@@ -339,7 +353,10 @@ fn place(
         .bg(if on { theme::cream() } else { gpui::transparent_black() })
         .when(!on, |s| s.hover(|s| s.bg(theme::raised())))
         .focus_visible(|s| s.border_2().border_color(theme::amber()))
-        .tooltip(tip(format!("{name}, Ctrl+{}", i + 1)))
+        .tooltip(tip(match goes_on(app, page) {
+            Some((_, now)) => format!("{name}: {now}. Ctrl+{}", i + 1),
+            None => format!("{name}, Ctrl+{}", i + 1),
+        }))
         .on_click(cx.listener(move |app, _, _, cx| app.open_page(page, cx)))
         .child(icon(glyph, if small { 22. } else { 25. }, ink))
         .child(
@@ -377,12 +394,14 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             // Everything keeps its place when the mic is muted.
             // The meter takes what is left.
             s.when(roomy(window), |s| s.child(device(app, cx)))
-                .child(meter(app, live, muted, lost))
+                // On a large monitor it is long enough, and what is left stands empty between the mic and the call.
+                .child(meter(app, live, muted || lost).when(huge(window), |s| s.flex_none().w(px(720.))))
                 .child(level(app, live))
-                .when(minutes(window), |s| s.child(minute(app, there, if huge(window) { 620. } else { 262. })))
+                .when(minutes(window), |s| s.child(minute(app, there, if huge(window) { 460. } else { 262. })))
+                .when(huge(window), |s| s.child(div().flex_1()))
         })
         .children(effects(app, small, cx))
-        .child(who(app, small, if huge(window) { 300. } else if roomy(window) { 150. } else { 0. }, cx))
+        .child(who(app, small, if huge(window) { 420. } else if roomy(window) { 150. } else { 0. }, cx))
         .child(sound(app, small, cx))
         .child(record(app, small, cx))
 }
@@ -502,14 +521,14 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
                 (true, true) => ("both talking", "Both talk"),
                 (true, false) => ("you are talking", "You talk"),
                 (false, true) if there => ("they are talking", "They talk"),
-                _ if muted => ("you are muted", "Muted"),
-                _ if !there => ("they cannot hear you", "No mic"),
+                _ if muted => ("they hear nothing", "Muted"),
+                _ if !there => ("they hear nothing", "No mic"),
                 _ => ("nobody is talking", "Nobody talks"),
             };
             let time = duration(call.secs);
             let (head, detail) =
                 if small { (time, short.to_owned()) } else { (format!("{} call", call.app), format!("{time}, {long}")) };
-            ("phone", head, detail, Some(if !there { theme::amber() } else if muted { theme::text() } else { theme::live() }))
+            (if muted { "mic-off" } else { "phone" }, head, detail, Some(if !there { theme::amber() } else if muted { theme::text() } else { theme::live() }))
         }
         (None, []) => ("users", "No app listens".to_owned(), "It shows here when one does".to_owned(), None),
         (None, more) => {

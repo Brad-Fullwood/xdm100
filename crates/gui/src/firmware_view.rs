@@ -1,12 +1,51 @@
-//! The Firmware page: what the mic runs, and updating it in three steps.
+//! The Settings page: what the mic runs and updating it in three steps, and what is set once.
 use crate::{
     app::{Confirm, MicApp},
-    controls::{Look, blocked, button, icon, lamp, note, on_rack, panel, plate, title, toggle},
-    hero, theme,
+    controls::{Look, blocked, button, icon, lamp, note, on_rack, panel, plate, tip, title, toggle},
+    dictation_view::SIZE,
+    header, hero, mic_view,
+    page::{self, Width, filled},
+    theme,
+    transcript_view::{always, copy_button},
     workers::{FirmwareRequest, FirmwareTask, Progress},
 };
-use gpui::{Context, Div, FontWeight, Window, div, prelude::*, px};
-use xdm100_core::protocol::Firmware;
+use gpui::{Context, Div, FontWeight, Stateful, Window, div, prelude::*, px};
+use std::process::Command;
+use xdm100_core::{ipc::Request, protocol::Firmware, recording::recordings_dir, words::Model};
+
+const UNIT: &str = "xdm100.service";
+const SOURCE: &str = env!("CARGO_PKG_REPOSITORY");
+
+/// What the page shows about this computer. Read when it opens, away from the window's own thread.
+#[derive(Clone, Copy, Default)]
+pub struct Facts {
+    /// Bytes of all recordings.
+    pub kept: Option<u64>,
+    /// Whether the service starts after login. `None` where systemd does not say.
+    pub starts: Option<bool>,
+}
+
+impl Facts {
+    pub fn read() -> Self {
+        let kept = recordings_dir().ok().map(|dir| {
+            let folders = std::fs::read_dir(dir).into_iter().flatten().flatten();
+            let files = folders.filter_map(|f| std::fs::read_dir(f.path()).ok()).flatten().flatten();
+            files.filter_map(|f| f.metadata().ok()).filter(std::fs::Metadata::is_file).map(|m| m.len()).sum()
+        });
+        let answer = Command::new("systemctl").args(["--user", "is-enabled", UNIT]).output().ok();
+        let starts = answer.and_then(|a| match String::from_utf8_lossy(&a.stdout).trim() {
+            "enabled" => Some(true),
+            "disabled" => Some(false),
+            _ => None,
+        });
+        Self { kept, starts }
+    }
+
+    /// Only for the next login: what runs now goes on.
+    pub fn start_after_login(on: bool) {
+        let _ = Command::new("systemctl").args(["--user", if on { "enable" } else { "disable" }, UNIT]).output();
+    }
+}
 
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let check = app.firmware_check.as_ref().and_then(|c| c.as_ref().ok());
@@ -23,51 +62,244 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .unwrap_or_else(|| Firmware::CURRENT.to_string());
     let up_to_date = !update_mode
         && (app.firmware().is_some_and(|f| f >= Firmware::CURRENT) || current.as_ref() == Some(&latest));
-    let page = div()
-        .flex()
-        .flex_col()
-        .gap_5()
-        .child(summary(app, current, &latest, up_to_date, update_mode, window));
-    match &app.firmware_check {
-        Some(Err(why)) => page.child(
+    let small = Width::of(window) == Width::Small;
+    let huge = header::huge(window);
+    let first = summary(app, current, &latest, up_to_date, update_mode, small, window, cx);
+    let update = match &app.firmware_check {
+        Some(Err(why)) => Some(
             panel()
                 .child(title("The update tool did not answer", 22.))
                 .child(note(why.clone()))
-                .child(again(cx)),
+                .child(div().flex().child(again(Look::Quiet, cx))),
         ),
-        None => page.child(note("Checking the mic")),
-        Some(Ok(_)) => page.child(steps(app, &latest, up_to_date, cx)),
+        None => None,
+        // Nobody needs three steps that are done.
+        Some(Ok(_)) if up_to_date && !app.update_tool && app.firmware_task.is_none() => None,
+        Some(Ok(_)) => Some(steps(app, &latest, up_to_date, cx)),
+    };
+    let knob = mic_view::knob_press(app, cx);
+    let computer = panel()
+        .child(title("The steps on this computer", 22.))
+        .child(toggle("studio", "De-noise, De-esser, Equaliser and Steady", app.studio.on, on_rack(theme::live()), cx, crate::studio_view::flip_all))
+        .child(note("They run for every app and delay your voice by 0.06 seconds, which nobody notices on a call. Off, apps get the mic as it is."));
+    let (kept, speech) = (recordings(app, cx), speech(app, cx));
+    let (inside, outside, about) = (keys(), commands(app, cx), about(app, cx));
+    if small {
+        return page::stack().child(first).children(update).child(knob).child(computer).child(kept).child(speech).child(outside).child(inside).child(about);
     }
-    .child(crate::mic_view::knob_press(app, cx))
-    .child(
-        panel()
-            .child(toggle(
-                "studio",
-                "The steps on this computer: De-noise, De-esser, Equaliser and Steady",
-                app.studio.on,
-                on_rack(theme::live()),
-                cx,
-                crate::studio_view::flip_all,
-            ))
-            .child(note("They run for every app and delay your voice by 0.06 seconds, which nobody notices on a call.")),
-    )
+    let pair = |a: Div, b: Div| div().flex().flex_none().gap(px(16.)).child(a.flex_1().min_w_0()).child(b.flex_1().min_w_0());
+    // Few settings, so on a large monitor they stand together in the middle.
+    let columns = page::columns()
+        .max_w(px(2200.))
+        .child(
+            page::column("settings-main", None)
+                .child(first.flex_none())
+                .children(update.map(|u| u.flex_none()))
+                .child(pair(knob, computer))
+                .child(filled(pair(kept, speech))),
+        )
+        .child(
+            page::column("settings-keys", Some(if huge { 620. } else if Width::of(window) == Width::Large { 480. } else { 380. }))
+                .child(filled(inside))
+                .child(outside.flex_none())
+                .child(about.flex_none()),
+        );
+    div().flex().justify_center().size_full().child(columns)
 }
 
-fn again(cx: &mut Context<MicApp>) -> Div {
-    div().flex().child(button("check-again", Some("refresh-cw"), "Check again", Look::Quiet, cx, |app, _, cx| {
+/// Where recordings are, and how much room they take.
+fn recordings(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let dir = recordings_dir().ok();
+    let place = dir.as_ref().map(|d| match std::env::home_dir().and_then(|home| Some(d.strip_prefix(home).ok()?.to_owned())) {
+        Some(inside) => format!("~/{}", inside.display()),
+        None => d.display().to_string(),
+    });
+    let count = app.recordings.len();
+    let much = app.facts.kept.map(|bytes| match bytes as f64 / 1e6 {
+        mb if mb < 1000.0 => format!("{mb:.0} MB"),
+        mb => format!("{:.1} GB", mb / 1000.0),
+    });
+    let number = |what: &'static str, value: String| {
+        div().flex().flex_col().child(title(value, 34.)).child(div().text_color(theme::dim()).child(what))
+    };
+    panel()
+        .child(title("Recordings", 22.))
+        .child(
+            div()
+                .flex()
+                .gap_8()
+                .child(number(if count == 1 { "recording" } else { "recordings" }, count.to_string()))
+                .children(much.map(|much| number("on your disk", much))),
+        )
+        .children(place.map(|place| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pl_3()
+                .rounded_md()
+                .bg(theme::well())
+                .child(div().flex_1().min_w_0().truncate().py(px(6.)).font_family("monospace").text_size(px(13.)).child(place))
+                .children(dir.map(|dir| {
+                    button("open-recordings", Some("folder-open"), "Open", Look::Quiet, cx, move |_, _, cx| cx.open_with_system(&dir))
+                }))
+        }))
+}
+
+/// The keys of this window.
+fn keys() -> Div {
+    let cap = |key: &'static str| {
+        div()
+            .px_2()
+            .min_w(px(30.))
+            .flex()
+            .justify_center()
+            .rounded_sm()
+            .bg(theme::well())
+            .border_1()
+            .border_color(theme::line())
+            .text_size(px(13.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(key)
+    };
+    let row = |does: &'static str, keys: &[&'static str]| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .py(px(5.))
+            .border_b_1()
+            .border_color(theme::line().opacity(0.5))
+            .child(div().flex_1().min_w_0().child(does))
+            .children(keys.iter().map(|key| cap(key)))
+    };
+    panel()
+        .gap(px(0.))
+        .child(title("Keys in this window", 22.).pb_2())
+        .child(row("Mute and unmute", &["Ctrl", "M"]))
+        .child(row("Find a sound, a page or something said", &["Ctrl", "K"]))
+        .child(row("The pages, from top to bottom", &["Ctrl", "1 to 7"]))
+        .child(row("Undo a change to your sound", &["Ctrl", "Z"]))
+        .child(row("Do it again", &["Ctrl", "Shift", "Z"]))
+        .child(row("Next control", &["Tab"]))
+        .child(row("Turn the dial you are on", &["↑", "↓"]))
+        .child(row("Change sound while comparing", &["1 to 6"]))
+        .child(row("Play and stop while comparing", &["Space"]))
+}
+
+/// What a key of the desktop can do while this window is closed.
+fn commands(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let mut row = |id: &'static str, does: &'static str, command: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .pl_3()
+            .rounded_md()
+            .bg(theme::well())
+            .child(div().flex_1().min_w_0().truncate().child(does))
+            .child(div().flex_none().font_family("monospace").text_size(px(13.)).text_color(theme::dim()).child(command))
+            .child(copy_button(app, id, "", Look::Quiet, cx, move |_| command.into()).tooltip(tip("Copy the command")))
+    };
+    let rows = [
+        row("copy-mute", "Mute", "xdm100d mute toggle"),
+        row("copy-dictate", "Dictate", "xdm100d dictate toggle"),
+        row("copy-mark", "Mark a moment", "xdm100d call mark"),
+    ];
+    panel()
+        .child(title("Keys that work everywhere", 22.))
+        .child(note("Give a command a key in your desktop's shortcut settings. It works with this window closed."))
+        .children(rows)
+}
+
+fn about(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    panel()
+        .children(app.facts.starts.map(|on| {
+            toggle("after-login", "Start after login", on, on_rack(theme::live()), cx, move |app: &mut MicApp, cx: &mut Context<MicApp>| {
+                app.facts.starts = Some(!on);
+                cx.background_executor().spawn(async move { Facts::start_after_login(!on) }).detach();
+                cx.notify();
+            })
+        }))
+        .when(app.facts.starts.is_some(), |s| s.child(note("Your sound, notes and dictation work in the background, without this window.")))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().min_w_0().text_color(theme::dim()).child(concat!("Version ", env!("CARGO_PKG_VERSION"), ", open source")))
+                .child(button("source", Some("globe"), "Source code", Look::Quiet, cx, |_, _, cx| cx.open_url(SOURCE))),
+        )
+}
+
+/// Recordings and the speech model that writes them down.
+fn speech(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let sure = app.confirm == Some(Confirm::DeleteModel);
+    let row = panel()
+        .child(title("Recordings as text", 22.))
+        .child(always(app, "always-transcribe", cx))
+        .child(div().flex_none().h(px(1.)).bg(theme::line()));
+    if app.state.words.model != Model::Ready {
+        return row.child(note("Needs the speech model. Its download is on the page Dictate.")).child(div().flex().child(
+            button("to-dictate", Some("keyboard"), "Open Dictate", Look::Quiet, cx, |app, _, cx| app.open_page(crate::app::Page::Dictation, cx)),
+        ));
+    }
+    if !sure {
+        return row.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(icon("check", 20., theme::live()).flex_none())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("The speech model is ready"))
+                        .child(note(format!("25 languages, on this computer only, {SIZE}.")).text_size(px(13.5))),
+                )
+                .child(
+                    button("delete-model", Some("trash-2"), "", Look::Quiet, cx, |app, _, cx| {
+                        app.confirm = Some(Confirm::DeleteModel);
+                        cx.notify();
+                    })
+                    .tooltip(tip("Delete the speech model")),
+                ),
+        );
+    }
+    row.child(note("Delete it? Your transcripts stay. To dictate again you have to download it again."))
+        .child(
+            div().flex().gap_2()
+                .child(button("delete-model-yes", None, "Delete", Look::Lit(theme::red()), cx, |app, _, cx| {
+                    app.confirm = None;
+                    app.send(Request::RemoveModel);
+                    cx.notify();
+                }))
+                .child(button("delete-model-no", None, "Keep it", Look::Quiet, cx, |app, _, cx| {
+                    app.confirm = None;
+                    cx.notify();
+                })),
+        )
+}
+
+fn again(look: Look, cx: &mut Context<MicApp>) -> Stateful<Div> {
+    button("check-again", Some("refresh-cw"), "Check again", look, cx, |app, _, cx| {
         app.firmware_check = None;
         let _ = app.workers.firmware.send(FirmwareRequest::Check);
         cx.notify();
-    }))
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn summary(
     app: &MicApp,
     current: Option<String>,
     latest: &str,
     up_to_date: bool,
     update_mode: bool,
+    small: bool,
     window: &Window,
+    cx: &mut Context<MicApp>,
 ) -> Div {
     let (heading, story) = if update_mode {
         (
@@ -78,8 +310,7 @@ fn summary(
     } else if up_to_date {
         (
             "Your mic is up to date".to_owned(),
-            "It runs the newest software RØDE has made for it. You can still download it to keep, \
-             or test the update tool.",
+            "It runs the newest software RØDE has made for it.",
         )
     } else if current.is_some() {
         (
@@ -93,43 +324,55 @@ fn summary(
             "Plug in the XDM-100 to see its version. You can download the update without it.",
         )
     };
+    let huge = header::huge(window);
     let version = |label: &'static str, number: String| {
         div()
             .child(div().text_size(px(14.)).child(label))
-            .child(title(number, 54.))
+            .child(title(number, if huge { 88. } else { 54. }))
     };
+    let line = if app.state.mic.is_some() { "RØDE XDM-100, connected over USB" } else { "RØDE XDM-100" };
+    let buttons = div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .child(again(Look::Ink, cx))
+        .when(up_to_date && app.firmware_check.as_ref().is_some_and(Result::is_ok), |s| {
+            let (label, open) = if app.update_tool { ("Hide the update tool", false) } else { ("Update tool", true) };
+            s.child(
+                button("update-tool", Some("cpu"), label, Look::Ink, cx, move |app, _, cx| {
+                    app.update_tool = open;
+                    cx.notify();
+                })
+                .tooltip(tip("Download the update to keep it, or test the tool on a pretend mic.")),
+            )
+        });
     plate(if up_to_date { theme::gate() } else { theme::compressor() })
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap_6()
-        .px(px(30.))
-        .py(px(24.))
+        .gap(px(if small { 14. } else { 24. }))
+        .px(px(if small { 18. } else { 30. }))
+        .py(px(if small { 14. } else { 24. }))
         // The stand goes down to the edge of the plate.
-        .child(hero::portrait(250., app.state.mic.is_some().then(theme::live), window).mb(px(-24.)).mt(px(-12.)))
+        .when(!small, |s| s.child(hero::portrait(if huge { 430. } else { 250. }, app.state.mic.is_some().then(theme::live), window).mb(px(-24.)).mt(px(-12.))))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
-                .min_w(px(320.))
-                .gap_3()
-                .child(title(heading, 30.))
+                .min_w(px(300.))
+                .gap_2()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(line))
+                .child(title(heading, if huge { 46. } else { 32. }))
                 .child(div().max_w(px(560.)).line_height(px(21.)).child(story))
-                .child(
-                    div()
-                        .flex()
-                        .items_end()
-                        .gap_6()
-                        .map(|s| match current {
-                            Some(current) => s.child(version("On the mic", current)).when(!up_to_date, |s| {
-                                s.child(div().pb_2().child(title("→", 40.)))
-                                    .child(version("New", latest.to_owned()))
-                            }),
-                            None => s.child(version("Newest", latest.to_owned())),
-                        }),
-                ),
+                .child(buttons.pt_2()),
         )
+        .child(div().flex().flex_none().items_end().gap_6().map(|s| match current {
+            Some(current) => s.child(version("On the mic", current)).when(!up_to_date, |s| {
+                s.child(div().pb_2().child(title("→", 40.))).child(version("New", latest.to_owned()))
+            }),
+            None => s.child(version("Newest", latest.to_owned())),
+        }))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -371,5 +614,4 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
                 .when(!up_to_date && !check.checks.is_empty(), |s| s.child(checks))
                 .child(install),
         ))
-        .child(again(cx))
 }

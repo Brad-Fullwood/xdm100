@@ -8,7 +8,10 @@ use std::{
     f32::consts::TAU,
     fs::File,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use symphonia::core::{
     audio::SampleBuffer,
@@ -20,7 +23,7 @@ use symphonia::core::{
     probe::Hint,
 };
 use xdm100_core::mixer::{
-    ActiveActions, Midi, MixerAction, Pad, PadAction, PadStatus, Pads, Play, Sample, Source, Voice,
+    ActiveActions, Midi, MixerAction, Pad, PadAction, PadSound, PadStatus, Pads, Play, Sample, Source, Voice,
 };
 
 /// Decode any supported audio file into 48 kHz stereo `f32` frames.
@@ -140,13 +143,52 @@ impl Default for PadEngine {
 
 type Sound = Arc<Vec<[f32; 2]>>;
 
+/// The parts a sound is divided in for its picture, enough for a wide window.
+const PEAKS: usize = 600;
+
 /// The decoded sound files. Clones share them, so another thread can load while audio runs.
 #[derive(Clone, Default)]
-pub struct Sounds(Arc<Mutex<HashMap<PathBuf, Sound>>>);
+pub struct Sounds(Arc<Loaded>);
+
+#[derive(Default)]
+struct Loaded {
+    sounds: Mutex<HashMap<PathBuf, Sound>>,
+    /// For the pictures. Apart from the sounds, because the audio thread waits for those.
+    about: Mutex<BTreeMap<PathBuf, PadSound>>,
+    /// Goes up when `about` changes.
+    generation: AtomicU64,
+}
+
+fn describe(sound: &[[f32; 2]]) -> PadSound {
+    let part = sound.len().div_ceil(PEAKS).max(1);
+    let peak = |part: &[[f32; 2]]| part.iter().flatten().fold(0.0f32, |top, s| top.max(s.abs()));
+    PadSound {
+        secs: sound.len() as f64 / f64::from(SAMPLE_RATE),
+        // Three decimals are more than a picture shows, and a third of the text to send.
+        peaks: sound.chunks(part).map(|p| (peak(p) * 1000.0).round() / 1000.0).collect(),
+        failed: None,
+    }
+}
 
 impl Sounds {
     fn get(&self, file: &Path) -> Option<Sound> {
-        self.0.lock().unwrap().get(file).cloned()
+        self.0.sounds.lock().unwrap().get(file).cloned()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.0.generation.load(Ordering::Acquire)
+    }
+
+    pub fn about(&self) -> BTreeMap<PathBuf, PadSound> {
+        self.0.about.lock().unwrap().clone()
+    }
+
+    fn tell(&self, file: &Path, about: PadSound) {
+        let mut all = self.0.about.lock().unwrap();
+        if all.get(file) != Some(&about) {
+            all.insert(file.to_owned(), about);
+            self.0.generation.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Read the files these pads play. This takes a while, so never call it from the audio thread.
@@ -164,8 +206,16 @@ impl Sounds {
                 continue;
             }
             match decode_audio_file(file) {
-                Ok(sound) => drop(self.0.lock().unwrap().insert(file.clone(), Arc::new(sound))),
-                Err(e) => eprintln!("pad sound {}: {e:#}", file.display()),
+                Ok(sound) => {
+                    let about = describe(&sound);
+                    self.0.sounds.lock().unwrap().insert(file.clone(), Arc::new(sound));
+                    self.tell(file, about);
+                }
+                Err(e) => {
+                    eprintln!("pad sound {}: {e:#}", file.display());
+                    let why = if file.exists() { "This file is not a sound that can be played." } else { "The file is not there any more." };
+                    self.tell(file, PadSound { failed: Some(why.into()), ..PadSound::default() });
+                }
             }
         }
     }
@@ -205,7 +255,7 @@ impl PadEngine {
 
     /// Inject a pre-decoded sound buffer directly (useful for unit tests and built-in tones).
     pub fn preload_buffer(&mut self, key: PathBuf, samples: Vec<[f32; 2]>) {
-        self.sounds.0.lock().unwrap().insert(key, Arc::new(samples));
+        self.sounds.0.sounds.lock().unwrap().insert(key, Arc::new(samples));
     }
 
     pub fn press(&mut self, id: u8) {
@@ -600,5 +650,44 @@ impl PadEngine {
             );
         }
         map
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_described_once_and_a_bad_one_says_why() {
+        let folder = std::env::temp_dir().join(format!("xdm100-pads-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (good, bad) = (folder.join("good.wav"), folder.join("bad.wav"));
+        let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut wav = hound::WavWriter::create(&good, spec).unwrap();
+        // Half a second of silence, then half a second at half of full scale.
+        for i in 0..48_000 {
+            wav.write_sample(if i < 24_000 { 0i16 } else { 16_384 }).unwrap();
+        }
+        wav.finalize().unwrap();
+        std::fs::write(&bad, "words").unwrap();
+        let pad = |file: &Path| Pad {
+            name: String::new(),
+            colour: 0,
+            action: PadAction::Sound(Sample { file: file.to_owned(), ..Sample::default() }),
+        };
+        let gone = folder.join("gone.wav");
+        let pads: Pads = [(0, pad(&good)), (1, pad(&bad)), (2, pad(&gone))].into();
+        let sounds = Sounds::default();
+        sounds.load(&pads);
+        let about = sounds.about();
+        assert_eq!(about[&good].secs, 1.0);
+        assert!(about[&good].peaks.len() <= PEAKS && about[&good].peaks[0] == 0.0);
+        assert_eq!(*about[&good].peaks.last().unwrap(), 0.5);
+        assert!(about[&bad].failed.as_ref().is_some_and(|why| why.contains("not a sound")));
+        assert!(about[&gone].failed.as_ref().is_some_and(|why| why.contains("not there")));
+        let generation = sounds.generation();
+        sounds.load(&pads);
+        assert_eq!(sounds.generation(), generation, "nothing changed, so nobody is told again");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

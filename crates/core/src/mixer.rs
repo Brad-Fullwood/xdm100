@@ -470,6 +470,17 @@ impl Default for Sample {
     }
 }
 
+/// What a sound pad's file holds.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PadSound {
+    pub secs: f64,
+    /// The loudest of each equal part of it, from 0 to 1.
+    pub peaks: Vec<f32>,
+    /// Why it cannot play.
+    pub failed: Option<String>,
+}
+
 /// Voice effects, each `None` when it is off. Proportions are 0 to 1.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

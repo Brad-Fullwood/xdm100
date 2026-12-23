@@ -412,6 +412,10 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from
         paint_text(text, 16.0, theme::text(), [x - wide, y + 5.0], window, cx);
         let [x, y] = on(0.0, 1.0, 0.0);
         paint_text("12 seconds ago".into(), 14.5, theme::dim(), [x, y + 5.0], window, cx);
+        for ago in [8.0, 4.0] {
+            let [x, y] = on(1.0 - ago / 12.0, 1.0, 0.0);
+            paint_text(format!("{ago:.0}").into(), 14.5, theme::dim(), [x - 4.0, y + 5.0], window, cx);
+        }
         return;
     }
     if words.is_empty() {

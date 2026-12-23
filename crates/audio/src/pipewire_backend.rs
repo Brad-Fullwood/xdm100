@@ -29,7 +29,7 @@ use std::{
 use xdm100_core::{
     apps::STUDIO_NODE,
     ipc::{AudioDevice, AudioDevices, CheckState, Meters},
-    mixer::{ActiveActions, Mix, Mixer, PadStatus, Pads, Source, Tracks},
+    mixer::{ActiveActions, Mix, Mixer, PadSound, PadStatus, Pads, Source, Tracks},
     protocol::Firmware,
     recording::RecorderState,
     settings::Sound,
@@ -228,6 +228,16 @@ impl AudioHandle {
     fn load_sounds(&self, pads: Pads) {
         let sounds = self.sounds.clone();
         thread::spawn(move || sounds.load(&pads));
+    }
+
+    /// What the pads' files hold, by file, and a number that goes up when that changes.
+    pub fn pad_sounds(&self) -> (u64, BTreeMap<PathBuf, PadSound>) {
+        // The number first: a file read in between is then sent twice instead of never.
+        (self.sounds.generation(), self.sounds.about())
+    }
+
+    pub fn pad_sounds_generation(&self) -> u64 {
+        self.sounds.generation()
     }
 
     pub fn pad_press(&self, id: u8) {

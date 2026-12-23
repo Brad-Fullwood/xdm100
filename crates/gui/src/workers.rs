@@ -137,7 +137,8 @@ fn read_service(updates: &UnboundedSender<Update>, socket: &Mutex<Option<UnixStr
                 .and_then(|()| client.send(&Request::Get))
                 .and_then(|()| client.send(&Request::ListRecordings))
                 .and_then(|()| client.send(&Request::ListCalls))
-                .and_then(|()| client.send(&Request::ListDevices));
+                .and_then(|()| client.send(&Request::ListDevices))
+                .and_then(|()| client.send(&Request::ListPadSounds));
             let (writer, mut next) = client.split();
             *socket.lock().unwrap() = Some(writer);
             let _ = updates.unbounded_send(Update::Connected(ready.is_ok()));

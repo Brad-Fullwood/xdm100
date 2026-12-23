@@ -85,6 +85,8 @@ struct Service {
     export_rx: Receiver<ExportDone>,
     /// Last `AudioSnapshot::analysis_generation` seen. A new value means a recording was levelled.
     analysis_generation: u64,
+    /// The same for `AudioHandle::pad_sounds`.
+    pad_sounds: u64,
     /// Program lists read by other threads.
     apps_tx: Sender<Result<Programs>>,
     apps_rx: Receiver<Result<Programs>>,
@@ -199,6 +201,7 @@ pub fn run() -> Result<()> {
         export_tx,
         export_rx,
         analysis_generation: 0,
+        pad_sounds: 0,
         apps_tx,
         apps_rx,
         apps_wanted,
@@ -267,6 +270,7 @@ impl Service {
     fn sync_audio_state(&mut self) {
         let Some(audio) = &self.audio else { return };
         let snap = audio.snapshot();
+        let sounds = audio.pad_sounds_generation();
         let changed = self.state.mixer_running != snap.running
             || self.state.pad_status != snap.pad_status
             || self.state.actions != snap.actions
@@ -293,6 +297,16 @@ impl Service {
             self.analysis_generation = snap.analysis_generation;
             self.send_recordings();
         }
+        if sounds != self.pad_sounds {
+            self.send_pad_sounds();
+        }
+    }
+
+    fn send_pad_sounds(&mut self) {
+        let Some(audio) = &self.audio else { return };
+        let (generation, sounds) = audio.pad_sounds();
+        self.pad_sounds = generation;
+        self.broadcast(&Event::PadSounds(sounds), |_| true);
     }
 
     fn error(&self) -> Option<String> {
@@ -660,6 +674,7 @@ impl Service {
         if !matches!(
             request,
             Request::Get | Request::Meters(_) | Request::ListRecordings | Request::ListDevices | Request::ListCalls
+                | Request::ListPadSounds
         ) {
             self.request_error = None;
         }
@@ -697,6 +712,10 @@ impl Service {
                 if let Err(e) = settings::save_pads(&self.state.pads) {
                     self.request_error = Some(format!("{e:#}"));
                 }
+            }
+            Request::ListPadSounds => {
+                self.send_pad_sounds();
+                return;
             }
             Request::PadPress(id) => {
                 if let Some(audio) = &self.audio {

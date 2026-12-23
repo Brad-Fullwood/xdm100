@@ -340,6 +340,15 @@ mod tests {
     }
 
     #[test]
+    fn a_take_that_stops_in_a_word_has_no_false_cut_at_its_end() {
+        let word = words(0.15);
+        let take: Vec<f32> = (0..6).flat_map(|_| [vec![0.0; word.len() / 2], word.clone()].concat()).collect();
+        let mut cleaned = Contender { sound: Sound::default().complete(), ..Contender::default() };
+        (cleaned.studio.on, cleaned.studio.clean.on, cleaned.studio.clean.amount) = (true, true, 60.0);
+        assert_eq!(through(&take, &cleaned).heard.lost, 0.0);
+    }
+
+    #[test]
     fn keys_that_are_gone_are_no_lost_words() {
         let mut seed = 1u32;
         let mut take = vec![];
