@@ -349,16 +349,25 @@ pub fn text_width(text: &SharedString, points: f32, window: &Window) -> f32 {
 }
 
 /// What the edges of a live land mean.
-/// `part`: the pitches to mark along the edge of the newest sound, with their colour.
+/// `part`: the pitches to mark on the scale beside the newest sound, with their colour.
 pub fn paint_edges(land: &Land, part: Option<(Hsla, [f64; 2])>, window: &mut Window, cx: &mut App) {
     if let (Some((colour, part)), Some(camera)) = (part, land.camera) {
-        let ends = part.map(|freq| {
-            let [x, y] = camera.point(1.0, (EQ_FREQ.position(freq) as f32).clamp(0.0, 1.0), 0.0);
-            land.area.origin + point(px(x + 5.0), px(y))
-        });
-        crate::history::stroke(&ends, 6.0, colour, window);
+        let ends = part.map(|freq| camera.point(1.0, (EQ_FREQ.position(freq) as f32).clamp(0.0, 1.0), 0.0));
+        let clear = scale_left(land, camera) - 9.0;
+        let across = ends.map(|[_, y]| land.area.origin + point(px(clear), px(y)));
+        crate::history::stroke(&across, 5.0, colour, window);
+        for [x, y] in ends {
+            let line = Bounds::new(land.area.origin + point(px(x + 4.0), px(y)), size(px((clear - x - 4.0).max(0.0)), px(1.)));
+            window.paint_quad(fill(line, colour.opacity(0.8)));
+        }
     }
     paint_words(land, &[], true, 0.0, 1.0, window, cx);
+}
+
+/// Where the names of the pitches start, from the left of the picture: clear of the hills in front.
+fn scale_left(land: &Land, camera: crate::landscape::Camera) -> f32 {
+    let front = camera.point(1.0, 0.97, 0.0)[0].max(camera.point(1.0, 0.0, 0.0)[0]);
+    (front + 14.0).min(f32::from(land.area.size.width) - 92.0)
 }
 
 /// Words along the front edge, and what the edges mean.
@@ -373,7 +382,7 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from
         let note = EQ_FREQ.position(freq) as f32;
         // All at one distance, clear of the hills in front, with a line to the edge.
         let [x, y] = on(1.0, note, 0.0);
-        let clear = (on(1.0, 0.97, 0.0)[0].max(x) + 12.0).min(f32::from(land.area.right()) - 92.0);
+        let clear = left + scale_left(land, camera);
         let line = Bounds::new(point(px(x + 6.0), px(y)), size(px((clear - x - 12.0).max(0.0)), px(1.)));
         window.paint_quad(fill(line, theme::text().opacity(0.22)));
         paint_text(name.into(), 14.5, theme::dim(), [clear, y - 9.0], window, cx);

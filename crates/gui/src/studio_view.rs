@@ -202,13 +202,13 @@ fn screen(app: &MicApp, on: bool, small: bool, wide: bool, tight: bool, cx: &mut
         keys: match (small, app.studio.on) {
             (true, _) => vec![],
             (_, true) => std::iter::once((theme::live(), "What apps hear".into()))
-                .chain(takes.then(|| (gone(), "Taken out on this computer".into())))
+                .chain(on.then(|| (theme::cream(), if tight { "Equaliser" } else { "What the equaliser adds or takes away" }.into())))
+                .chain(takes.then(|| (gone(), if tight { "Taken out" } else { "Taken out on this computer" }.into())))
                 .collect(),
             _ => vec![(theme::live(), "The plain mic".into())],
         },
         corner: match (small, on) {
             (false, false) => Some("Off: the tone stays as it is".into()),
-            (false, true) if wide => Some("The line is what the equaliser adds or takes away".into()),
             _ => None,
         },
         rows: vec![Row {
@@ -374,9 +374,9 @@ fn paint_line(area: Bounds<Pixels>, heights: &[f32], width: f32, colour: Hsla, w
     }
 }
 
-/// What a step took out of the voice: grey like the plain voice in every other picture, and like none of the points.
+/// What a step took out of the voice: a cold grey, unlike the points and the line of the equaliser.
 fn gone() -> Hsla {
-    theme::mix(theme::text(), theme::dim(), 0.35)
+    gpui::rgb(0x7d8894).into()
 }
 
 /// How loud a height of the spectrum is.

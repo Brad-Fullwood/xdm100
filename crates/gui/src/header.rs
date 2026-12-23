@@ -113,7 +113,7 @@ fn bar(app: &MicApp, live: bool, tall: f32) -> Div {
 }
 
 /// The meter with its scale.
-fn meter(app: &MicApp, live: bool, muted: bool, lost: bool) -> impl IntoElement {
+fn meter(app: &MicApp, live: bool, muted: bool, lost: bool) -> Stateful<Div> {
     div()
         .id("scope")
         .debug_selector(|| "scope".into())
@@ -215,23 +215,20 @@ fn minute(app: &MicApp, there: bool) -> Stateful<Div> {
         .child(div().flex().justify_between().mt(px(3.)).child(words("The last minute")).child(words("30 seconds ago")).child(words("Now")))
 }
 
-/// Its page, picture and name, whether it is open, and what goes on there now: a colour and for how long.
-type Place = (Page, &'static str, &'static str, bool, Option<(Hsla, f64)>);
+/// Its page, picture and name, and whether it is open. What goes on there now stands in the strip.
+type Place = (Page, &'static str, &'static str, bool);
 
 /// Places, not pages: Recordings and Voice are both looked at in the Library.
 fn places(app: &MicApp) -> [Place; 7] {
     let on = |pages: &[Page]| pages.contains(&app.page);
-    let recorder = &app.state.recorder;
-    let recording = recorder.recording.then(|| (theme::red(), recorder.elapsed_secs));
-    let call = app.call.as_ref().map(|call| (theme::live(), call.secs));
     [
-        (Page::Mic, "mic", "Sound", on(&[Page::Mic]), None),
-        (Page::Calls, "phone", "Calls", on(&[Page::Calls]), call),
-        (Page::Recordings, "audio-lines", "Library", on(&[Page::Recordings, Page::Voice]), recording),
-        (Page::Dictation, "keyboard", "Dictate", on(&[Page::Dictation]), None),
-        (Page::Mixer, "sliders-vertical", "Mixer", on(&[Page::Mixer]), None),
-        (Page::Pads, "layout-grid", "Pads", on(&[Page::Pads]), None),
-        (Page::Firmware, "settings", "Settings", on(&[Page::Firmware]), None),
+        (Page::Mic, "mic", "Sound", on(&[Page::Mic])),
+        (Page::Calls, "phone", "Calls", on(&[Page::Calls])),
+        (Page::Recordings, "audio-lines", "Library", on(&[Page::Recordings, Page::Voice])),
+        (Page::Dictation, "keyboard", "Dictate", on(&[Page::Dictation])),
+        (Page::Mixer, "sliders-vertical", "Mixer", on(&[Page::Mixer])),
+        (Page::Pads, "layout-grid", "Pads", on(&[Page::Pads])),
+        (Page::Firmware, "settings", "Settings", on(&[Page::Firmware])),
     ]
 }
 
@@ -250,23 +247,21 @@ pub fn rail(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .gap_1()
         .p(px(if small { 6. } else { 8. }))
         .bg(theme::rail());
-    for (i, (page, glyph, name, on, mark)) in places(app).into_iter().enumerate() {
+    for (i, (page, glyph, name, on)) in places(app).into_iter().enumerate() {
         if page == Page::Firmware {
             rail = rail.child(div().flex_1());
         }
-        rail = rail.child(place(i, page, glyph, name, on, mark, small, cx));
+        rail = rail.child(place(i, page, glyph, name, on, small, cx));
     }
     rail
 }
 
-#[expect(clippy::too_many_arguments, reason = "one call, in the loop above")]
 fn place(
     i: usize,
     page: Page,
     glyph: &'static str,
     name: &'static str,
     on: bool,
-    mark: Option<(Hsla, f64)>,
     small: bool,
     cx: &mut Context<MicApp>,
 ) -> Stateful<Div> {
@@ -285,7 +280,7 @@ fn place(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(if small || mark.is_some() { 1. } else { 4. }))
+        .gap(px(if small { 1. } else { 4. }))
         .h(px(if small { 54. } else { 68. }))
         .rounded_md()
         .cursor_pointer()
@@ -304,15 +299,6 @@ fn place(
                 .line_height(px(if small { 15. } else { 18. }))
                 .child(name),
         )
-        // Something goes on there now, and for how long.
-        .children(mark.map(|(colour, secs)| {
-            div()
-                .text_size(px(if small { 11. } else { 13. }))
-                .line_height(px(if small { 12. } else { 14. }))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if on { theme::mix(colour, theme::ink(), 0.55) } else { colour })
-                .child(duration(secs))
-        }))
 }
 
 /// What others hear, the same on every page. The whole strip turns red while you are muted.
@@ -338,8 +324,11 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .child(state(app, there, small, cx))
         .when(!small, |s| {
             // Everything keeps its place when the mic is muted.
-            let s = s.child(meter(app, live, muted, lost)).child(level(app, live));
-            if roomy(window) { s.child(minute(app, there)) } else { s.child(div().flex_1()) }
+            // The meter takes what is left, until there is room for the last minute beside it.
+            let minutes = huge(window);
+            s.child(meter(app, live, muted, lost).when(!minutes, |s| s.flex_1()))
+                .child(level(app, live))
+                .when(minutes, |s| s.child(minute(app, there)))
         })
         .children(effects(app, small, cx))
         .child(who(app, small, roomy(window), cx))
@@ -470,7 +459,7 @@ fn who(app: &MicApp, small: bool, roomy: bool, cx: &mut Context<MicApp>) -> Stat
             let time = duration(call.secs);
             let (head, detail) =
                 if small { (time, short.to_owned()) } else { (format!("{} call", call.app), format!("{time}, {long}")) };
-            ("phone", head, detail, Some(if muted || !there { theme::text() } else { theme::live() }))
+            ("phone", head, detail, Some(if !there { theme::amber() } else if muted { theme::text() } else { theme::live() }))
         }
         (None, []) => ("users", "No app listens".to_owned(), "It shows here when one does".to_owned(), None),
         (None, more) => {
@@ -502,6 +491,7 @@ fn who(app: &MicApp, small: bool, roomy: bool, cx: &mut Context<MicApp>) -> Stat
         .border_1()
         .border_color(match call {
             Some(_) if muted => theme::text().opacity(0.6),
+            Some(_) if !there => theme::amber(),
             Some(_) => theme::live(),
             None => theme::line(),
         })
@@ -629,7 +619,8 @@ fn record(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> 
         })
         .aria_label("Record")
         .gap_2()
-        .child(div().size(px(13.)).rounded_full().bg(theme::red()))
+        .child(div().size(px(13.)).rounded_full().bg(if there { theme::red() } else { theme::dim().opacity(0.5) }))
+        .when(!there, |s| s.text_color(theme::dim()))
         .child(if small { "Rec" } else { "Record" })
         .tooltip(tip(if there {
             "Records you, and anything else in the Recording mix. Find it in the Library."

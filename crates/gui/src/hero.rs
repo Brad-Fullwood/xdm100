@@ -86,7 +86,7 @@ pub fn mic_check(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<
         _ if muted => ("Unmute to go on", theme::red()),
         (CheckPhase::Waiting, None) => ("Say something", theme::live()),
         (CheckPhase::Waiting, _) => ("Turn a dial, or talk again", theme::live()),
-        (CheckPhase::Speaking, _) => ("Stop talking to hear it back", theme::red()),
+        (CheckPhase::Speaking, _) => ("Recording: pause to hear it", theme::red()),
         (CheckPhase::Playing, _) => ("This is what you sounded like", theme::amber()),
     };
     let level = match check.level_db {
@@ -149,7 +149,7 @@ pub fn mic_check(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<
         .items_center()
         .gap_3()
         .child(
-            button("mic-check", Some("square"), "Stop", Look::Lit(theme::red()), cx, |app, _, _| {
+            button("mic-check", Some("x"), "End check", Look::Quiet, cx, |app, _, _| {
                 app.send(Request::MicCheck(false))
             })
             .flex_none(),
