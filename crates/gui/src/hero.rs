@@ -114,7 +114,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let width = f32::from(window.viewport_size().width);
     // In a narrow window the mic stands half outside, to make room for the stops.
     let mic = 366.0;
-    let aside = if width < 1000. { 176.0 } else { 8.0 };
+    let narrow = width < 1000.;
+    let aside = if narrow { 176.0 } else { 8.0 };
     let left = mic - aside - 6.0;
     let there = app.state.mic.is_some();
     let muted = app.state.mic.as_ref().is_some_and(|m| m.muted);
@@ -183,11 +184,11 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 .right(px(EDGE - 10.))
                 .bottom(px(EDGE))
                 .flex()
-                .children(stops.into_iter().enumerate().map(|(i, s)| tab(app, i, s, cx))),
+                .children(stops.into_iter().enumerate().map(|(i, s)| tab(app, i, s, narrow, cx))),
         )
 }
 
-fn tab(app: &MicApp, i: usize, stop: Stop, cx: &mut Context<MicApp>) -> Div {
+fn tab(app: &MicApp, i: usize, stop: Stop, narrow: bool, cx: &mut Context<MicApp>) -> Div {
     let Stop { stage, name, colour, on, detail } = stop;
     let open = app.stage == stage;
     let id = format!("stage-{i}");
@@ -201,8 +202,7 @@ fn tab(app: &MicApp, i: usize, stop: Stop, cx: &mut Context<MicApp>) -> Div {
             .tab_index(0)
             .flex()
             .items_center()
-            .gap_3()
-            .px_3()
+            .map(|s| if narrow { s.gap_2().px_2() } else { s.gap_3().px_3() })
             .h(px(56.))
             .rounded_md()
             .cursor_pointer()
@@ -216,11 +216,11 @@ fn tab(app: &MicApp, i: usize, stop: Stop, cx: &mut Context<MicApp>) -> Div {
                 app.stage = stage;
                 cx.notify();
             }))
-            .child(lamp(on, theme::red(), 13.))
+            .child(lamp(on, theme::red(), if narrow { 9. } else { 13. }))
             .child(
                 div()
                     .min_w_0()
-                    .child(title(name, 20.).truncate())
+                    .child(title(name, if narrow { 17. } else { 20. }).truncate())
                     .child(
                         div()
                             .text_size(px(13.5))
@@ -240,15 +240,16 @@ fn mic_check(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         div().text_size(px(14.)).line_height(px(18.)).text_color(theme::text().opacity(0.86)).child(text)
     };
     let Some(check) = &app.state.check else {
+        let there = app.connected && app.state.mic.is_some();
         return row
-            .child(if app.connected {
+            .child(if there {
                 button("mic-check", Some("mic"), "Start mic check", Look::Lit(theme::amber()), cx, |app, _, _| {
                     app.send(Request::MicCheck(true))
                 })
             } else {
                 blocked("mic-check", "Start mic check", "The mic is not connected")
             })
-            .when(app.connected, |s| {
+            .when(there, |s| {
                 s.child(
                     button("tune", Some("wand"), "Set up my voice", Look::Quiet, cx, tune_view::start).tooltip(tip(
                         "Read a few lines aloud. It listens to your room and your voice, and sets the gain, \
@@ -256,7 +257,11 @@ fn mic_check(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                     )),
                 )
             })
-            .child(small("Hear yourself while you change the sound, or let it find your sound in half a minute.".into()));
+            .child(small(if there {
+                "Hear yourself while you change the sound, or let it find your sound in half a minute.".into()
+            } else {
+                "Plug the mic in to hear yourself.".into()
+            }));
     };
     let muted = app.state.mic.as_ref().is_some_and(|m| m.muted);
     let (words, colour) = match (check.phase, check.level_db) {

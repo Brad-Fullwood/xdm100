@@ -11,15 +11,18 @@ use xdm100_core::protocol::Firmware;
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let check = app.firmware_check.as_ref().and_then(|c| c.as_ref().ok());
     let update_mode = check.is_some_and(|c| c.update_mode);
-    let current = app
-        .firmware()
-        .map(|f| f.to_string())
-        .or_else(|| check.and_then(|c| c.connected.clone()));
+    // The check is from when the page opened, so it only counts while the service cannot say.
+    let current = if app.connected {
+        app.firmware().map(|f| f.to_string())
+    } else {
+        check.and_then(|c| c.connected.clone())
+    };
     let latest = check
         .map(|c| c.latest.clone())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| Firmware::CURRENT.to_string());
-    let up_to_date = !update_mode && app.firmware().is_some_and(|f| f >= Firmware::CURRENT);
+    let up_to_date = !update_mode
+        && (app.firmware().is_some_and(|f| f >= Firmware::CURRENT) || current.as_ref() == Some(&latest));
     let page = div()
         .flex()
         .flex_col()
@@ -105,10 +108,12 @@ fn summary(
                         .flex()
                         .items_end()
                         .gap_6()
-                        .child(version("On the mic", current.unwrap_or_else(|| "none".into())))
-                        .when(!up_to_date, |s| {
-                            s.child(div().pb_2().child(title("→", 40.)))
-                                .child(version("New", latest.to_owned()))
+                        .map(|s| match current {
+                            Some(current) => s.child(version("On the mic", current)).when(!up_to_date, |s| {
+                                s.child(div().pb_2().child(title("→", 40.)))
+                                    .child(version("New", latest.to_owned()))
+                            }),
+                            None => s.child(version("Newest", latest.to_owned())),
                         }),
                 ),
         )

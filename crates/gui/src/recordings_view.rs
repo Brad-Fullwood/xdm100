@@ -26,6 +26,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .child(recorder(app, window, cx))
         .child(match app.recording() {
             Some(entry) => player(app, entry, window, cx),
+            None if app.state.recorder.recording => div(),
             None => panel()
                 .items_center()
                 .py_8()
@@ -83,7 +84,7 @@ fn recorder(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .child(lamp(on, theme::red(), 74.))
         .child(
             div().absolute().inset_0().flex().items_center().justify_center().child(if on {
-                div().size(px(24.)).rounded_sm().bg(gpui::white())
+                div().size(px(24.)).rounded_sm().bg(theme::well())
             } else {
                 div().size(px(26.)).rounded_full().bg(theme::red())
             }),
