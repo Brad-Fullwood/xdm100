@@ -9,11 +9,11 @@ Linux software for the RØDE XDM-100 USB microphone. It replaces RØDE UNIFY, wh
 - **Mic.** Gain, rumble filter, noise gate, compressor, Aural Exciter and Big Bottom. These run inside the microphone, so every program hears the result. Gain assist listens for 8 seconds and sets the gain. Sounds can be saved as presets. Every step has a live picture of what it does to your voice. Drag it, turn a dial, or click a number and type.
 - **Set up my voice.** Stay quiet for 3 seconds, then read a few lines aloud. It measures your room and your voice, sets the gain, the filters, the equaliser and the compressor to match, and says what it found. One click puts your old sound back.
 - **Compare.** Say something once and hear that same take through each of your sounds, at the same loudness if you like. The names can be hidden for a blind test. It warns when a sound cuts parts of words away.
-- **Studio sound.** Noise removal ([DeepFilterNet 3](docs/THIRD-PARTY.md)) that takes away typing, fans and other people's noise, an equaliser with a live spectrum, a de-esser and a steady level. It runs on the computer. Programs keep using the ordinary "XDM-100" microphone and hear the result, 62 ms later than the plain microphone. The built-in sound "No typing noise" turns on only the noise removal.
+- **Studio sound.** Noise removal ([DeepFilterNet 3](docs/THIRD-PARTY.md)) that takes away typing, fans and other people's noise, an equaliser with a live spectrum, a de-esser and a steady level. It runs on the computer. Programs keep using the ordinary "XDM-100" microphone and hear the result, 62 ms later than the plain microphone. The built-in sound "No typing noise" turns on only the noise removal. The Settings page counts the moments when the computer was too busy to keep up.
 - **Voice.** Shows a recording of your voice as a landscape in 3D, with your words along its edge and the melody of your voice above it. Play it, switch between the plain and the studio sound while it plays, and hear it as a call, a colleague's laptop or a phone would play it. Turn a dial and the land changes shape. The page also says in plain words how high, lively, fast, sharp and noisy the voice is. "Live" draws what you say as you say it.
 - **Mic check.** Plays back what you say each time you stop talking, so you can compare settings while it plays. "Like a call" plays it at the quality a call sends.
 - **Voice effects.** Reverb, echo, pitch, robot, megaphone and disguise. These run on the computer, so programs hear them through the ordinary microphone too. The window lists the programs that are using a microphone and lets you choose, for each one, the plain XDM-100 or a mix with the effects.
-- **Mixer.** Combines the microphone, programs and pads, with a separate blend for a stream, a call, recordings, speakers and headphones. While it is on, it adds PipeWire devices whose names start with "Mixer:". They go away when it is turned off. The XDM-100 itself stays available as a normal microphone.
+- **Mixer.** Combines the microphone, programs and pads, with a separate blend for a stream, a call, recordings, speakers and headphones. While it is on, it adds PipeWire devices whose names start with "Mixer:". They go away when it is turned off. The XDM-100 itself stays available as a normal microphone. "The last minute" shows how loud every channel was.
 - **Pads.** 64 buttons that play a sound, change your voice, control the mix or send MIDI. Cut and fade a sound on its picture, and press the pads with the keys 1 to 8.
 - **Recordings.** One WAV file, or one for each channel as well. The volume is set to -16 LUFS when you stop. Copies can be saved at the loudness Spotify, YouTube and other services ask for.
 - **Calls.** Notices when Teams, Zoom or another program you name uses the microphone. It shows who talks and for how long, keeps a history, and can change the sound, pause music and turn voice effects off for the call. Only the times are kept. The sound of a call is kept only after you press "Take notes" in it. While notes run, "Mark this moment" puts a flag there, named afterwards by the words that were being said. For a key of your desktop, use `xdm100d call mark`. Afterwards it lists the promises and requests that were said. It warns you when a call uses another microphone.
@@ -42,7 +42,7 @@ This builds the programs, puts them in `~/.local/bin`, adds a menu entry and sta
 
 ## Firmware 1.1.0
 
-Microphones shipped with 1.0.0 work. Version 1.1.0 makes the noise gate dials take effect inside the microphone and lets you hear yourself in headphones plugged into it. The Firmware page installs it.
+Microphones shipped with 1.0.0 work. Version 1.1.0 makes the noise gate dials take effect inside the microphone and lets you hear yourself in headphones plugged into it. The Settings page installs it.
 
 The update sends the same USB reports as RØDE UNIFY does, compared with a capture of UNIFY 1.1.0 updating a simulated microphone. It has updated one real microphone from 1.0.0 to 1.1.0, in 8 seconds. RØDE offers no way back to an older version.
 
@@ -78,12 +78,12 @@ xdm100d firmware update --simulate
 - `crates/core`: microphone protocol, settings, mixer and pad models, messages between the service and its clients
 - `crates/audio`: sound processing, recorder, pads and PipeWire devices
 - `crates/firmware`: download, update and the simulated microphone
-- `crates/words`: `xdm100-words`, turns sound into text in its own process and ends when it is not used
+- `crates/words`: `xdm100-words`, which turns sound into text in its own process and ends when it is not used
 - `crates/cli`: `xdm100d`, the service and command line
 - `crates/gui`: `xdm100-gui`, the window
 - `docs/protocol.md`: how the microphone is controlled over USB
 
-Settings are in `~/.config/xdm100/` recordings in `~/.local/share/xdm100/recordings/` and past calls in `~/.local/share/xdm100/calls.jsonl`.
+Settings are in `~/.config/xdm100/`, recordings in `~/.local/share/xdm100/recordings/` and past calls in `~/.local/share/xdm100/calls.jsonl`.
 
 ## Licence
 

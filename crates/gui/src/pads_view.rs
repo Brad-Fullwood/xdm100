@@ -137,8 +137,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let width = Width::of(window);
     let small = width == Width::Small;
     let room = f32::from(window.viewport_size().height) - AROUND;
-    // Two rows of pads get two thirds of what is left, and the sound of the chosen pad the rest.
-    let high = if small { 96. } else { (room / 3.0).clamp(104., 360.) };
+    // Two rows of pads get two thirds of what is left, and the sound of the chosen pad the rest, at least as high as
+    // the settings beside it.
+    let high = if small { 96. } else { (room / 3.0).min((room - 190.0) / 2.0).clamp(104., 360.) };
     let picture = if small { 96. } else { (room - 2.0 * high).clamp(96., 560.) };
     let main = [head(app, width, cx), grid(app, high, true, cx), editor(app, picture, small, window, cx)];
     match width {
@@ -712,6 +713,7 @@ fn editor(app: &MicApp, picture: f32, small: bool, window: &Window, cx: &mut Con
             .child(div().text_color(theme::dim()).child("Or take one that is ready to use"))
             .child(ready_pads(id, cx));
     };
+    let close = f32::from(window.viewport_size().width) < 1400.;
     let kind = Kind::of(&pad.action);
     let sure = app.confirm == Some(Confirm::ClearPad(id));
     let mut paints = div().flex().gap(px(6.));
@@ -740,7 +742,7 @@ fn editor(app: &MicApp, picture: f32, small: bool, window: &Window, cx: &mut Con
         .gap_x(px(16.))
         .gap_y(px(8.))
         .child(title(place, 22.))
-        .child(app.text_field("pad-name", InputField::PadName, "Pad name", px(210.), window, cx))
+        .child(app.text_field("pad-name", InputField::PadName, "Pad name", px(if close { 150. } else { 210. }), window, cx))
         .child(paints)
         .child(choices("pad-kind", kinds, &kind, colour, cx, |app, to, cx| {
             app.edit_pad(cx, |p| {

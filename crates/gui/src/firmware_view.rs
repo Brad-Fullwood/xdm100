@@ -3,7 +3,7 @@ use crate::{
     app::{Confirm, MicApp},
     controls::{Look, blocked, button, icon, lamp, note, on_rack, panel, plate, tip, title, toggle},
     dictation_view::SIZE,
-    header, hero, mic_view,
+    header, hero, mic_view, mixer_view,
     page::{self, Width, filled},
     theme,
     transcript_view::{always, copy_button},
@@ -65,7 +65,10 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         && (app.firmware().is_some_and(|f| f >= Firmware::CURRENT) || current.as_ref() == Some(&latest));
     let small = Width::of(window) == Width::Small;
     let huge = header::huge(window);
-    let first = summary(app, current, &latest, up_to_date, update_mode, small, window, cx);
+    // A high window has room for the three steps under the keys. The settings are few, so there they take only the
+    // height they need, and both columns end together.
+    let whole = !small && f32::from(window.viewport_size().height) > 1300.;
+    let first = summary(app, current, &latest, up_to_date, update_mode, small, whole, window, cx);
     let update = match &app.firmware_check {
         Some(Err(why)) => Some(
             panel()
@@ -74,9 +77,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 .child(div().flex().child(again(Look::Quiet, cx))),
         ),
         None => None,
-        // Nobody needs three steps that are done, but a large monitor has the room.
-        Some(Ok(_)) if up_to_date && !app.update_tool && !huge && app.firmware_task.is_none() => None,
-        Some(Ok(_)) => Some(steps(app, &latest, up_to_date, huge, cx)),
+        // Nobody needs three steps that are done, unless there is room to spare.
+        Some(Ok(_)) if up_to_date && !app.update_tool && !whole && app.firmware_task.is_none() => None,
+        Some(Ok(_)) => Some(steps(app, &latest, up_to_date, cx)),
     };
     let knob = mic_view::knob_press(app, cx);
     let computer = panel()
@@ -90,11 +93,13 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         return page::stack().child(first).children(update).child(knob).child(computer).child(keeping).child(kept).child(speech).child(outside).child(inside).child(about);
     }
     let pair = |a: Div, b: Div| div().flex().flex_none().gap(px(16.)).child(a.flex_1().min_w_0()).child(b.flex_1().min_w_0());
-    // Few settings, so on a large monitor they stand together in the middle.
+    let (update, aside) = if whole && up_to_date { (None, update) } else { (update, None) };
+    let about = if aside.is_some() { about.flex_none() } else { filled(about) };
     let columns = page::columns()
         .max_w(px(2200.))
         .child(
             page::column("settings-main", None)
+                .when(whole, |s| s.h_auto())
                 .child(first.flex_none())
                 .children(update.map(|u| u.flex_none()))
                 .child(pair(knob, computer))
@@ -103,12 +108,14 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         )
         .child(
             page::column("settings-keys", Some(if huge { 620. } else if Width::of(window) == Width::Large { 480. } else { 380. }))
+                .when(whole, |s| s.h_auto())
                 .child(inside.flex_none())
                 .child(outside.flex_none())
-                .child(filled(about)),
+                .child(about)
+                .children(aside.map(filled)),
         );
     let page = div().flex().justify_center().size_full();
-    if huge { page.items_center().child(columns.h_auto().max_h_full()) } else { page.child(columns) }
+    if whole { page.map(|s| if huge { s.items_center() } else { s.items_start() }).child(columns.h_auto().max_h_full()) } else { page.child(columns) }
 }
 
 /// A large number and what it counts.
@@ -144,6 +151,18 @@ fn keeping_up(app: &MicApp) -> Div {
                 .child(number("noise got through", kept.noisy.to_string()))
                 .child(number("listened to", time)),
         )
+        .child(
+            div()
+                .debug_selector(|| "kept-minute".into())
+                .relative()
+                .flex_1()
+                .min_h(px(64.))
+                .rounded_md()
+                .bg(theme::well())
+                .overflow_hidden()
+                .child(mixer_view::wave(app.history.borrow().minute(), theme::live()).absolute().size_full()),
+        )
+        .child(div().flex().justify_between().text_size(px(13.)).text_color(theme::dim()).child("Your voice, a minute ago").child("Now"))
         .child(div().debug_selector(move || format!("kept-{glyph}")).flex().items_center().gap_2().child(icon(glyph, 18., colour)).child(note(words).flex_1().min_w_0()))
 }
 
@@ -336,6 +355,7 @@ fn summary(
     up_to_date: bool,
     update_mode: bool,
     small: bool,
+    shown: bool,
     window: &Window,
     cx: &mut Context<MicApp>,
 ) -> Div {
@@ -374,7 +394,7 @@ fn summary(
         .flex_wrap()
         .gap_2()
         .child(again(Look::Ink, cx))
-        .when(up_to_date && !header::huge(window) && app.firmware_check.as_ref().is_some_and(Result::is_ok), |s| {
+        .when(up_to_date && !shown && app.firmware_check.as_ref().is_some_and(Result::is_ok), |s| {
             let (label, open) = if app.update_tool { ("Hide the update tool", false) } else { ("Update tool", true) };
             s.child(
                 button("update-tool", Some("cpu"), label, Look::Ink, cx, move |app, _, cx| {
@@ -392,7 +412,7 @@ fn summary(
         .px(px(if small { 18. } else { 30. }))
         .py(px(if small { 14. } else { 24. }))
         // The stand goes down to the edge of the plate.
-        .when(!small, |s| s.child(hero::portrait(if huge { 430. } else { 250. }, app.state.mic.is_some().then(theme::live), window).mb(px(-24.)).mt(px(-12.))))
+        .when(!small, |s| s.child(hero::portrait(if shown { 430. } else { 250. }, app.state.mic.is_some().then(theme::live), window).mb(px(-24.)).mt(px(-12.))))
         .child(
             div()
                 .flex()
@@ -518,7 +538,7 @@ fn action(app: &MicApp, task: FirmwareTask, idle: Div) -> Div {
     }
 }
 
-fn steps(app: &MicApp, latest: &str, up_to_date: bool, across: bool, cx: &mut Context<MicApp>) -> Div {
+fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>) -> Div {
     let Some(Ok(check)) = &app.firmware_check else {
         return div();
     };
@@ -614,14 +634,11 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, across: bool, cx: &mut Co
         _ => action(app, FirmwareTask::Install, install),
     };
 
-    let one = |step: Div| if across { step.flex_1().min_w_0() } else { step };
     let after = |done: bool| if done { Step::Now } else { Step::Later };
     panel()
         .gap_6()
         .p_6()
-        // Beside each other where three have the room for their words.
-        .when(across, |s| s.flex_row())
-        .child(one(step(
+        .child(step(
             1,
             "Download",
             if check.cached { Step::Done } else { Step::Now },
@@ -631,8 +648,8 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, across: bool, cx: &mut Co
                 format!("Gets version {latest} from RØDE's website (59 MB) and checks that it is genuine.")
             },
             action(app, FirmwareTask::Fetch, fetch),
-        )))
-        .child(one(step(
+        ))
+        .child(step(
             2,
             "Test run",
             if app.rehearsed { Step::Done } else { after(check.cached) },
@@ -640,8 +657,8 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, across: bool, cx: &mut Co
              You can skip it."
                 .into(),
             action(app, FirmwareTask::Rehearse, rehearse),
-        )))
-        .child(one(step(
+        ))
+        .child(step(
             3,
             "Install",
             if up_to_date { Step::Done } else { after(check.cached) },
@@ -654,5 +671,5 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, across: bool, cx: &mut Co
                 .gap_3()
                 .when(!up_to_date && !check.checks.is_empty(), |s| s.child(checks))
                 .child(install),
-        )))
+        ))
 }

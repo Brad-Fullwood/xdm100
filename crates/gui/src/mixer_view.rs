@@ -13,7 +13,7 @@ use crate::{
     pads_view, theme,
 };
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, Div, FontWeight, Hsla, MouseButton, Role, SharedString, Toggled, Window, canvas, div, fill, point,
+    AnyElement, Bounds, Canvas, ClickEvent, Context, Div, FontWeight, Hsla, MouseButton, Role, SharedString, Toggled, Window, canvas, div, fill, point,
     prelude::*, px, size,
 };
 use xdm100_core::{
@@ -122,12 +122,24 @@ const AROUND_ALONE: f32 = 474.0;
 /// The line under a channel that says how it follows the Stream mix. That mix has no such line, so its faders are longer.
 const LINK_LINE: f32 = 40.0;
 
+/// The places on the left and the edges of the page.
+const RAIL: f32 = 124.0;
+/// A channel this wide has room for words on its keys.
+const ROOMY: f32 = 138.0;
+
+/// The width of the programs beside the faders.
+fn side(window: &Window) -> f32 {
+    if header::huge(window) { 460. } else { 330. }
+}
+
 /// How the console fits the window.
 #[derive(Clone, Copy)]
 struct Fit {
     fader: f32,
-    /// No room for words on the keys, or for numbers beside the faders.
+    /// No room for words on the keys, for a picture beside the names or for numbers beside the faders.
     tight: bool,
+    /// The width of the mix's own fader and what is beside it.
+    master: f32,
     /// Rows of four, with the mix's own fader under them.
     small: bool,
 }
@@ -135,7 +147,7 @@ struct Fit {
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let on = app.mixer.enabled;
     if !on {
-        return page::stack().gap(px(16.)).child(head(app, cx)).child(off(cx));
+        return page::stack().gap(px(16.)).child(head(app, false, cx)).child(off(cx));
     }
     let view = window.viewport_size();
     let (wide, high) = (f32::from(view.width), f32::from(view.height));
@@ -143,27 +155,33 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let small = width == Width::Small;
     // The pads belong to the same show, and a high window has the room for them.
     let with_pads = high > 1300. && !small;
+    let master = if small { 0. } else if wide < 1450. { 220. } else { 280. };
+    let beside = if width == Width::Large { 16. + side(window) } else { 0. };
+    let each = (wide - RAIL - beside - master) / app.mixer.channels.len().max(1) as f32 - 8.;
     let fader = match (width, with_pads) {
         (Width::Small, _) => 150.,
         (Width::Large, false) => (high - AROUND_ALONE).clamp(150., 570.),
         (_, false) => (high - AROUND).clamp(150., 470.),
-        _ => ((high - AROUND) * 0.55).clamp(150., 600.),
+        (Width::Large, _) => ((high - AROUND) * 0.55).clamp(150., 600.),
+        // Here the programs stand under the faders too.
+        _ => ((high - AROUND) * 0.4).clamp(150., 600.),
     };
     let longer = if app.active_mix == Mix::Stream { LINK_LINE } else { 0. };
-    let fit = Fit { fader: fader + longer, tight: wide < 1450., small };
+    let fit = Fit { fader: fader + longer, tight: small || each < ROOMY, master, small };
     let pads = with_pads.then(|| {
-        let each = ((high - AROUND - fader) / 2.0).clamp(110., 240.);
+        let titles = if width == Width::Large { 0. } else { 22. };
+        let each = ((high - AROUND - fader) / 2.0 - titles).clamp(110., 300.);
         panel().child(title("Pads", 22.)).child(pads_view::grid(app, each, false, cx))
     });
     let console = div().flex().flex_col().gap(px(10.)).child(destinations(app, cx)).child(console(app, fit, cx));
     let programs = programs(app, cx);
     match width {
-        Width::Small => page::stack().child(head(app, cx)).child(console).child(programs),
+        Width::Small => page::stack().child(head(app, true, cx)).child(console).child(programs),
         Width::Middle => div().flex().flex_col().gap(px(16.)).size_full().child(
             page::column("mixer-page", None)
                 .flex_1()
                 .min_h_0()
-                .child(head(app, cx).flex_none())
+                .child(head(app, false, cx).flex_none())
                 .child(console.flex_none())
                 .child(match pads {
                     Some(pads) => {
@@ -173,17 +191,17 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                     None => filled(programs),
                 }),
         ),
-        Width::Large => div().flex().flex_col().gap(px(16.)).size_full().child(head(app, cx).flex_none()).child(
+        Width::Large => div().flex().flex_col().gap(px(16.)).size_full().child(head(app, false, cx).flex_none()).child(
             page::columns()
                 .size_auto()
                 .flex_1()
                 .child(page::column("mixer-page", None).child(console.flex_none()).children(pads.map(filled)))
-                .child(page::column("mixer-programs", Some(if header::huge(window) { 460. } else { 330. })).child(programs.flex_none()).child(filled(last_minute(app)))),
+                .child(page::column("mixer-programs", Some(side(window))).child(programs.flex_none()).child(filled(last_minute(app)))),
         ),
     }
 }
 
-fn head(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+fn head(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     let on = app.mixer.enabled;
     div()
         .flex()
@@ -193,6 +211,7 @@ fn head(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         .gap_y(px(8.))
         .child(title("Mixer", 26.))
         .child(note("A different blend of your mic, programs and pads for every place the sound goes.").max_w_full().flex_1().min_w(px(200.)))
+        .when(on && !small, |s| s.children(add_channel(app, "Add a channel", cx)))
         .when(on, |s| s.child(options(app, cx)))
         .child(toggle("mixer-power", if on { "Mixer on" } else { "Mixer off" }, on, on_rack(theme::live()), cx, |app, cx| {
             app.edit_mixer(cx, |m| m.enabled = !m.enabled)
@@ -325,7 +344,9 @@ fn console(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Div {
     for index in 0..app.mixer.channels.len() {
         row = row.child(strip(app, index, fit, cx));
     }
-    row = row.children(add_channel(app, fit, cx));
+    if fit.small {
+        row = row.children(add_channel(app, "Add", cx).map(add_box));
+    }
     div().flex().map(|s| if fit.small { s.flex_col() } else { s.items_stretch() }).gap_2().child(row).child(master(app, fit, cx))
 }
 
@@ -381,7 +402,7 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
         .rounded_t_lg()
         .bg(if included && !muted { colour } else { theme::faded(colour) })
         .text_color(theme::ink())
-        .child(icon(glyph, 18., theme::ink()))
+        .when(!fit.tight, |s| s.child(icon(glyph, 18., theme::ink())))
         .child(title(name.clone(), 20.).flex_1().min_w_0().truncate())
         .when(removable, |s| {
             let source = source.clone();
@@ -513,7 +534,7 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
         .flex()
         .flex_col()
         // The last line of many channels does not stretch one over the whole width.
-        .map(|s| if fit.small { s.min_w_0() } else { s.min_w(px(if fit.tight { 112. } else { 138. })).max_w(px(300.)) })
+        .map(|s| if fit.small { s.min_w_0() } else { s.min_w(px(if fit.tight { 104. } else { ROOMY })).max_w(px(330.)) })
         .rounded_lg()
         .bg(theme::panel())
         .child(head)
@@ -640,7 +661,7 @@ fn master(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Div {
     let level = enabled.then_some(output.level);
     div()
         .flex_none()
-        .map(|s| if fit.small { s.w_full() } else { s.w(px(if fit.tight { 220. } else { 280. })) })
+        .map(|s| if fit.small { s.w_full() } else { s.w(px(fit.master)) })
         .flex()
         .flex_col()
         .rounded_lg()
@@ -728,7 +749,8 @@ fn hears(app: &MicApp, mix: Mix, cx: &mut Context<MicApp>) -> Div {
         }))
 }
 
-fn add_channel(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Option<Div> {
+/// What can still have a fader: another mic, the pads, or a kind of program.
+fn add_channel(app: &MicApp, label: &'static str, cx: &mut Context<MicApp>) -> Option<Div> {
     let mics = app.mixer.channels.iter().filter(|c| c.source.is_mic()).count();
     let mut found: Vec<(Source, SharedString)> = Virtual::ALL
         .into_iter()
@@ -750,27 +772,45 @@ fn add_channel(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Option<Div> 
     }
     let items = found.iter().map(|(_, label)| (label.clone(), false)).collect();
     let sources: Vec<Source> = found.into_iter().map(|(source, _)| source).collect();
-    Some(
-        div()
-            .flex_none()
-            .map(|s| if fit.small { s.min_w_0() } else { s.w(px(112.)) })
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_dashed()
-            .border_color(theme::line())
-            .child(icon("plus", 26., theme::dim()))
-            .child(note("Another mic, or a fader for a kind of program.").text_center().text_size(px(13.)))
-            .child(menu(app, "add-channel", "Add", items, cx, move |app, i, cx| {
-                let source = sources[i].clone();
-                app.edit_mixer(cx, |m| m.channels.push(Channel::new(source)));
-            })),
-    )
+    Some(menu(app, "add-channel", label, items, cx, move |app, i, cx| {
+        let source = sources[i].clone();
+        app.edit_mixer(cx, |m| m.channels.push(Channel::new(source)));
+    }))
+}
+
+/// The free place at the end of the rows of a small window.
+fn add_box(menu: Div) -> Div {
+    div()
+        .flex_none()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_dashed()
+        .border_color(theme::line())
+        .child(icon("plus", 26., theme::dim()))
+        .child(note("Another mic, or a fader for a kind of program.").text_center().text_size(px(13.)))
+        .child(menu)
+}
+
+/// A minute of half seconds, the newest on the right.
+pub(crate) fn wave(levels: Vec<f32>, colour: Hsla) -> Canvas<()> {
+    canvas(|_, _, _| (), move |area, (), window, _| {
+        let pitch = area.size.width / HALVES as f32;
+        let wide = (pitch - px(if pitch > px(3.) { 1.5 } else { 0.6 })).max(px(1.));
+        for i in 0..HALVES {
+            let db = levels.iter().rev().nth(i).copied().unwrap_or(SILENT);
+            let tall = (area.size.height * 0.92 * ((db + 60.0) / 60.0).clamp(0.0, 1.0)).max(px(1.));
+            let from = point(area.right() - pitch * (i + 1) as f32, area.center().y - tall / 2.0);
+            let old = 1.0 - 0.55 * i as f32 / HALVES as f32;
+            window.paint_quad(fill(Bounds::new(from, size(wide, tall)), colour.opacity(colour.a * old)).corner_radii(px(1.)));
+        }
+    })
 }
 
 /// Every channel over the last minute, to see who was too loud and who could not be heard.
@@ -784,23 +824,12 @@ fn last_minute(app: &MicApp) -> Div {
             .debug_selector(move || format!("lane-{index}"))
             .relative()
             .flex_1()
-            .min_h(px(34.))
-            .max_h(px(110.))
+            .min_h(px(30.))
             .rounded_md()
             .bg(theme::well())
             .overflow_hidden()
             .child(
-                canvas(|_, _, _| (), move |area, (), window, _| {
-                    let pitch = area.size.width / HALVES as f32;
-                    let wide = (pitch - px(if pitch > px(3.) { 1.5 } else { 0.6 })).max(px(1.));
-                    for i in 0..HALVES {
-                        let db = levels.iter().rev().nth(i).copied().unwrap_or(SILENT);
-                        let tall = (area.size.height * 0.92 * ((db + 60.0) / 60.0).clamp(0.0, 1.0)).max(px(1.));
-                        let from = point(area.right() - pitch * (i + 1) as f32, area.center().y - tall / 2.0);
-                        let old = 1.0 - 0.55 * i as f32 / HALVES as f32;
-                        window.paint_quad(fill(Bounds::new(from, size(wide, tall)), colour.opacity(colour.a * old)).corner_radii(px(1.)));
-                    }
-                })
+                wave(levels, colour)
                 .absolute()
                 .size_full(),
             )

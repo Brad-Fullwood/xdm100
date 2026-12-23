@@ -34,30 +34,32 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let empty = words.last_words.trim().is_empty() && words.dictation == Dictation::Off && words.earlier.is_empty();
     match Width::of(window) {
         Width::Small => page::stack()
-            .child(dictate(app, true, cx))
+            .child(dictate(app, true, 56., cx))
             .child(sheet(app, empty, false, window, cx))
             .child(vocabulary(app, window, cx))
-            .child(commands())
+            .child(commands(false))
             .child(shortcut(app, cx)),
         width => {
             let below = sound_view::voice_below(window);
+            let high = f32::from(window.viewport_size().height);
+            // Before the first dictation there is little to read, so the voice gets the room.
+            let level = if empty && !below { (high - 770.).clamp(92., 260.) } else { 92. };
             let columns = page::columns()
                 .child(
                     page::column("dictate-main", None)
-                        .child(dictate(app, false, cx).flex_none())
+                        .child(dictate(app, false, level, cx).flex_none())
                         .child(filled(sheet(app, empty, true, window, cx))),
                 )
                 .child(
                     page::column("dictate-settings", Some(if width == Width::Large { 440. } else { 360. }))
                         .child(filled(vocabulary(app, window, cx)))
-                        .child(commands().flex_none())
+                        .child(commands(width == Width::Large && high >= 950.).flex_none())
                         .child(shortcut(app, cx).flex_none()),
                 );
             if !below {
                 return columns;
             }
             // The voice stands under both columns, larger while there is no text that needs the room.
-            let high = f32::from(window.viewport_size().height);
             let voice = if empty { (high * 0.42).max(420.) } else { 420. };
             div()
                 .flex()
@@ -160,7 +162,7 @@ fn what_for() -> Div {
 }
 
 /// Start and stop, what it hears, and where the words go.
-fn dictate(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
+fn dictate(app: &MicApp, small: bool, level: f32, cx: &mut Context<MicApp>) -> Div {
     let words = &app.state.words;
     let on = matches!(words.dictation, Dictation::Starting | Dictation::Listening);
     let types = app.state.words_settings.type_text;
@@ -263,7 +265,7 @@ fn dictate(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
                 )
                 .child(goes),
         )
-        .child(live(app, on, if small { 56. } else { 92. }))
+        .child(live(app, on, level))
         .map(|s| match &words.notice {
             _ if app.muted() => s.child(muted_warning("You are muted, so nothing you say is heard.", cx)),
             _ if !app.connected => s.child(warning("no-mic", "The mic is not connected.".into())),
@@ -560,19 +562,42 @@ fn example(roomy: bool, scale: f32) -> Div {
         )
 }
 
-fn commands() -> Div {
-    let say = |words: &'static str, does: &'static str| {
+/// What can be said for the shape of the text. `shown` draws what each does on a piece of paper.
+fn commands(shown: bool) -> Div {
+    let ink = |wide: f32| div().flex_none().h(px(5.)).w(gpui::relative(wide)).rounded_full().bg(theme::mix(theme::ink(), theme::cream(), 0.45));
+    let paper = |gap: f32| {
+        div()
+            .flex_none()
+            .w(px(150.))
+            .h(px(92.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(8.))
+            .px_4()
+            .rounded_md()
+            .bg(theme::cream())
+            .children([ink(1.), ink(0.62)])
+            .child(div().flex_none().h(px(gap)))
+            .children([ink(0.9), ink(0.4)])
+    };
+    let say = |words: &'static str, does: &'static str, gap: f32| {
+        let chip = div().flex_none().px_2().py(px(2.)).rounded_sm().bg(theme::well()).font_weight(FontWeight::SEMIBOLD).child(words);
+        if shown {
+            let named = div().flex().flex_col().items_start().gap_2().flex_1().min_w_0().child(chip).child(div().text_color(theme::dim()).child(does));
+            return div().flex().items_center().gap_3().child(named).child(paper(gap));
+        }
         div()
             .flex()
             .items_center()
             .gap_3()
-            .child(div().flex_none().w(px(128.)).px_2().py(px(2.)).rounded_sm().bg(theme::well()).font_weight(FontWeight::SEMIBOLD).child(words))
+            .child(chip.w(px(128.)))
             .child(div().flex_1().min_w_0().text_color(theme::dim()).child(does))
     };
     panel()
         .child(title("Say it while you dictate", 22.))
-        .child(say("new line", "Goes to the next line"))
-        .child(say("new paragraph", "Leaves an empty line"))
+        .child(say("new line", "Goes to the next line", 0.))
+        .child(say("new paragraph", "Leaves an empty line", 10.))
         .child(note("Full stops, commas and capitals come by themselves. It hears which of 25 languages you speak."))
 }
 
