@@ -12,7 +12,7 @@ use gpui::{
     App, Bounds, Context, Div, FontWeight, Hsla, Pixels, Role, SharedString, Stateful, Toggled, Window, canvas, div, fill, point,
     prelude::*, px, relative, size,
 };
-use xdm100_core::ipc::Request;
+use xdm100_core::{ipc::Request, protocol::Firmware};
 
 /// Under this width the rail has no words and the strip leaves out what is only nice to have.
 const NARROW: f32 = 1100.0;
@@ -38,7 +38,12 @@ pub fn narrow(window: &Window) -> bool {
 
 /// On a wide monitor the strip has room for more than the meter.
 fn roomy(window: &Window) -> bool {
-    f32::from(window.viewport_size().width) >= 2000.0
+    f32::from(window.viewport_size().width) >= 1500.0
+}
+
+/// And for the last minute beside the level now.
+fn minutes(window: &Window) -> bool {
+    f32::from(window.viewport_size().width) >= 1800.0
 }
 
 pub fn rail_width(window: &Window) -> f32 {
@@ -112,6 +117,54 @@ fn bar(app: &MicApp, live: bool, tall: f32) -> Div {
     )
 }
 
+/// What is plugged in, without a tooltip to look for. A click opens the page about it.
+fn device(app: &MicApp, cx: &mut Context<MicApp>) -> Stateful<Div> {
+    let there = app.connected && app.state.mic.is_some();
+    let old = app.firmware().is_some_and(|f| f < Firmware::CURRENT);
+    let (lit, words) = match app.firmware() {
+        _ if !there => (theme::amber(), "Not plugged in".to_owned()),
+        Some(f) if old => (theme::amber(), format!("USB, update {f}")),
+        _ => (theme::live(), "USB, 48 kHz".into()),
+    };
+    div()
+        .id("device")
+        .debug_selector(|| "device".into())
+        .role(Role::Button)
+        .aria_label("The mic that is plugged in")
+        .tab_index(0)
+        .flex_none()
+        .w(px(104.))
+        .cursor_pointer()
+        .rounded_md()
+        .focus_visible(|s| s.border_2().border_color(theme::text()))
+        .tooltip(tip(app.firmware().map_or("Open Settings".into(), |f| format!("Firmware {f}. Open Settings"))))
+        .on_click(cx.listener(|app, _, _, cx| app.open_page(Page::Firmware, cx)))
+        .child(title("XDM-100", 18.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(12.5))
+                .line_height(px(15.))
+                .whitespace_nowrap()
+                .text_color(if app.muted() { theme::text() } else { theme::dim() })
+                .child(div().size(px(7.)).rounded_full().bg(lit))
+                .child(words),
+        )
+}
+
+/// The two ends of the green part, for a meter without room for more.
+fn ends(area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    const POINTS: f32 = 10.5;
+    for db in GOOD {
+        let words = SharedString::from(format!("{db:.0}"));
+        let long = text_width(&words, POINTS, window);
+        let at = f32::from(area.left()) + f32::from(area.size.width) * along(db) - long / 2.0;
+        paint_text(words, POINTS, theme::dim(), [at, f32::from(area.top()) - 2.0], window, cx);
+    }
+}
+
 /// The meter with its scale.
 fn meter(app: &MicApp, live: bool, muted: bool, lost: bool) -> Stateful<Div> {
     div()
@@ -120,9 +173,7 @@ fn meter(app: &MicApp, live: bool, muted: bool, lost: bool) -> Stateful<Div> {
         .role(Role::Meter)
         .aria_label("Your level")
         .relative()
-        // It takes the free width before anything else does, up to where a longer one shows no more.
-        .w(px(820.))
-        .flex_shrink_1()
+        .flex_1()
         .min_w(px(160.))
         .h(px(46.))
         .px(px(12.))
@@ -173,7 +224,7 @@ fn scale(area: Bounds<Pixels>, live: bool, window: &mut Window, cx: &mut App) {
 }
 
 /// How loud the last minute was, for a glance at whether you are too quiet or too loud in this call.
-fn minute(app: &MicApp, there: bool) -> Stateful<Div> {
+fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
     let levels = app.history.borrow().minute();
     let words = |text: &'static str| div().text_size(px(11.5)).line_height(px(14.)).text_color(theme::dim()).child(text);
     div()
@@ -181,8 +232,8 @@ fn minute(app: &MicApp, there: bool) -> Stateful<Div> {
         .debug_selector(|| "minute".into())
         .role(Role::Image)
         .aria_label("Your level over the last minute")
-        .flex_1()
-        .min_w_0()
+        .flex_none()
+        .w(px(wide))
         .h(px(46.))
         .px(px(12.))
         .pt(px(5.))
@@ -194,7 +245,7 @@ fn minute(app: &MicApp, there: bool) -> Stateful<Div> {
                 s.child(
                     canvas(|_, _, _| (), move |area, (), window, _| {
                         let pitch = area.size.width / history::HALVES as f32;
-                        let wide = (pitch - px(2.)).max(px(1.));
+                        let wide = (pitch - px(if pitch > px(4.) { 2. } else { 0.8 })).max(px(1.));
                         for (i, db) in levels.iter().rev().enumerate() {
                             let colour = match *db {
                                 db if db > -1.0 => theme::red(),
@@ -212,7 +263,7 @@ fn minute(app: &MicApp, there: bool) -> Stateful<Div> {
                 )
             }),
         )
-        .child(div().flex().justify_between().mt(px(3.)).child(words("The last minute")).child(words("30 seconds ago")).child(words("Now")))
+        .child(div().flex().justify_between().mt(px(3.)).child(words("Your level, a minute ago")).when(wide > 400.0, |s| s.child(words("30 seconds ago"))).child(words("Now")))
 }
 
 /// Its page, picture and name, and whether it is open. What goes on there now stands in the strip.
@@ -324,14 +375,14 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .child(state(app, there, small, cx))
         .when(!small, |s| {
             // Everything keeps its place when the mic is muted.
-            // The meter takes what is left, until there is room for the last minute beside it.
-            let minutes = huge(window);
-            s.child(meter(app, live, muted, lost).when(!minutes, |s| s.flex_1()))
+            // The meter takes what is left.
+            s.when(roomy(window), |s| s.child(device(app, cx)))
+                .child(meter(app, live, muted, lost))
                 .child(level(app, live))
-                .when(minutes, |s| s.child(minute(app, there)))
+                .when(minutes(window), |s| s.child(minute(app, there, if huge(window) { 620. } else { 262. })))
         })
         .children(effects(app, small, cx))
-        .child(who(app, small, roomy(window), cx))
+        .child(who(app, small, if huge(window) { 300. } else if roomy(window) { 150. } else { 0. }, cx))
         .child(sound(app, small, cx))
         .child(record(app, small, cx))
 }
@@ -361,10 +412,7 @@ fn state(app: &MicApp, there: bool, small: bool, cx: &mut Context<MicApp>) -> St
                 .cursor_pointer()
                 .hover(|s| s.border_color(theme::text()))
                 .focus_visible(|s| s.border_2().border_color(theme::text()))
-                .tooltip(tip(format!(
-                    "Mutes the mic itself, so every app goes silent. Ctrl+M does the same.{}",
-                    app.firmware().map(|f| format!(" XDM-100 on USB, 48 kHz, firmware {f}.")).unwrap_or_default(),
-                )))
+                .tooltip(tip(if muted { "Every app hears you again. Ctrl+M" } else { "Mutes the mic for every app. Ctrl+M" }))
                 .on_click(cx.listener(move |app, _, _, _| app.send(Request::Mute(!muted))))
         })
         .child(if muted {
@@ -394,7 +442,8 @@ fn state(app: &MicApp, there: bool, small: bool, cx: &mut Context<MicApp>) -> St
                     .p(px(3.))
                     .rounded_sm()
                     .bg(theme::well())
-                    .child(bar(app, true, 12.)),
+                    .child(bar(app, true, 12.))
+                    .child(div().h(px(11.)).child(canvas(|_, _, _| (), |area, (), window, cx| ends(area, window, cx)).size_full())),
             )
             .child(div().flex_none().w(px(40.)).text_size(px(13.5)).child(peak(app).0))
         })
@@ -442,7 +491,8 @@ fn effects(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<Statef
 }
 
 /// The call going on, or the programs that listen.
-fn who(app: &MicApp, small: bool, roomy: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+/// `share` is how wide the talking of each side is drawn, 0 without the room for it.
+fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let names = app.hearing();
     let call = app.call.as_ref();
     let (muted, there) = (app.muted(), app.state.mic.is_some());
@@ -522,10 +572,10 @@ fn who(app: &MicApp, small: bool, roomy: bool, cx: &mut Context<MicApp>) -> Stat
             )
         })
         // How the talking is divided so far, where there is room for it.
-        .children(call.filter(|_| roomy).and_then(|c| c.talk.your_share()).map(|yours| {
+        .children(call.filter(|_| share > 0.0).and_then(|c| c.talk.your_share()).map(|yours| {
             let part = |width: f64, colour: Hsla| div().h_full().w(relative(width as f32)).bg(colour);
             div()
-                .w(px(170.))
+                .w(px(share))
                 .ml_2()
                 .child(
                     div()
@@ -586,10 +636,10 @@ fn sound(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
                     .line_height(px(14.))
                     .text_color(if app.muted() { theme::text() } else { theme::dim() })
                     .when(changed, |s| s.text_color(theme::amber()))
-                    .child(if changed { "Sound, changed" } else { "Sound in use" }),
+                    .child(if changed { "Not saved yet" } else { "Sound in use" }),
             )
         })
-        .child(menu_and(app, "sound-menu", if small && changed { format!("{name} *") } else { name.clone() }, items, more, cx, move |app, i, window, cx| {
+        .child(menu_and(app, "sound-menu", if changed { format!("{name} *") } else { name.clone() }, items, more, cx, move |app, i, window, cx| {
             if let Some(picked) = names.get(i) {
                 return app.use_sound(picked, cx);
             }
@@ -607,7 +657,8 @@ fn sound(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
 
 fn record(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let recorder = &app.state.recorder;
-    let there = app.state.mic.is_some();
+    // Without the mixer's other channels there is only the mic to record.
+    let there = app.state.mic.is_some() && (!app.muted() || app.mixer.enabled);
     // As wide while it records, so that nothing beside it moves.
     let wide = if small { 74. } else { 122. };
     if recorder.recording {
@@ -626,6 +677,8 @@ fn record(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> 
         .child(if small { "Rec" } else { "Record" })
         .tooltip(tip(if there {
             "Records you, and anything else in the Recording mix. Find it in the Library."
+        } else if app.muted() {
+            "You are muted, so this records silence until you unmute."
         } else {
             "The mic is not plugged in, so this records only what else is in the Recording mix."
         }))

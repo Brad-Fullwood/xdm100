@@ -7,6 +7,7 @@ mod compare_view;
 mod controls;
 mod dictation_view;
 mod editors;
+mod effect_view;
 mod firmware_view;
 mod header;
 mod hero;

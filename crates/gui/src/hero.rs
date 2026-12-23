@@ -93,7 +93,8 @@ pub fn mic_check(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<
         None => "It plays a second after you stop.",
         Some(l) if l < -45 => "Very quiet, so turn up the gain.",
         Some(l) if l < -32 => "A little quiet.",
-        Some(l) if l < -14 => "A good level.",
+        Some(l) if l < -14 && app.gain.is_some_and(|db| db > xdm100_core::gain::MAX_DB - 0.5) => "Loud enough, with no gain left.",
+        Some(l) if l < -14 => "Loud enough.",
         Some(_) => "Loud, so turn down the gain.",
     };
     let hearing = app.hearing();
@@ -133,11 +134,10 @@ pub fn mic_check(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<
             waveform(levels, None, colour.opacity(if talking { 1.0 } else { 0.5 }), vec![], vec![]).into_any_element()
         });
     // One choice of what is played, so that nothing else has to be compared while it runs.
-    let other = app.against.clone().filter(|name| app.saved(name).is_some()).unwrap_or_else(|| "Plain mic".into());
     let ways = [
         (Heard::Yours, "Your sound".into()),
         (Heard::Call, if small { "As a call" } else { "As a call sends it" }.into()),
-        (Heard::Other, other.into()),
+        (Heard::Other, "Plain mic".into()),
     ];
     let way = match (app.kept.is_some(), check.as_call) {
         (true, _) => Heard::Other,

@@ -53,6 +53,8 @@ pub struct Heard {
     pub room: f32,
     /// The part of the words that is cut away, from 0 to 1.
     pub lost: f32,
+    /// Where that is, each from and to as parts of the take from 0 to 1.
+    pub cuts: Vec<[f32; 2]>,
     /// The loudest point of each slice, from 0 at [`BOTTOM`] to 255 at 0 dB.
     pub shape: Vec<u8>,
 }

@@ -248,7 +248,6 @@ pub struct MicApp {
     /// The user's sound, while the plain mic is heard in its place.
     pub(crate) kept: Option<Whole>,
     /// The saved sound to compare with. None is the plain mic.
-    pub(crate) against: Option<String>,
     /// How far the mic check has played, from 0 to 1.
     pub(crate) check_played: Option<f32>,
     /// The saved sound that was used last.
@@ -318,6 +317,13 @@ pub struct MicApp {
     pub(crate) compare_played: Option<f32>,
     /// The sound from before the set-up, to compare the new one with.
     pub(crate) before_tune: Option<Whole>,
+    /// The mic check plays only the chosen point of the equaliser, and what the service was told of it.
+    pub(crate) solo: bool,
+    /// The mic check was asked for and has not started.
+    pub(crate) solo_waits: bool,
+    soloed: Option<[f64; 2]>,
+    /// The picture of the equaliser shows 12 dB up and down, where 6 is enough for most voices.
+    pub(crate) eq_far: bool,
     active_input: Option<InputField>,
     pub(crate) typed: Option<Typed>,
     /// The whole text of that field is marked, and the next key replaces it.
@@ -393,7 +399,6 @@ impl MicApp {
             redo: Vec::new(),
             changed_at: None,
             kept: None,
-            against: None,
             check_played: None,
             base: None,
             frame: None,
@@ -447,6 +452,10 @@ impl MicApp {
             naming: None,
             renaming_sound: None,
             before_tune: None,
+            solo: false,
+            solo_waits: false,
+            soloed: None,
+            eq_far: false,
             comparing: None,
             compare_played: None,
             active_input: None,
@@ -498,7 +507,7 @@ impl MicApp {
     }
 
     pub fn receive(&mut self, update: Update, cx: &mut Context<Self>) {
-        let readings = matches!(update, Update::Service(Event::Meters(_)));
+        let readings = matches!(update, Update::Meters(..));
         match update {
             Update::Connected(on) => {
                 self.connected = on;
@@ -529,13 +538,21 @@ impl MicApp {
                 if !recent(self.calls_edited) {
                     self.calls = state.calls.clone();
                 }
+                let done = |tune: &Option<Tune>| matches!(tune, Some(Tune::Done(_)));
+                let ready = done(&state.tune) && !done(&self.state.tune);
                 self.state = state;
                 self.find_base();
+                // Whoever is in a call keeps hearing the old sound until the new one is wanted.
+                if ready && !self.hearing().is_empty() {
+                    self.hear_before(true, cx);
+                }
                 self.follow_compare(cx);
                 self.hear_position(cx);
             }
-            Update::Service(Event::Meters(meters)) => {
-                self.history.borrow_mut().hear(&meters);
+            // The reader of the socket gives these their time.
+            Update::Service(Event::Meters(_)) => {}
+            Update::Meters(meters, at) => {
+                self.history.borrow_mut().hear(&meters, at);
                 self.output.update(meters.output);
                 for (peaks, read) in [
                     (&mut self.gate, meters.gate),
@@ -555,6 +572,7 @@ impl MicApp {
                 }
                 self.hear_taste(meters.taste);
                 self.check_played = meters.check;
+                self.follow_solo();
                 self.compare_played = meters.compare;
                 self.studio_meters = meters.studio;
                 update_all(&mut self.channel_meters, meters.channels);
@@ -651,11 +669,16 @@ impl MicApp {
         Whole { sound: self.settings.sound.clone(), studio: self.studio.clone() }
     }
 
+    /// The user's sound, also while everyone hears another one to compare.
+    pub(crate) fn in_use(&self) -> Whole {
+        self.kept.clone().unwrap_or_else(|| self.whole())
+    }
+
     /// Call before a change, so that it can be undone.
     fn remember(&mut self, cx: &Context<Self>) {
         // A drag is one change, however long it takes.
         if self.changed_at.is_none_or(|at| at.elapsed() > ONE_CHANGE && !cx.has_active_drag()) {
-            let now = self.kept.clone().unwrap_or_else(|| self.whole());
+            let now = self.in_use();
             if self.undo.last().is_none_or(|(last, _)| *last != now) {
                 self.undo.push((now, self.base.clone()));
             }
@@ -689,7 +712,7 @@ impl MicApp {
         {
             return Some(format!("back to the sound \"{name}\""));
         }
-        let now = self.kept.clone().unwrap_or_else(|| self.whole());
+        let now = self.in_use();
         Some(match now.differences(to).as_slice() {
             [] => "the last change".into(),
             [one] => one.clone(),
@@ -710,15 +733,11 @@ impl MicApp {
         match (plain, self.kept.take()) {
             (true, None) => {
                 let whole = self.whole();
-                let against = self.against.as_ref().and_then(|name| self.saved(name));
-                let other = against.unwrap_or_else(|| {
-                    let mut plain = whole.clone();
-                    plain.sound.enabled.clear();
-                    plain.studio.on = false;
-                    plain
-                });
+                let mut plain = whole.clone();
+                plain.sound.enabled.clear();
+                plain.studio.on = false;
                 self.kept = Some(whole);
-                self.put(other, cx);
+                self.put(plain, cx);
             }
             (false, Some(whole)) => self.put(whole, cx),
             (_, kept) => self.kept = kept,
@@ -735,13 +754,6 @@ impl MicApp {
             (false, Some(new), _) => self.put(new, cx),
             (_, kept, _) => self.kept = kept,
         }
-    }
-
-    /// Compare with a saved sound, or with the plain mic, and hear it at once.
-    pub(crate) fn compare_with(&mut self, name: Option<String>, cx: &mut Context<Self>) {
-        self.hear_plain(false, cx);
-        self.against = name;
-        self.hear_plain(true, cx);
     }
 
     /// The programs that hear the mic, each once, however many streams it opens.
@@ -795,10 +807,10 @@ impl MicApp {
         if let (Some(Tune::Quiet { .. } | Tune::Speak { .. }), Some(name)) = (&self.state.tune, &self.base) {
             return (name.clone(), false);
         }
-        let now = self.kept.clone().unwrap_or_else(|| self.whole());
+        let now = self.in_use();
         match self.base.as_ref().and_then(|name| Some((name, self.saved(name)?))) {
             Some((name, saved)) => (name.clone(), saved != now),
-            None => ("Not saved".into(), false),
+            None => (crate::compare_view::UNSAVED.into(), false),
         }
     }
 
@@ -818,7 +830,7 @@ impl MicApp {
 
     /// Save the sound as it is now under this name.
     pub(crate) fn save_sound(&mut self, name: String, cx: &mut Context<Self>) {
-        let now = self.kept.clone().unwrap_or_else(|| self.whole());
+        let now = self.in_use();
         self.presets.insert(name.clone(), Preset { sound: now.sound, studio: Some(now.studio) });
         self.base = Some(name);
         self.store_presets(cx);
@@ -844,6 +856,18 @@ impl MicApp {
             change(&mut s.eq.bands[band]);
             studio_view::switch(s, |s| s.eq.on = true);
         });
+    }
+
+    /// Tell the service which point of the equaliser the mic check plays by itself.
+    fn follow_solo(&mut self) {
+        let checking = self.state.check.is_some();
+        self.solo_waits &= !checking && self.solo;
+        self.solo &= (checking || self.solo_waits) && self.page == Page::Mic && self.step == crate::sound_view::Step::Equaliser;
+        let wanted = (self.solo && checking).then(|| studio_view::reach_of(&self.studio.eq.bands[self.band], self.band));
+        if wanted != self.soloed {
+            self.send(Request::Solo(wanted));
+            self.soloed = wanted;
+        }
     }
 
     /// The spectra cost some work, so the service sends them only to the pages that draw them.
@@ -1264,7 +1288,7 @@ impl MicApp {
         let Some(preset) = self.presets.remove(&from) else { return };
         self.presets.insert(to.clone(), preset);
         let bases = self.undo.iter_mut().chain(&mut self.redo).map(|(_, base)| base);
-        for name in bases.chain([&mut self.base, &mut self.against]) {
+        for name in bases.chain([&mut self.base]) {
             if name.as_ref() == Some(&from) {
                 *name = Some(to.clone());
             }

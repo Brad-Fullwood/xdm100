@@ -62,6 +62,8 @@ pub enum Request {
     MicCheckReplay,
     /// Play the mic check as a call sends it: through Opus at 32 kbit/s.
     MicCheckAsCall(bool),
+    /// Play only this part of the mic check, from one pitch to another in Hz.
+    Solo(Option<[f64; 2]>),
     /// Look at the voice in a recording. Answered with an [`Event::Study`].
     Study(StudyRequest),
     /// Play the part of the last study over and over, change how, or stop. It ends by itself when no

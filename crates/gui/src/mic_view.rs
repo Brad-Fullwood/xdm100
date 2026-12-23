@@ -37,11 +37,6 @@ pub fn which_mic(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
 }
 
 pub fn input(app: &MicApp, xdm: bool, small: bool, low: bool, cx: &mut Context<MicApp>) -> Div {
-    let high_pass = [
-        (HighPass::Off, "Off".into()),
-        (HighPass::Low, "75 Hz".into()),
-        (HighPass::High, "150 Hz".into()),
-    ];
     let trim = app
         .mixer
         .channels
@@ -53,11 +48,11 @@ pub fn input(app: &MicApp, xdm: bool, small: bool, low: bool, cx: &mut Context<M
         None => (Control::Gain, None),
     };
     let setting_up = crate::sound_view::setting_up(app);
-    let (words, colour) = match &app.assist {
-        _ if setting_up => ("The set-up is listening".to_owned(), theme::live()),
-        Assist::Listening => ("Talk now, as you do on calls".to_owned(), theme::live()),
-        Assist::Done(result) if !xdm || app.output.held < crate::history::FLOOR => (result.clone(), theme::live()),
-        _ if !xdm => ("How loud this mic is in the mixer".to_owned(), theme::ink()),
+    let (words, advice, colour) = match &app.assist {
+        _ if setting_up => ("The set-up is listening".to_owned(), "", theme::live()),
+        Assist::Listening => ("Talk now, as you do on calls".to_owned(), "", theme::live()),
+        Assist::Done(result) if !xdm || app.output.held < crate::history::FLOOR => (result.clone(), "", theme::live()),
+        _ if !xdm => ("How loud this mic is in the mixer".to_owned(), "", theme::ink()),
         _ => verdict(app),
     };
     let able = match (&app.assist, app.gain) {
@@ -81,7 +76,13 @@ pub fn input(app: &MicApp, xdm: bool, small: bool, low: bool, cx: &mut Context<M
         .flex_1()
         .min_w_0()
         .child(lamp(true, colour, 13.))
-        .child(about(words).flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD));
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(about(words).font_weight(FontWeight::SEMIBOLD))
+                .when(!advice.is_empty(), |s| s.child(about(advice).text_size(px(13.)).line_height(px(16.)))),
+        );
     let rumble = div()
         .flex()
         .flex_none()
@@ -95,23 +96,21 @@ pub fn input(app: &MicApp, xdm: bool, small: bool, low: bool, cx: &mut Context<M
                 .tooltip(tip("Removes the low rumble of desks, fans and traffic below this pitch. Voices start above it."))
                 .child("Cut rumble"),
         )
-        .child(choices("high-pass", high_pass, &app.sound().high_pass, theme::cream(), cx, |app, to, cx| {
-            app.edit_sound(cx, |s| s.high_pass = to)
-        }));
+        .child(rumble_choice(app, cx));
+    let plate = plate(theme::cream()).px(px(18.)).py(px(if small { 10. } else { 14. })).gap(px(if small { 6. } else { 10. }));
+    if small {
+        // One row, so that the open step follows at once. The rumble has a card of its own.
+        let row = div().flex().items_center().gap_4().child(dial(gain.0, gain.1, 58., on_plate(), cx)).child(judged);
+        return plate.child(if xdm { row.child(able) } else { row.child(rumble) });
+    }
     let head = div()
         .flex()
         .flex_none()
         .items_center()
         .justify_between()
         .gap_2()
-        .child(title("The mic", if small { 21. } else { 23. }))
+        .child(title("The mic", 23.))
         .when(xdm, |s| s.child(able));
-    let plate = plate(theme::cream()).px(px(18.)).py(px(if small { 10. } else { 14. })).gap(px(if small { 6. } else { 10. }));
-    if small {
-        // Its gain is with the dials of the open step, which come first in a small window.
-        let gain = (!xdm).then(|| dial(gain.0, gain.1, 58., on_plate(), cx));
-        return plate.child(head).child(div().flex().items_center().gap_3().children(gain).child(judged)).child(rumble);
-    }
     let heard = div().relative().flex_1().min_h(px(0.)).rounded_sm().overflow_hidden().bg(theme::well()).child(level_story(app));
     plate
         .child(head)
@@ -128,11 +127,37 @@ pub fn input(app: &MicApp, xdm: bool, small: bool, low: bool, cx: &mut Context<M
         .child(rumble)
 }
 
+fn rumble_choice(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let high_pass = [
+        (HighPass::Off, "Off".into()),
+        (HighPass::Low, "75 Hz".into()),
+        (HighPass::High, "150 Hz".into()),
+    ];
+    choices("high-pass", high_pass, &app.sound().high_pass, theme::cream(), cx, |app, to, cx| {
+        app.edit_sound(cx, |s| s.high_pass = to)
+    })
+}
+
+/// The same with a name of its own, for a small window.
+pub fn rumble_card(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    plate(theme::cream())
+        .px(px(18.))
+        .py(px(8.))
+        .gap(px(6.))
+        .child(div().child(title("Cut rumble", 21.)).child(about("Desks, fans and traffic, under your voice.")))
+        .child(rumble_choice(app, cx))
+}
+
 /// The last seconds of the mic, with the part where loud words belong. It shows what a turn of the gain did.
 fn level_story(app: &MicApp) -> Div {
     let past = app.history.clone();
     let there = app.state.mic.is_some();
-    let view = history::View { levels: |r| [r.input; 2], colour: theme::live(), on: true };
+    let [low_db, high_db] = crate::header::GOOD;
+    let zones = [
+        ([history::FLOOR, low_db], theme::text().opacity(0.62)),
+        ([low_db, high_db], theme::live()),
+        ([high_db, 0.0], theme::red()),
+    ];
     let words = |text: String| div().absolute().text_size(px(12.)).line_height(px(14.)).child(text);
     let [low, high] = crate::header::GOOD.map(history::level_height);
     div()
@@ -149,7 +174,7 @@ fn level_story(app: &MicApp) -> Div {
         )
         .when(there, |s| {
             s.child(
-                gpui::canvas(|_, _, _| (), move |area, (), window, _| history::paint(area, &past.borrow(), &view, window))
+                gpui::canvas(|_, _, _| (), move |area, (), window, _| history::paint_zones(area, &past.borrow(), zones, window))
                     .absolute()
                     .inset_0(),
             )
@@ -168,26 +193,26 @@ fn on_paint(button: gpui::Stateful<Div>) -> gpui::Stateful<Div> {
 }
 
 /// Whether the level is right, in words, from what was said in the last seconds.
-pub fn verdict(app: &MicApp) -> (String, Hsla) {
+fn verdict(app: &MicApp) -> (String, &'static str, Hsla) {
     if app.state.mic.is_none() {
-        return ("The mic is not plugged in".into(), theme::amber());
+        return ("Not plugged in".into(), "", theme::amber());
     }
-    if app.state.mic.as_ref().is_some_and(|m| m.muted) {
-        return ("Muted".into(), theme::red());
+    if app.muted() {
+        return ("Muted".into(), "", theme::red());
     }
-    let (words, colour) = match app.history.borrow().loudness(6.0) {
-        None => ("Say something to check your level", theme::amber()),
-        Some([loudest, _]) if loudest > -1.0 => ("Too loud: it distorts. Turn the gain down", theme::red()),
-        Some([loudest, _]) if loudest > -4.0 => ("Close to the limit. A little less gain is safer", theme::amber()),
-        Some([_, most]) if most < -36.0 => ("Very quiet. Come closer, or turn the gain up", theme::red()),
-        Some([_, most]) if most < -28.0 => ("A little quiet. A hand's width from the mic is best", theme::amber()),
-        // The set-up says the same of it.
+    let (words, advice, colour) = match app.history.borrow().loudness(6.0) {
+        None => ("Say something", "to check your level.", theme::amber()),
+        Some([loudest, _]) if loudest > -1.0 => ("Too loud", "It distorts. Turn the gain down.", theme::red()),
+        Some([loudest, _]) if loudest > -4.0 => ("Nearly too loud", "A little less gain is safer.", theme::amber()),
+        Some([_, most]) if most < -36.0 => ("Very quiet", "Come closer, or turn the gain up.", theme::red()),
+        Some([_, most]) if most < -28.0 => ("A little quiet", "A hand's width from the mic is best.", theme::amber()),
+        // The set-up and the mic check say the same of it.
         Some(_) if app.gain.is_some_and(|db| db > xdm100_core::gain::MAX_DB - 0.5) => {
-            ("Loud enough, with no gain left. Come a little closer", theme::amber())
+            ("Loud enough", "No gain is left, so stay this close.", theme::live())
         }
-        Some(_) => ("A good level", theme::live()),
+        Some(_) => ("Loud enough", "", theme::live()),
     };
-    (words.into(), colour)
+    (words.into(), advice, colour)
 }
 
 pub fn headphones(app: &MicApp, low: bool, cx: &mut Context<MicApp>) -> Div {
@@ -265,7 +290,8 @@ pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context
             _ => (Shape::Box(62.), 2),
         };
         let line = lines && huge;
-        pedal_box(&app.mixer.voice, if line { Shape::Tall } else { shape }, pedal, cx).min_w_0().col_span(columns)
+        let picture = f32::from(window.viewport_size().height) > 1560.0;
+        pedal_box(&app.mixer.voice, if line { Shape::Tall { picture } } else { shape }, pedal, cx).min_w_0().col_span(columns)
     });
     let there = app.state.mic.is_some() && !app.muted() && app.state.check.is_none();
     let head = div()
@@ -300,6 +326,7 @@ pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context
         .map(|s| {
             let grid = div().grid().gap(gap).grid_cols(match (lines, wide) {
                 _ if compact => 2,
+                _ if huge => 3,
                 (true, true) => 2,
                 (true, false) => 1,
                 (false, true) => 12,
@@ -387,7 +414,7 @@ pub fn hearers(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             _ => app.trail.borrow().now(),
         };
         let ids: Vec<u32> = streams.iter().map(|l| l.id).collect();
-        let ways = [("Your voice", Hears::Xdm100), ("Call mix", Hears::Mix(Mix::Chat)), ("Stream mix", Hears::Mix(Mix::Stream))];
+        let ways = [("Your sound", Hears::Xdm100), ("Call mix", Hears::Mix(Mix::Chat)), ("Stream mix", Hears::Mix(Mix::Stream))];
         let shown = ways.iter().find(|(_, h)| *h == first.hears).map_or("Another mic", |(n, _)| n);
         let items = ways.iter().map(|(n, h)| ((*n).into(), *h == first.hears)).collect();
         let row = div()
@@ -468,20 +495,20 @@ enum Shape {
     Strip,
     /// All in one row.
     Line,
-    /// The same with large dials, over the height that there is.
-    Tall,
+    /// Large, with its dials under its words, and with height enough a picture of what it does.
+    Tall { picture: bool },
     /// Its name over its words and its dials, side by side.
     Compact,
 }
 
 fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>) -> Div {
-    let (of_pad, strip, line) = (shape == Shape::Pad, shape == Shape::Strip, matches!(shape, Shape::Line | Shape::Tall));
+    let (of_pad, strip, line) = (shape == Shape::Pad, shape == Shape::Strip, shape == Shape::Line);
     let size = match shape {
         Shape::Pad => 48.,
         Shape::Box(size) => size,
         Shape::Strip | Shape::Line => 40.,
         Shape::Compact => 36.,
-        Shape::Tall => 72.,
+        Shape::Tall { .. } => 88.,
     };
     let on = pedal.is_on(voice);
     let colour = paint_of(pedal);
@@ -509,7 +536,7 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
                     v.pitch = up.then_some(5.0);
                 })
             });
-            if strip || line || shape == Shape::Compact {
+            if strip || line || matches!(shape, Shape::Compact | Shape::Tall { .. }) {
                 Some(ways.into_any_element())
             } else {
                 dials = dials.child(ways.py_4());
@@ -549,19 +576,39 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
     });
     let colour = theme::mix(colour, theme::cream(), 0.22);
     let plate = plate(if on { colour } else { theme::faded(colour) });
+    if let Shape::Tall { picture } = shape {
+        let bare = pedal.params().is_empty();
+        return plate
+            .px(px(22.))
+            .py(px(16.))
+            .gap(px(10.))
+            .min_h(px(if bare { 120. } else { 236. }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(title(pedal.label(), 26.).flex_1().min_w_0())
+                    .children(kind)
+                    .child(switch),
+            )
+            .child(about(pedal.about()))
+            .when(picture, |s| s.child(crate::effect_view::picture(voice, pedal, colour, on)))
+            .when(!bare, |s| s.child(dials.flex_none().justify_start().gap(px(18.)).pt(px(8.))));
+    }
     if line {
         // Five dials leave room for a few words.
-        let words = about(if pedal == Pedal::Echo && shape == Shape::Line { "Repeats what you say." } else { pedal.about() });
+        let words = about(if pedal == Pedal::Echo { "Repeats what you say." } else { pedal.about() });
         // Without dials its choice stands where they are.
         let (kind, choice) = if pedal.params().is_empty() { (None, kind) } else { (kind, None) };
         return plate
             .flex_row()
             .items_center()
             .gap_3()
-            .map(|s| if shape == Shape::Tall { s.min_h(px(124.)).px(px(22.)).gap_5() } else { s.h(px(86.)).px(px(14.)) })
+            .h(px(86.))
+            .px(px(14.))
             .child(switch)
-            .child(div().flex_1().min_w_0().child(title(pedal.label(), if shape == Shape::Tall { 26. } else { 21. })).map(|s| match kind {
-                Some(kind) if shape == Shape::Tall => s.child(words).child(div().flex().pt(px(6.)).child(kind)),
+            .child(div().flex_1().min_w_0().child(title(pedal.label(), 21.)).map(|s| match kind {
                 Some(kind) => s.child(div().flex().pt(px(3.)).child(kind)),
                 None => s.child(words),
             }))

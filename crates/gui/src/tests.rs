@@ -538,7 +538,7 @@ fn with_compare(app: &Entity<MicApp>, cx: &mut VisualTestContext, compare: Compa
 }
 
 fn a_take(cuts: &str) -> CompareState {
-    let heard = |lost| Heard { lufs: -20.0, room: -60.0, lost, shape: vec![90; 240] };
+    let heard = |lost| Heard { lufs: -20.0, room: -60.0, lost, shape: vec![90; 240], ..Heard::default() };
     let ready = ["Not saved yet", "Clean", "RØDE factory", "No typing noise"].map(|name| (name.to_owned(), heard(if name == cuts { 0.2 } else { 0.0 })));
     CompareState { take: Some(Take { secs: 8.0, at: 1, heard: heard(0.0) }), ready: ready.into(), ..CompareState::default() }
 }
@@ -573,14 +573,19 @@ fn one_take_is_heard_through_every_sound(cx: &mut TestAppContext) {
     click(cx, "compare-wave");
     let asked = requests(&sent);
     assert!(asked.iter().any(|r| matches!(r, Request::SeekCompare(at) if (at - 4.0).abs() < 0.2)), "{asked:?}");
+    // Equally loud, until that is asked for.
+    assert!(wanted.equal);
     click(cx, "compare-equal");
-    assert!(last_comparing(&sent).unwrap().equal);
+    assert!(!last_comparing(&sent).unwrap().equal);
     click(cx, "compare-through-1");
     assert_eq!(last_comparing(&sent).unwrap().through, Through::Call);
     // Use one, and the list stays as it was.
     cx.simulate_keystrokes("3");
     click(cx, "use-compared");
     app.read_with(cx, |app, _| assert_eq!(app.sound_name(), ("RØDE factory".into(), false)));
+    click(cx, "use-2");
+    app.read_with(cx, |app, _| assert_eq!(app.sound_name(), ("Clean".into(), false)));
+    click(cx, "use-compared");
     assert!(on_screen(cx, "hear-3") && !on_screen(cx, "use-compared"));
     requests(&sent);
     cx.simulate_keystrokes("escape");
@@ -856,13 +861,42 @@ fn a_point_of_the_equaliser_follows_the_mouse(cx: &mut TestAppContext) {
     let studio = last_studio(&sent);
     assert!(studio.is_active() && studio.eq.on);
     let band = studio.eq.bands[3];
-    assert!((band.gain - 6.0).abs() < 0.2, "{} dB", band.gain);
+    // The picture shows 6 dB up and down.
+    assert!((band.gain - 3.0).abs() < 0.1, "{} dB", band.gain);
     // A tenth of the screen is a tenth of the way from 40 Hz to 16 kHz.
     assert!((band.freq / 3500.0 / 400f64.powf(0.1) - 1.0).abs() < 0.03, "{} Hz", band.freq);
     assert!((centre(cx, "band-3").y - to.y).abs() < px(2.));
     app.update(cx, |app, _| assert_eq!(app.band, 3));
     drag(cx, Control::BandGain(3), -100., Modifiers::default());
-    assert!((last_studio(&sent).eq.bands[3].gain + 6.0).abs() < 0.3);
+    assert!((last_studio(&sent).eq.bands[3].gain + 9.0).abs() < 0.3);
+    // A point further out than that shows all 12.
+    cx.run_until_parked();
+    assert!((centre(cx, "band-3").y - (plot.top() + plot.size.height * 0.875)).abs() < px(6.));
+}
+
+#[gpui::test]
+fn one_point_of_the_equaliser_is_heard_alone(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    show(&app, cx, Step::Equaliser);
+    let check = |app: &Entity<MicApp>, cx: &mut VisualTestContext, on: bool| {
+        app.update(cx, |app, cx| {
+            app.state.check = on.then(Default::default);
+            app.receive(Update::Meters(Default::default(), std::time::Instant::now()), cx);
+        });
+        cx.run_until_parked();
+    };
+    requests(&sent);
+    click(cx, "band-listen");
+    assert_eq!(requests(&sent), [Request::MicCheck(true)]);
+    // It waits for the check to start.
+    check(&app, cx, false);
+    check(&app, cx, true);
+    let asked = requests(&sent);
+    let [Request::Solo(Some([from, to]))] = asked[..] else { panic!("{asked:?}") };
+    app.read_with(cx, |app, _| assert!((from..to).contains(&app.studio.eq.bands[app.band].freq)));
+    // It ends with the check.
+    check(&app, cx, false);
+    assert_eq!(requests(&sent), [Request::Solo(None)]);
 }
 
 #[gpui::test]
@@ -1018,22 +1052,6 @@ fn the_plain_mic_is_heard_for_a_moment_and_nothing_is_lost(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn the_sound_is_compared_with_a_saved_one(cx: &mut TestAppContext) {
-    let (app, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
-    let mine = app.update(cx, |app, _| {
-        let mut sound = app.settings.sound.clone();
-        sound.set(Param::CompressorGain, 7.0);
-        app.presets.insert("Loud".into(), xdm100_core::settings::Preset { sound, studio: None });
-        app.settings.sound.clone()
-    });
-    app.update(cx, |app, cx| app.compare_with(Some("Loud".into()), cx));
-    assert_eq!(last_settings(&sent).sound.get(Param::CompressorGain), 7.0);
-    cx.run_until_parked();
-    click(cx, "compare-0");
-    assert_eq!(last_settings(&sent).sound, mine);
-}
-
-#[gpui::test]
 fn one_point_of_the_equaliser_is_left_out(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, OLD, Page::Mic);
     show(&app, cx, Step::Equaliser);
@@ -1054,7 +1072,7 @@ fn one_point_of_the_equaliser_is_left_out(cx: &mut TestAppContext) {
 
 /// What someone needs while they talk is there before they scroll.
 #[gpui::test]
-fn a_small_window_starts_with_the_gain_and_the_dials(cx: &mut TestAppContext) {
+fn a_small_window_starts_with_the_dials(cx: &mut TestAppContext) {
     let (app, _, cx) = open(cx, Firmware::CURRENT, Page::Mic);
     cx.simulate_resize(size(px(760.), px(540.)));
     for (step, picture, id) in [

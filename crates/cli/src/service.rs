@@ -831,6 +831,11 @@ impl Service {
                     audio.mic_check_as_call(on);
                 }
             }
+            Request::Solo(part) => {
+                if let Some(audio) = &self.audio {
+                    audio.solo(part);
+                }
+            }
             Request::SetStudio(studio) => {
                 self.state.studio = studio.complete();
                 if let Some(audio) = &self.audio {

@@ -429,10 +429,10 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
         )
     } else if needed > gain::MAX_DB - 1.0 {
         finding(
-            Grade::Fair,
+            if needed > gain::MAX_DB + 1.5 { Grade::Fair } else { Grade::Good },
             "Level",
-            "Loud enough, but with no gain left.".into(),
-            format!("Move closer, to about a hand's width. {set_gain}"),
+            "Loud enough, with no gain left.".into(),
+            format!("{set_gain} Stay at least this close. A hand's width is best."),
         )
     } else if needed > gain::MAX_DB - 6.0 {
         finding(

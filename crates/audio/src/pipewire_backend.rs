@@ -97,6 +97,7 @@ enum EngineCmd {
     MicCheck(bool),
     MicCheckReplay,
     MicCheckAsCall(bool),
+    Solo(Option<[f64; 2]>),
     Tune(bool),
     Taste(Option<Taste>),
     /// Make a take, or end it.
@@ -196,6 +197,11 @@ impl AudioHandle {
     /// Play the mic check as a call sends it.
     pub fn mic_check_as_call(&self, on: bool) {
         let _ = self.tx.send(EngineCmd::MicCheckAsCall(on));
+    }
+
+    /// Play only a part of the mic check, from one pitch to another in Hz.
+    pub fn solo(&self, part: Option<[f64; 2]>) {
+        let _ = self.tx.send(EngineCmd::Solo(part));
     }
 
     pub fn set_mixer(&self, mixer: Mixer) {
@@ -989,6 +995,11 @@ fn run_pipewire_loop(
                         && let Err(e) = check.as_call(on)
                     {
                         err = Some(e);
+                    }
+                }
+                EngineCmd::Solo(part) => {
+                    if let Some(check) = &mut st.engine.check {
+                        check.solo(part);
                     }
                 }
                 EngineCmd::Audition(player) => st.engine.recorder.audition = player,

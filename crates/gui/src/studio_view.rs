@@ -3,7 +3,7 @@ use crate::{
     app::MicApp,
     chart::{Frame, PITCHES, Row, pitches},
     controls::{
-        Control, about, dial, format, lamp, on_plate, tip, title, toggle,
+        Control, Look, about, blocked, button, dial, format, on_plate, tip, title, toggle,
     },
     editors::Choice,
     hero::Shared,
@@ -16,6 +16,7 @@ use gpui::{
     canvas, div, fill, point, prelude::*, px, relative, size,
 };
 use xdm100_core::{
+    ipc::Request,
     studio::{Amount, BANDS, Band, EQ_FREQ, EQ_GAIN, EQ_Q, Eq, SPECTRUM, Studio, spectrum_freq},
 };
 
@@ -76,6 +77,8 @@ pub fn flip_all(app: &mut MicApp, cx: &mut Context<MicApp>) {
 }
 
 const RATE: f64 = 48_000.0;
+/// A small change of the tone is clear to the ear, so the picture shows this much up and down in dB.
+const NEAR: f64 = 6.0;
 
 /// Levels shown from the bottom of the screen to its top, in dB.
 const FLOOR: f32 = -86.0;
@@ -126,27 +129,51 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
         app.edit_studio(cx, |s| s.eq.bands[i].on = !s.eq.bands[i].on)
     })
     .tooltip(tip("Turns only this point on or off, so you can hear what it does."));
+    let close = !small && crate::header::tight(window);
+    let tools = div()
+        .flex()
+        .flex_none()
+        .map(|s| if small { s.gap_2() } else if close { s.gap(px(6.)).mt(px(6.)) } else { s.flex_col().gap(px(6.)) })
+        .child(listen(app, close, cx))
+        .child(if eq.bands.iter().any(|b| b.gain.abs() > NEAR) {
+            blocked("eq-reach", "Scale: 12 dB", "A point is further than 6 dB, so the picture shows all")
+        } else {
+            button("eq-reach", None, format!("Scale: {:.0} dB", reach(app)), Look::Ink, cx, |app, _, cx| {
+                app.eq_far ^= true;
+                cx.notify();
+            })
+            .tooltip(tip("How much the picture shows up and down: 6 dB to set small changes with care, or all 12."))
+        });
+    let (under, beside) = if close { (Some(tools), None) } else { (None, Some(tools)) };
     let chosen = div()
         .flex()
         .flex_1()
         .min_w(px(if small { 150. } else { 210. }))
         .items_center()
         .gap_3()
-        .child(lamp(band.on, band_colour(i), 18.))
         .child(
             div()
                 .min_w_0()
                 .flex_1()
-                .child(div().flex().items_center().gap_3().child(title(name, 22.)).child(here))
-                .when(!small, |s| s.child(about(words))),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        // The same colour as its point in the picture, so that it is clear whose dials these are.
+                        .child(div().px(px(12.)).py(px(1.)).rounded_full().border_2().border_color(theme::ink()).bg(band_colour(i)).child(title(name, 20.)))
+                        .child(here),
+                )
+                .when(!small && !close, |s| s.child(about(words).mt(px(4.))))
+                .children(under),
         );
-    let row = div().flex().flex_none().items_center().gap_5();
+    let row = div().flex().flex_none().items_center().map(|s| if close { s.gap_2() } else { s.gap_5() });
     let page = div().flex().flex_col().map(|s| if small { s.gap(px(6.)) } else { s.gap_3() });
     let screen = screen(app, on, small, crate::header::tight(window), cx);
     if small {
-        return page.child(row.child(dials).child(chosen)).child(screen.flex_none().h(px(140.)));
+        return page.child(row.child(chosen).child(dials).children(beside)).child(screen.flex_none().h(px(140.)));
     }
-    let row = row.child(dials).child(chosen);
+    let row = row.child(chosen.when(wide, |s| s.flex_none().w(px(330.)))).child(dials).children(beside).when(wide, |s| s.child(div().flex_1()));
     let page = page.child(screen.flex_1().min_h(px(crate::editors::lowest(window))));
     if wide { page.child(row.children(starts.map(|s| s.flex_none().w(px(if crate::header::huge(window) { 1050. } else { 400. }))))) } else { page.child(row).children(starts.map(|s| s.flex_none())) }
 }
@@ -164,44 +191,74 @@ pub fn switch(studio: &mut Studio, change: impl FnOnce(&mut Studio)) {
     change(studio);
 }
 
+/// How many dB the picture shows up and down. A point further out shows all.
+fn reach(app: &MicApp) -> f64 {
+    let far = app.eq_far || app.studio.eq.bands.iter().any(|b| b.gain.abs() > NEAR);
+    if far { EQ_GAIN.max } else { NEAR }
+}
+
+/// The part of the pitches that a point works on, from one to another in Hz.
+pub fn reach_of(band: &Band, i: usize) -> [f64; 2] {
+    let wide = 2f64.powf((0.5 / band.q.max(0.3)).max(0.35));
+    [if i == 0 { 20.0 } else { band.freq / wide }, if i == BANDS.len() - 1 { 20_000.0 } else { band.freq * wide }]
+}
+
+/// Plays only what the chosen point works on, during the mic check.
+fn listen(app: &MicApp, close: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+    let words = "Plays back only the part of your voice that this point works on.";
+    if app.muted() || app.state.mic.is_none() {
+        return blocked("band-listen", "Hear it alone", "You are not heard now, so there is nothing to play");
+    }
+    let look = if app.solo { Look::InkChosen } else { Look::Ink };
+    button("band-listen", (!close).then_some("headphones"), "Hear it alone", look, cx, |app, _, cx| {
+        app.solo ^= true;
+        if app.solo && app.state.check.is_none() {
+            app.send(Request::MicCheck(true));
+            app.solo_waits = true;
+        }
+        cx.notify();
+    })
+    .tooltip(tip(if app.state.check.is_some() { words.to_owned() } else { format!("{words} It starts \"Hear yourself back\": say something first.") }))
+}
+
 fn screen(app: &MicApp, on: bool, small: bool, tight: bool, cx: &mut Context<MicApp>) -> Div {
     let bands = app.studio.eq.bands;
     let (before, after) = (app.studio_meters.before.clone(), app.studio_meters.after.clone());
-    let (selected, tube) = (app.band, app.tube.clone());
+    let (selected, tube, reach) = (app.band, app.tube.clone(), reach(app));
     let mut plot = div()
         .id("equaliser-plot")
         .debug_selector(|| "equaliser-plot".into())
         .size_full()
-        .on_drag_move(cx.listener(|app, event: &DragMoveEvent<Point5>, _, cx| {
+        .on_drag_move(cx.listener(move |app, event: &DragMoveEvent<Point5>, _, cx| {
             let band = event.drag(cx).0;
             let (at, area) = (event.event.position, event.bounds);
             let across = ((at.x - area.left()) / area.size.width).clamp(0.0, 1.0);
             let up = ((area.bottom() - at.y) / area.size.height).clamp(0.0, 1.0);
             app.edit_band(band, cx, |b| {
                 b.freq = EQ_FREQ.value_at(f64::from(across));
-                b.gain = snapped(EQ_GAIN.value_at(f64::from(up)));
+                b.gain = snapped((f64::from(up) * 2.0 - 1.0) * reach);
             });
         }))
         .child(
             canvas(|_, _, _| (), move |area, (), window, _| {
                 paint_spectra(area, &before, &after, &tube, window);
-                paint_curves(area, &bands, on, selected, window)
+                paint_curves(area, &bands, on, selected, reach, window)
             })
             .absolute()
             .inset_0(),
         );
     plot = plot.children(crate::editors::rumble(app));
     for (i, band) in bands.iter().enumerate() {
-        plot = plot.child(handle(i, band, i == selected, on, tight, cx));
+        plot = plot.child(handle(i, band, i == selected, on, tight, reach, cx));
     }
     // Something is only taken out while one of these works.
     let takes = app.studio.on
         && (app.studio.clean.on || app.studio.deess.on || (on && bands.iter().any(|b| b.on && b.gain < 0.0)));
-    let gains: &[f64] = if small { &[12.0, 0.0, -12.0] } else { &[12.0, 6.0, 0.0, -6.0, -12.0] };
+    let gains: &[f64] = if small { &[1.0, 0.0, -1.0] } else { &[1.0, 0.5, 0.0, -0.5, -1.0] };
     Frame {
         keys: match (small, app.studio.on) {
             (true, _) => vec![],
-            (_, true) => std::iter::once((theme::live(), "What apps hear".into()))
+            (_, true) => std::iter::once((theme::live(), if tight { "What apps hear" } else { "What apps hear, on the right scale" }.into()))
                 .chain(on.then(|| (theme::cream(), if tight { "Equaliser" } else { "What the equaliser adds or takes away" }.into())))
                 .chain(takes.then(|| (gone(), if tight { "Taken out" } else { "Taken out on this computer" }.into())))
                 .collect(),
@@ -212,15 +269,20 @@ fn screen(app: &MicApp, on: bool, small: bool, tight: bool, cx: &mut Context<Mic
             _ => None,
         },
         rows: vec![Row {
-            left: gains.iter().map(|g| (EQ_GAIN.position(*g) as f32, format!("{g:+.0}").replace("+0", "0 dB").into())).collect(),
+            left: gains.iter().map(|g| (height(g * reach, reach), format!("{:+.0}", g * reach).replace("+0", "0 dB").into())).collect(),
             right: if small { vec![] } else { level_scale() },
-            tints: [None, Some(theme::live())],
+            tints: [Some(theme::cream()), Some(theme::live())],
             height: None,
             plot: Some(plot.into_any_element()),
         }],
         below: pitches(),
     }
     .build()
+}
+
+/// Where a gain stands in a picture that shows this much up and down.
+fn height(gain: f64, reach: f64) -> f32 {
+    (0.5 + gain / (2.0 * reach)) as f32
 }
 
 /// No change is where most points belong, so it is easy to land on.
@@ -230,9 +292,9 @@ fn snapped(gain: f64) -> f64 {
 
 const GRIP: f32 = 24.0;
 
-fn handle(i: usize, band: &Band, selected: bool, on: bool, tight: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+fn handle(i: usize, band: &Band, selected: bool, on: bool, tight: bool, reach: f64, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let colour = band_colour(i);
-    let (freq, gain) = (EQ_FREQ.position(band.freq), EQ_GAIN.position(band.gain));
+    let (freq, gain) = (EQ_FREQ.position(band.freq), height(band.gain, reach));
     let width = Control::BandWidth(i);
     let q = EQ_Q.position(band.q) as f32;
     let id = format!("band-{i}");
@@ -251,7 +313,7 @@ fn handle(i: usize, band: &Band, selected: bool, on: bool, tight: bool, cx: &mut
         .tab_index(0)
         .absolute()
         .left(relative(freq as f32))
-        .top(relative(1.0 - gain as f32))
+        .top(relative(1.0 - gain))
         .ml(px(-GRIP / 2.))
         .mt(px(-GRIP / 2.))
         .size(px(GRIP))
@@ -312,7 +374,7 @@ fn handle(i: usize, band: &Band, selected: bool, on: bool, tight: bool, cx: &mut
                 .absolute()
                 .left(px(GRIP / 2. - 72.))
                 .w(px(140.))
-                .map(|s| if band.gain > 6.0 { s.top(px(GRIP)) } else { s.bottom(px(GRIP)) })
+                .map(|s| if band.gain > reach / 2.0 { s.top(px(GRIP)) } else { s.bottom(px(GRIP)) })
                 .flex()
                 .justify_center()
                 .child(
@@ -331,8 +393,10 @@ fn handle(i: usize, band: &Band, selected: bool, on: bool, tight: bool, cx: &mut
                         .child(if selected && !tight {
                             let what = if band.on { format(&EQ_GAIN, band.gain) } else { "off".into() };
                             format!("{} {what}, {}", BANDS[i].0, format(&EQ_FREQ, band.freq))
+                        } else if tight && !selected {
+                            BANDS[i].0.to_owned()
                         } else {
-                            format!("{} {}", BANDS[i].0, if band.on { format!("{:+.1}", band.gain) } else { "off".into() })
+                            format!("{} {}", BANDS[i].0, if band.on { format(&EQ_GAIN, band.gain) } else { "off".into() })
                         }),
                 ),
         )
@@ -390,7 +454,7 @@ pub fn band_name(i: usize) -> &'static str {
 
 /// The tone from before and the one now, without a scale.
 pub fn small_curve(old: Option<[Band; 5]>, new: [Band; 5]) -> Div {
-    let line = |bands: Option<[Band; 5]>| bands.map_or_else(|| vec![0.5; 2], |bands| gains(&bands));
+    let line = |bands: Option<[Band; 5]>| bands.map_or_else(|| vec![0.5; 2], |bands| gains(&bands, NEAR));
     let (old, new) = (line(old), line(Some(new)));
     div().child(
         canvas(|_, _, _| (), move |area, (), window, _| {
@@ -403,17 +467,17 @@ pub fn small_curve(old: Option<[Band; 5]>, new: [Band; 5]) -> Div {
 
 /// The curve of all points as heights, for a small mark.
 pub fn curve_of(bands: &[Band; 5]) -> Vec<f32> {
-    gains(bands).into_iter().step_by(4).collect()
+    gains(bands, EQ_GAIN.max).into_iter().step_by(4).collect()
 }
 
 /// What points do to every pitch, as heights in the picture.
-fn gains(bands: &[Band]) -> Vec<f32> {
+fn gains(bands: &[Band], reach: f64) -> Vec<f32> {
     (0..SPECTRUM * 2 - 1)
         .map(|half| {
             let (low, high) = (spectrum_freq(half / 2), spectrum_freq(half.div_ceil(2)));
             let freq = (low * high).sqrt();
             let sum: f64 = bands.iter().map(|b| b.gain_at(freq, RATE)).sum();
-            EQ_GAIN.position(sum) as f32
+            height(sum, reach).clamp(0.0, 1.0)
         })
         .collect()
 }
@@ -441,10 +505,10 @@ pub fn paint_pitches(area: Bounds<Pixels>, window: &mut Window) {
     }
 }
 
-fn paint_curves(area: Bounds<Pixels>, bands: &[Band; 5], on: bool, selected: usize, window: &mut Window) {
+fn paint_curves(area: Bounds<Pixels>, bands: &[Band; 5], on: bool, selected: usize, reach: f64, window: &mut Window) {
     paint_pitches(area, window);
-    for gain in [-6.0, 0.0, 6.0] {
-        let y = area.bottom() - area.size.height * EQ_GAIN.position(gain) as f32;
+    for gain in [-0.5, 0.0, 0.5] {
+        let y = area.bottom() - area.size.height * height(gain * reach, reach);
         let strength = if gain == 0.0 { 1.0 } else { 0.45 };
         window.paint_quad(fill(
             Bounds::new(point(area.left(), y), size(area.size.width, px(1.))),
@@ -452,8 +516,8 @@ fn paint_curves(area: Bounds<Pixels>, bands: &[Band; 5], on: bool, selected: usi
         ));
     }
     let strength = if on { 1.0 } else { 0.45 };
-    paint_area(area, &gains(&bands[selected..=selected]), 0.5, band_colour(selected).opacity(0.28 * strength), window);
-    let whole = gains(bands);
+    paint_area(area, &gains(&bands[selected..=selected], reach), 0.5, band_colour(selected).opacity(0.28 * strength), window);
+    let whole = gains(bands, reach);
     paint_line(area, &whole, 9.0, theme::cream().opacity(0.10 * strength), window);
     paint_line(area, &whole, 5.0, theme::cream().opacity(0.16 * strength), window);
     paint_line(area, &whole, 2.4, theme::cream().opacity(strength), window);

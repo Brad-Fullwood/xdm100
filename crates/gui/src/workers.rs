@@ -10,12 +10,12 @@ use std::{
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use serde::Deserialize;
 use xdm100_core::{
     gain,
-    ipc::{self, Client, Event, Request},
+    ipc::{self, Client, Event, Meters, Request},
 };
 
 pub const LISTEN: Duration = Duration::from_secs(8);
@@ -77,6 +77,8 @@ pub enum Update {
     /// The service connection opened or closed.
     Connected(bool),
     Service(Event),
+    /// The meters, with when they came. A busy window takes several at once, and their pictures need the true times.
+    Meters(Box<Meters>, Instant),
     /// `None` when PipeWire has no XDM-100.
     Gain(Option<f32>),
     Assist(Result<f32, String>),
@@ -140,7 +142,10 @@ fn read_service(updates: &UnboundedSender<Update>, socket: &Mutex<Option<UnixStr
             *socket.lock().unwrap() = Some(writer);
             let _ = updates.unbounded_send(Update::Connected(ready.is_ok()));
             while let Ok(event) = next() {
-                let _ = updates.unbounded_send(Update::Service(event));
+                let _ = updates.unbounded_send(match event {
+                    Event::Meters(meters) => Update::Meters(Box::new(meters), Instant::now()),
+                    event => Update::Service(event),
+                });
             }
             *socket.lock().unwrap() = None;
         } else if !started {

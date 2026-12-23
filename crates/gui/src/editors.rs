@@ -187,33 +187,12 @@ fn sheet(app: &MicApp, step: Step, words: &'static str, meter: Option<Meter>, st
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .when(!m.words.is_empty(), |s| s.child(div().text_right().child(title(step.now(app).0, 20.)).child(about(m.words))))
+                    .when(!m.words.is_empty(), |s| s.child(div().text_right().child(title(step.now(app).0, 20.)).child(about(if app.muted() || app.state.mic.is_none() { "Nothing to do now" } else { m.words }))))
                     .child(m.face)
             }))
             .children(starts)
             .child(switch),
     )
-}
-
-/// In a small window the mic's own gain comes first, because its plate is further down the page.
-fn gain_first(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<Div> {
-    (small && app.sound_of == Source::Xdm100).then(|| {
-        let verdict = mic_view::verdict(app);
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_3()
-            .child(
-                div()
-                    .id("gain-verdict")
-                    .relative()
-                    .tooltip(tip(verdict.0))
-                    .child(dial(Control::Gain, app.gain.map(f64::from), 58., on_plate(), cx))
-                    .child(div().absolute().top_0().right_0().child(lamp(true, verdict.1, 13.))),
-            )
-            .child(div().w(px(1.)).h(px(64.)).bg(theme::ink().opacity(0.3)))
-    })
 }
 
 fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -> Div {
@@ -226,6 +205,7 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
     let width = f32::from(window.viewport_size().width);
     let wide = wide(window);
     let levels = matches!(step, Step::Gate | Step::Compressor);
+    let stacked = levels && stacked(window);
     let taken = match step {
         Step::Gate => app.needles.gate,
         _ => app.needles.compressor,
@@ -237,9 +217,9 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
             .gap_3()
             .child(levels_plot(app, step, small, window, cx).flex_1().min_w_0())
             .when(width > 1300.0, |s| {
-                let (wide, high) = (square(window), rule_height(window));
-                // It stays about square, so that no change is a line of 45 degrees. A high window has numbers under it.
-                let numbers = high > wide + 170.0;
+                // It stays about square, so that no change is a line of 45 degrees. A high window has the settings to
+                // start from under it.
+                let wide = square(window);
                 s.child(
                     div()
                         .flex()
@@ -247,14 +227,21 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
                         .flex_none()
                         .gap_3()
                         .w(px(wide))
-                        .child(rule_plot(app, step).map(|s| if numbers { s.flex_none().h(px(wide)) } else { s.flex_1().min_h_0() }))
-                        .when(numbers, |s| s.child(sums(app, step))),
+                        .child(rule_plot(app, step).flex_1().min_h_0())
+                        .when(stacked, |s| {
+                            let cards = start_choices(app, step, face.starts).into_iter().map(|c| choice_card(c, true, cx).flex_none());
+                            s.child(
+                                div().flex().flex_col().flex_none().gap_2().p_3().rounded_md().bg(theme::well()).text_color(theme::text())
+                                    .child(title("Start from", 18.))
+                                    .children(cards),
+                            )
+                        }),
                 )
             })
     } else {
         tone_plot(app, step, small, cx)
     };
-    let picture = picture.map(|s| if small { s.flex_none().h(px(LOW)) } else { s.flex_1().min_h(px(lowest(window))) });
+    let picture = picture.map(|s| if small { s.flex_none().h(px(LOW)) } else { s.flex_1().min_h(px(lowest(window))) }.when(!on, |s| s.opacity(0.7)));
     let sound = app.sound();
     let few = face.dials.len() < 3;
     let diameter = dial_size(small, window);
@@ -262,21 +249,25 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
     for &param in face.dials {
         dials = dials.child(dial(Control::Param(param), Some(sound.get(param)), diameter, on_plate().lit(on), cx));
     }
-    let starts = starts(app, step, face.starts, match () {
+    let starts = choose(start_choices(app, step, face.starts), match () {
         () if small => Starts::Row,
         () if wide => Starts::Cards,
         () if few => Starts::Stack,
         () => Starts::Line,
     }, cx);
+    let dials = dials.when(!on, |s| s.opacity(0.7));
     let row = div().flex().flex_none().items_center();
     if small {
         return sheet(app, step, face.about, meter, Some(starts), small, cx)
-            .child(row.gap_2().children(gain_first(app, small, cx)).child(dials))
+            .child(row.child(dials))
             .child(picture);
     }
     sheet(app, step, face.about, meter, None, small, cx)
         .child(picture)
         .map(|s| {
+            if stacked {
+                return s.child(row.gap_6().child(dials).child(sums(app, step, wide)));
+            }
             // Two dials leave room beside them on a laptop too.
             if wide || few { s.child(row.gap_6().child(dials).child(starts.flex_1().min_w_0())) } else { s.child(dials).child(starts.flex_none()) }
         })
@@ -288,8 +279,17 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
 /// The width at which the picture of the rule is as wide as it is high, from what the page leaves for it.
 fn square(window: &Window) -> f32 {
     let width = f32::from(window.viewport_size().width);
+    let high = rule_height(window) - if stacked(window) { CARDS } else { 0.0 };
     // The voice itself keeps the larger part.
-    rule_height(window).min((width - 860.0) * 0.42).clamp(230.0, 640.0)
+    high.min((width - 860.0) * 0.42).clamp(230.0, 420.0)
+}
+
+/// The height of three settings to start from over each other.
+const CARDS: f32 = 300.0;
+
+/// Whether those stand under the picture of the rule, and not in a row of their own.
+fn stacked(window: &Window) -> bool {
+    f32::from(window.viewport_size().width) > 1300.0 && rule_height(window) > CARDS + 230.0
 }
 
 /// What the page leaves for the pictures of an editor.
@@ -298,8 +298,8 @@ fn rule_height(window: &Window) -> f32 {
     height - if header::huge(window) { 264.0 } else { 240.0 } - if wide(window) { 0.0 } else { 62.0 }
 }
 
-/// What a gate or a compressor came to over the last seconds, under the picture of its rule.
-fn sums(app: &MicApp, step: Step) -> Div {
+/// What a gate or a compressor came to over the last seconds, beside its dials.
+fn sums(app: &MicApp, step: Step, wide: bool) -> Div {
     let past = app.history.borrow();
     let heard = app.state.mic.is_some() && !app.muted() && step.is_on(app);
     let db = |level: Option<f32>| level.filter(|_| heard).map_or("...".to_owned(), |db| format!("{db:.0} dB"));
@@ -317,11 +317,25 @@ fn sums(app: &MicApp, step: Step) -> Div {
         ],
     };
     let most = ("The most it cut", db(Some(past.deepest(|r| history::taken(pair(r, step))))));
-    div().flex().flex_col().flex_1().min_h_0().justify_around().px_4().py_2().rounded_md().bg(theme::well()).text_color(theme::text()).children(
-        rows.into_iter().chain([most]).map(|(name, value)| {
-            div().flex().items_center().justify_between().gap_2().child(note(name)).child(title(value, 22.))
-        }),
-    )
+    let all = rows.into_iter().chain([most]);
+    if wide {
+        return div().flex().flex_1().child(div().flex_1()).child(numbers(all));
+    }
+    div().flex().flex_col().flex_1().min_w_0().gap_1().pl_4().border_l_1().border_color(theme::ink().opacity(0.3)).children(all.map(|(name, value)| {
+        div().flex().items_center().justify_between().gap_2().child(about(name).min_w_0().truncate()).child(title(value, 20.).flex_none())
+    }))
+}
+
+/// Large numbers beside each other, each with its name.
+fn numbers(all: impl IntoIterator<Item = (&'static str, String)>) -> Div {
+    div().flex().flex_none().gap_6().children(all.into_iter().map(|(name, value)| {
+        div()
+            .pl_4()
+            .border_l_1()
+            .border_color(theme::ink().opacity(0.3))
+            .child(title(value, 28.))
+            .child(about(name).whitespace_nowrap())
+    }))
 }
 
 /// The height of a picture in a small window, so that a whole step fits in one.
@@ -385,7 +399,7 @@ pub fn choice_card(choice: Choice, dark: bool, cx: &mut Context<MicApp>) -> Stat
         .focus_visible(|s| s.border_2().border_color(theme::amber()))
         .on_click(cx.listener(move |app, _, _, cx| pick(app, cx)))
         .child(title(name, 19.))
-        .child(div().text_size(px(14.)).line_height(px(18.)).opacity(0.85).child(words))
+        .child(div().text_size(px(14.)).line_height(px(18.)).child(words))
 }
 
 /// Every step shows them the same way: the names in a row, and when to pick the one in use.
@@ -445,24 +459,17 @@ fn facts(app: &MicApp, module: Module) -> Div {
             ("After this step", db(heard(past.words(|r| r.studio[1])))),
         ],
     };
-    div().flex().flex_none().gap_6().children(two.map(|(name, value)| {
-        div()
-            .pl_4()
-            .border_l_1()
-            .border_color(theme::ink().opacity(0.3))
-            .child(title(value, 28.))
-            .child(about(name).whitespace_nowrap())
-    }))
+    numbers(two)
 }
 
 fn start_id(name: &str) -> String {
     format!("start-{}", name.to_lowercase().replace(' ', "-"))
 }
 
-fn starts(app: &MicApp, step: Step, starts: &'static [Start], shape: Starts, cx: &mut Context<MicApp>) -> Div {
+fn start_choices(app: &MicApp, step: Step, starts: &'static [Start]) -> Vec<Choice> {
     let sound = app.sound();
     let effect = step.effect();
-    let choices = starts
+    starts
         .iter()
         .map(|(name, words, dials)| Choice {
             id: start_id(name),
@@ -478,8 +485,7 @@ fn starts(app: &MicApp, step: Step, starts: &'static [Start], shape: Starts, cx:
                 })
             }),
         })
-        .collect();
-    choose(choices, shape, cx)
+        .collect()
 }
 
 fn one_dial(app: &MicApp, step: Step, module: Module, window: &Window, cx: &mut Context<MicApp>) -> Div {
@@ -524,7 +530,7 @@ fn one_dial(app: &MicApp, step: Step, module: Module, window: &Window, cx: &mut 
     let row = div().flex().flex_none().items_center();
     let sheet = if small {
         // The meter has no room in the heading here, and the row has.
-        let row = row.gap_3().children(gain_first(app, small, cx)).child(turn).child(div().flex_1()).child(about(meter.words)).child(meter.face);
+        let row = row.gap_3().child(turn).child(div().flex_1()).child(about(meter.words)).child(meter.face);
         sheet(app, step, words, None, Some(choose(choices, Starts::Row, cx)), small, cx).child(row).child(picture.flex_none().h(px(LOW)))
     } else {
         sheet(app, step, words, Some(meter.fit(window)), None, small, cx)
@@ -692,7 +698,7 @@ pub fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &
     }
     let mut rows = vec![Row { left, plot: Some(plot), ..Row::default() }];
     if !small {
-        let plot = div().size_full().relative().child(below).child(mark(lane).left(px(8.)).bottom(px(3.))).into_any_element();
+        let plot = div().size_full().relative().child(below).child(mark(lane).left(px(4.)).bottom(px(2.)).px(px(4.)).rounded_sm().bg(theme::well().opacity(0.8)).text_color(theme::text())).into_any_element();
         rows.push(Row { left: lane_marks, height: Some(if low { 40. } else { 68. }), plot: Some(plot), ..Row::default() });
     }
     let before = theme::text().opacity(0.8);
@@ -787,6 +793,20 @@ fn tone_plot(app: &MicApp, step: Step, small: bool, cx: &mut Context<MicApp>) ->
     let at = EQ_FREQ.position(freq) as f32;
     let (levels, tube, colour) = (app.studio_meters.before.clone(), app.tube.clone(), step.colour());
     let high = step == Step::Exciter;
+    // What "Cut rumble" takes out of the weight again.
+    let under = match app.sound().high_pass {
+        HighPass::Off => 0.0,
+        HighPass::Low => 75.0,
+        HighPass::High => 150.0,
+    };
+    let hidden = (!high && under > 0.0).then(|| EQ_FREQ.position(under) as f32);
+    let corner = match (on, high) {
+        (false, _) => Some("Off: nothing is added".to_owned()),
+        (_, true) => None,
+        _ if under == 0.0 => Some(format!("Weight sits under {freq:.0} Hz")),
+        _ if freq > under + 5.0 => Some(format!("Weight sits between {under:.0} and {freq:.0} Hz")),
+        _ => Some("\"Cut rumble\" takes all of this out again".into()),
+    };
     let plot = div()
         .id("tone")
         .debug_selector(|| "tone".into())
@@ -804,7 +824,7 @@ fn tone_plot(app: &MicApp, step: Step, small: bool, cx: &mut Context<MicApp>) ->
             canvas(|_, _, _| (), move |area, (), window, _| {
                 studio_view::paint_spectra(area, &levels, &levels, &tube, window);
                 studio_view::paint_pitches(area, window);
-                paint_added(area, at, part, high, if on { colour } else { colour.opacity(0.35) }, window);
+                paint_added(area, at, part, high, hidden, if on { colour } else { colour.opacity(0.35) }, window);
             })
             .absolute()
             .inset_0(),
@@ -857,7 +877,7 @@ fn tone_plot(app: &MicApp, step: Step, small: bool, cx: &mut Context<MicApp>) ->
         } else {
             vec![(theme::live(), "Your voice now".into()), (colour, if high { "Where sparkle is added" } else { "Where weight is added" }.into())]
         },
-        corner: (!small && !on).then(|| "Off: nothing is added".into()),
+        corner: corner.filter(|_| !small).map(Into::into),
         rows: vec![Row {
             left: amounts.into(),
             right: if small { vec![] } else { studio_view::level_scale() },
@@ -870,12 +890,12 @@ fn tone_plot(app: &MicApp, step: Step, small: bool, cx: &mut Context<MicApp>) ->
     .build()
 }
 
-fn paint_added(area: Bounds<Pixels>, at: f32, part: f32, high: bool, colour: Hsla, window: &mut Window) {
+fn paint_added(area: Bounds<Pixels>, at: f32, part: f32, high: bool, cut: Option<f32>, colour: Hsla, window: &mut Window) {
     const COUNT: usize = 96;
     // Full on the far side of the point, and gone about an octave before it.
     let shape = |x: f32| {
         let away = if high { x - at } else { at - x };
-        light::smooth(-0.13, 0.05, away) * part
+        light::smooth(-0.13, 0.05, away) * part * cut.map_or(1.0, |cut| light::smooth(cut - 0.06, cut + 0.02, x))
     };
     let place = |i: usize| -> Point<Pixels> {
         let x = i as f32 / COUNT as f32;
@@ -927,7 +947,9 @@ pub fn voice(app: &MicApp) -> Div {
                 lab_view::paint_edges(&land.borrow(), works.map(|(colour, part, _)| (colour, part)), window, cx);
             })
             .absolute()
-            .inset_0(),
+            .inset_0()
+            // No peak reaches the words over it.
+            .top(px(34.)),
         )
         .child(
             div()
@@ -989,15 +1011,7 @@ fn out(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -> 
                 )
                 .child(mic_view::hearers(app, cx)),
         )
-        .map(|s| {
-            if crate::sound_view::voice_below(window) {
-                // The live voice stands under all columns, so here is what all the steps did together.
-                s.child(levels_plot(app, Step::Out, false, window, cx).flex_1().min_h(px(190.)).mx_4().mb_4())
-            } else {
-                s.when(!small && !header::low(window), |s| {
-                    s.child(levels_plot(app, Step::Out, false, window, cx).flex_1().min_h(px(216.)).mx_4().mb_3())
-                })
-                .child(voice(app).map(|s| if small || header::low(window) { s.flex_1().min_h(px(190.)) } else { s.flex_none().h(px(190.)) }).rounded_none())
-            }
-        })
+        // The live voice as a landscape stands under all columns where there is the height for it, and on the Voice page.
+        // Here is what all the steps did together.
+        .child(levels_plot(app, Step::Out, small, window, cx).map(|s| if small { s.flex_none().h(px(230.)).mx_3().mb_3() } else { s.flex_1().min_h(px(190.)).mx_4().mb_4() }))
 }

@@ -6,7 +6,7 @@
 //! take and needs new words.
 use crate::{
     call_codec::CallCodec,
-    dsp::{SAMPLE_RATE, db_to_lin},
+    dsp::{Biquad, SAMPLE_RATE, db_to_lin},
     studio::StudioChain,
     voice_fx::VoiceFxProcessor,
 };
@@ -60,6 +60,8 @@ pub struct MicCheck {
     voice: VoiceFxProcessor,
     /// Set while the take is played as a call sends it.
     call: Option<CallCodec>,
+    /// Set while only a part of the pitches is played.
+    solo: Option<[Biquad; 4]>,
 }
 
 impl Default for MicCheck {
@@ -81,6 +83,7 @@ impl Default for MicCheck {
             studio: StudioChain::live(),
             voice: VoiceFxProcessor::new(SAMPLE_RATE),
             call: None,
+            solo: None,
         }
     }
 }
@@ -109,6 +112,19 @@ impl MicCheck {
             false => None,
         };
         Ok(())
+    }
+
+    /// Play only from one pitch to another, so that one point of the equaliser can be heard.
+    pub fn solo(&mut self, part: Option<[f64; 2]>) {
+        self.solo = part.map(|[from, to]| {
+            // Two filters with these widths fall by 24 dB an octave with a flat top.
+            let mut filters = [(); 4].map(|()| Biquad::bypass());
+            for (i, q) in [0.54, 1.31].into_iter().enumerate() {
+                filters[i].set_highpass(from.clamp(20.0, 20_000.0) as f32, q, SAMPLE_RATE);
+                filters[i + 2].set_lowpass(to.clamp(20.0, 20_000.0) as f32, q, SAMPLE_RATE);
+            }
+            filters
+        });
     }
 
     /// Play the last take again, with the pedals as they are now.
@@ -231,6 +247,11 @@ impl MicCheck {
             call.process(&mut mono);
             block.iter_mut().zip(&mono).for_each(|(to, s)| *to = [*s; 2]);
         }
+        if let Some(filters) = &mut self.solo {
+            for frame in &mut block {
+                *frame = [filters.iter_mut().fold((frame[0] + frame[1]) / 2.0, |s, f| f.process(s)); 2];
+            }
+        }
         for (to, from) in out.iter_mut().zip(&block) {
             for c in 0..2 {
                 to[c] = (to[c] + from[c]).clamp(-1.0, 1.0);
@@ -247,6 +268,20 @@ impl MicCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_part_of_the_pitches_is_played_alone() {
+        let level = |part| {
+            let mut check = MicCheck::default();
+            check.solo(part);
+            feed(&mut check, 1.0, 0.0005);
+            feed(&mut check, 2.0, 0.02);
+            peak(&feed(&mut check, 3.0, 0.0005))
+        };
+        let whole = level(None);
+        assert!(whole > 0.05 && level(Some([20.0, 20_000.0])) > whole * 0.7);
+        assert!(level(Some([9000.0, 14_000.0])) < whole * 0.1);
+    }
 
     const BLOCK: usize = 256;
 

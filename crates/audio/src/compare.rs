@@ -102,23 +102,34 @@ pub fn look(take: &[f32], sound: &[f32]) -> Heard {
     let (before, after) = (levels(take), levels(sound));
     let top = before.iter().copied().fold(-120.0, f32::max);
     let words = (top - 35.0).max(under(before.clone(), 0.1) + 12.0);
-    let all = || before.iter().zip(&after).zip(voiced(take)).filter(|((b, _), _)| **b > words);
-    let mut said: Vec<[f32; 2]> = all().filter(|(_, voice)| *voice).map(|((b, a), _)| [*b, *a]).collect();
+    let voices = voiced(take);
+    let all = || before.iter().zip(&after).enumerate().filter(|(_, (b, _))| **b > words);
+    let mut said: Vec<(usize, [f32; 2])> = all().filter(|(i, _)| voices.get(*i) == Some(&true)).map(|(i, (b, a))| (i, [*b, *a])).collect();
     if said.len() < 50 {
         // Less than a second: it does not know this voice.
-        said = all().map(|((b, a), _)| [*b, *a]).collect();
+        said = all().map(|(i, (b, a))| (i, [*b, *a])).collect();
     }
-    let gain = under(said.iter().map(|[b, a]| a - b).collect(), 0.5);
-    let voice = under(said.iter().map(|[_, a]| *a).collect(), 0.5);
+    let gain = under(said.iter().map(|(_, [b, a])| a - b).collect(), 0.5);
+    let voice = under(said.iter().map(|(_, [_, a])| *a).collect(), 0.5);
     // A compressor turns loud words down and a de-esser the S sounds, and both can still be heard. What
     // is lost is far down for its words, and also far below the rest of the voice.
-    let lost = said.iter().filter(|[b, a]| a - b < gain - 12.0 && *a < voice - 25.0).count();
+    let lost: Vec<usize> = said.iter().filter(|(_, [b, a])| a - b < gain - 12.0 && *a < voice - 25.0).map(|(i, _)| *i).collect();
+    let part = |slot: usize| slot as f32 / before.len().max(1) as f32;
+    let mut cuts: Vec<[f32; 2]> = vec![];
+    for slot in &lost {
+        match cuts.last_mut() {
+            // Less than a tenth of a second between two is one.
+            Some([_, to]) if part(*slot) - *to < part(5) => *to = part(slot + 1),
+            _ => cuts.push([part(*slot), part(slot + 1)]),
+        }
+    }
     let peak = |part: &[f32]| lin_to_db(part.iter().fold(0.0f32, |top, s| top.max(s.abs())));
     let slice = sound.len().div_ceil(SLICES).max(1);
     Heard {
         lufs: study::lufs(sound).max(-70.0) as f32,
         room: under(after, 0.1).max(-96.0),
-        lost: lost as f32 / said.len().max(1) as f32,
+        lost: lost.len() as f32 / said.len().max(1) as f32,
+        cuts,
         shape: sound.chunks(slice).map(|part| ((1.0 - peak(part) / BOTTOM).clamp(0.0, 1.0) * 255.0) as u8).collect(),
     }
 }
@@ -363,6 +374,9 @@ mod tests {
         gate.sound.set(Param::GateRelease, 50.0);
         let shut = through(&take, &gate).heard;
         assert!(shut.lost > 0.15, "{}", shut.lost);
+        // One in each of the four soft words, and in the right place of the first.
+        assert_eq!(shut.cuts.len(), 4, "{:?}", shut.cuts);
+        assert!(shut.cuts[0][0] > 0.08 && shut.cuts[0][1] < 0.18, "{:?}", shut.cuts);
     }
 
     #[test]

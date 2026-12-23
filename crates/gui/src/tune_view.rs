@@ -29,7 +29,7 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
                 .child(says("Stay quiet for a moment", "It hears your room first: fans, the computer, the street.", small))
                 .children(overheard(app))
                 .child(lights("Listening to the room", part, format!("{:.0} s left", left.ceil())))
-                .child(levels(app, "The room, live", small))
+                .child(levels(app, "The room, live", true, small))
         }
         Tune::Speak { heard } if *heard < 1.0 => sheet(1, small, wide, cx)
             .child(says("Read this aloud", "Sit where you sit on calls, and talk as loudly as you do there.", small))
@@ -50,11 +50,11 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
                 0.0 => "Waiting for your voice".into(),
                 part => format!("{part:.0}% of what it needs"),
             }))
-            .child(levels(app, "Your voice, live", small)),
+            .child(levels(app, "Your voice, live", false, small)),
         Tune::Speak { .. } => sheet(2, small, wide, cx)
             .child(says("Working out your sound", "This takes a second.", small))
             .child(lights("Working out your sound", 1.0, "Nearly done".into()))
-            .child(levels(app, "Your voice, live", small)),
+            .child(levels(app, "Your voice, live", false, small)),
         Tune::Done(report) => done(app, report, small, wide, window, cx),
         Tune::Failed(why) => sheet(0, small, wide, cx)
             .child(says("That did not work", why.clone(), small))
@@ -86,7 +86,7 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
                     }),
                 ),
             )
-            .child(levels(app, "What the mic hears now", small)),
+            .child(levels(app, "What the mic hears now", false, small)),
     }
 }
 
@@ -106,7 +106,7 @@ pub fn start(app: &mut MicApp, _: &mut gpui::Window, cx: &mut Context<MicApp>) {
 
 pub fn begin(app: &mut MicApp) {
     app.confirm = None;
-    app.before_tune = Some(app.kept.clone().unwrap_or_else(|| app.whole()));
+    app.before_tune = Some(app.in_use());
     app.send(Request::MicCheck(false));
     app.send(Request::Tune(TuneStep::Start));
 }
@@ -202,9 +202,17 @@ fn lights(name: &'static str, part: f32, left: String) -> AnyElement {
 }
 
 /// What the mic hears, so that a noise that is in the way can be seen.
-fn levels(app: &MicApp, name: &'static str, small: bool) -> Div {
+fn levels(app: &MicApp, name: &'static str, room: bool, small: bool) -> Div {
     let past = app.history.clone();
-    let view = View { levels: |r| [r.input; 2], colour: theme::live(), on: true };
+    // A room is far quieter than a voice, so its picture shows lower levels.
+    const LOWER: f32 = 24.0;
+    let of: fn(&history::Reading) -> [f32; 2] = if room { |r| [r.input + LOWER; 2] } else { |r| [r.input; 2] };
+    let view = View { levels: of, colour: theme::live(), on: true };
+    let now = app.history.borrow().under(0.5, |r| r.input).filter(|_| room);
+    let mut left = level_marks(small);
+    if room {
+        left = left.into_iter().map(|(at, _)| (at, format!("{:.0}", history::FLOOR * (1.0 - at) - LOWER).into())).collect();
+    }
     let plot = div()
         .relative()
         .size_full()
@@ -216,8 +224,8 @@ fn levels(app: &MicApp, name: &'static str, small: bool) -> Div {
         .into_any_element();
     Frame {
         keys: vec![(theme::live(), name.into())],
-        corner: None,
-        rows: vec![Row { left: level_marks(small), plot: Some(plot), ..Row::default() }],
+        corner: now.map(|db| format!("Your room: {db:.0} dB{}", if db < -55.0 { ", quiet enough" } else { "" }).into()),
+        rows: vec![Row { left, plot: Some(plot), ..Row::default() }],
         below: vec![(0.0, "8 seconds ago".into()), (1.0, "Now".into())],
     }
     .build()
@@ -226,9 +234,17 @@ fn levels(app: &MicApp, name: &'static str, small: bool) -> Div {
 
 fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpui::Window, cx: &mut Context<MicApp>) -> Div {
     let poor = report.findings.iter().filter(|f| f.grade == Grade::Poor).count();
+    let apps = app.hearing();
+    // Someone in a call hears the old one until this is kept.
+    let on = match apps.as_slice() {
+        [one] if app.kept.is_some() => format!("{one} still hears your old sound, until you keep the new one."),
+        [_, ..] if app.kept.is_some() => format!("{} still hear your old sound, until you keep the new one.", apps.join(" and ")),
+        _ if app.kept.is_some() => "Your old sound is on, to compare.".into(),
+        _ => "The new sound is on now.".into(),
+    };
     let (head, words) = match poor {
-        0 => ("Your mic is set up for your voice", "The new sound is on now, for every app. This is what it heard and what it did."),
-        _ => ("Set up, with something for you to change", "The new sound is on now. What needs you is marked red."),
+        0 => ("Your mic is set up for your voice", format!("{on} This is what it heard and what it did.")),
+        _ => ("Set up, with something for you to change", format!("{on} What needs you is marked red.")),
     };
     let across = if small { 1 } else { 2 };
     let next = div()
@@ -251,7 +267,7 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
                     "tune-compare",
                     [(true, "Old sound".into()), (false, "New sound".into())],
                     &app.kept.is_some(),
-                    theme::amber(),
+                    theme::cream(),
                     cx,
                     |app, before, cx| app.hear_before(before, cx),
                 )
@@ -316,14 +332,14 @@ fn keep(app: &MicApp, cx: &mut Context<MicApp>) -> Vec<gpui::Stateful<Div>> {
         app.send(Request::Tune(TuneStep::Close));
     }
     let own = app.base.clone().filter(|name| app.presets.contains_key(name));
-    let look = if own.is_some() { Look::Ink } else { Look::InkChosen };
+    let look = if own.is_some() { Look::Ink } else { Look::Lit(theme::amber()) };
     let new = button("tune-keep-new", Some("plus"), "Keep it as a new sound", look, cx, |app, window, cx| {
         close(app, cx);
         app.naming = Some(String::new());
         app.type_into(InputField::PresetName, window, cx);
     });
     let into = own.map(|name| {
-        button("tune-keep", Some("check"), format!("Keep it in \"{name}\""), Look::InkChosen, cx, move |app, _, cx| {
+        button("tune-keep", Some("check"), format!("Keep it in \"{name}\""), Look::Lit(theme::amber()), cx, move |app, _, cx| {
             close(app, cx);
             app.save_sound(name.clone(), cx);
         })
@@ -362,7 +378,7 @@ fn card(app: &MicApp, found: &Finding) -> Div {
         .child(div().text_size(px(16.)).line_height(px(22.)).child(found.heard.clone()))
         .child(div().text_size(px(15.)).line_height(px(21.)).text_color(theme::dim()).child(found.advice.clone()))
         // What was done to the tone is easier seen than read.
-        .when(found.what == "Tone" && app.studio.eq.on, |s| {
+        .when(found.what == "Tone" && app.in_use().studio.eq.on, |s| {
             let old = app.before_tune.as_ref().map(|w| &w.studio).filter(|s| s.on && s.eq.on);
             s.child(
                 div()
@@ -374,7 +390,7 @@ fn card(app: &MicApp, found: &Finding) -> Div {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(crate::studio_view::small_curve(old.map(|s| s.eq.bands), app.studio.eq.bands).h(px(64.)))
+                            .child(crate::studio_view::small_curve(old.map(|s| s.eq.bands), app.in_use().studio.eq.bands).h(px(64.)))
                             .child(div().flex().justify_between().text_size(px(12.)).line_height(px(14.)).text_color(theme::dim()).children(["Deep", "Middle", "Sharp"])),
                     )
                     .child(div().flex_none().child(key(theme::text().opacity(0.45), "Old")).child(key(theme::live(), "New"))),

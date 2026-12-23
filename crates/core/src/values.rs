@@ -101,7 +101,7 @@ impl Param {
             Self::CompressorRatio => linear("Ratio", ":1", 1.5, 4.5, 2.0),
             Self::CompressorAttack => log("Attack", "ms", 0.1, 10.0, 0.7),
             Self::CompressorRelease => log("Release", "ms", 5.0, 200.0, 21.0),
-            Self::CompressorGain => linear("Gain", "dB", 0.0, 9.0, 3.0),
+            Self::CompressorGain => linear("Make-up", "dB", 0.0, 9.0, 3.0),
             Self::ExciterMix => linear("Harmonics", "%", 0.0, 100.0, 85.0),
             Self::ExciterTune => linear("Tune", "Hz", 600.0, 5000.0, 3500.0),
             Self::BigBottomDrive => linear("Drive", "%", 0.0, 100.0, 80.0),

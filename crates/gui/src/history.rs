@@ -46,9 +46,9 @@ pub fn taken([before, after]: [f32; 2]) -> f32 {
 }
 
 impl History {
-    pub fn hear(&mut self, meters: &Meters) {
-        let now = Instant::now();
-        // Readings are 50 ms apart, but a busy moment hands over several at once.
+    /// Takes the meters that came at `now`.
+    pub fn hear(&mut self, meters: &Meters, now: Instant) {
+        // Readings are 50 ms apart, but a busy computer hands over several at once.
         let at = self.readings.back().map_or(now, |last| {
             let next = last.at + Duration::from_millis(50);
             if next > now + Duration::from_millis(250) {
@@ -80,7 +80,7 @@ impl History {
         });
         let level = decibels(meters.output);
         match self.minute.back_mut() {
-            Some((began, loudest)) if began.elapsed() < Duration::from_millis(500) => *loudest = loudest.max(level),
+            Some((began, loudest)) if now.saturating_duration_since(*began) < Duration::from_millis(500) => *loudest = loudest.max(level),
             _ => self.minute.push_back((now, level)),
         }
         if self.minute.len() > HALVES {
@@ -124,10 +124,10 @@ impl History {
         words.get(words.len() / 2).copied()
     }
 
-    /// How many times a step went over 1.5 dB in the seconds on screen.
+    /// How many times a step went over 1.5 dB in the seconds on screen, as many as there are dots in the picture.
     pub fn catches(&self, of: impl Fn(&Reading) -> f32) -> usize {
-        let over: Vec<bool> = self.readings.iter().map(|r| of(r) > 1.5).collect();
-        over.windows(2).filter(|w| !w[0] && w[1]).count()
+        let shown: Vec<&Reading> = self.readings.iter().filter(|r| r.at.elapsed().as_secs_f32() < SPAN + LATE).collect();
+        caught(&shown, of).len()
     }
 
     /// The deepest that a step went in all the seconds on screen, in dB.
@@ -203,9 +203,31 @@ fn across(area: Bounds<Pixels>, secs: f32) -> Pixels {
     area.right() - area.size.width * ((secs - LATE) / SPAN)
 }
 
-/// Whether nothing is missing between two readings.
+/// Whether nothing is missing between two readings. On a busy computer one comes late, and holds the loudest moment
+/// since the last. After a longer time there was no mic.
 fn together(a: &&Reading, b: &&Reading) -> bool {
-    b.at.saturating_duration_since(a.at) < Duration::from_millis(400)
+    b.at.saturating_duration_since(a.at) < Duration::from_millis(2500)
+}
+
+/// The deepest reading of each moment in which a step did more than 1.5 dB.
+fn caught(readings: &[&Reading], of: impl Fn(&Reading) -> f32) -> Vec<usize> {
+    let mut found: Vec<usize> = vec![];
+    let mut inside = false;
+    for (i, much) in readings.iter().map(|r| of(r).abs()).enumerate() {
+        match found.last_mut() {
+            _ if much <= 1.5 => inside = false,
+            Some(top) if inside => {
+                if much > of(readings[*top]).abs() {
+                    *top = i;
+                }
+            }
+            _ => {
+                inside = true;
+                found.push(i);
+            }
+        }
+    }
+    found
 }
 
 fn seconds(area: Bounds<Pixels>, window: &mut Window) {
@@ -222,11 +244,25 @@ pub fn paint(area: Bounds<Pixels>, history: &History, view: &View, window: &mut 
         rule(area, level_height(db), theme::line().opacity(0.45), window);
     }
     seconds(area, window);
+    paint_lines(area, area, history, view, window);
+}
+
+/// The levels with a colour for each part of the scale: from and to, in dB.
+pub fn paint_zones(area: Bounds<Pixels>, history: &History, zones: [([f32; 2], Hsla); 3], window: &mut Window) {
+    seconds(area, window);
+    for ([from, to], colour) in zones {
+        let top = area.bottom() - area.size.height * level_height(to);
+        let part = Bounds::new(point(area.left(), top), size(area.size.width, area.size.height * (level_height(to) - level_height(from))));
+        paint_lines(area, part, history, &View { levels: |r| [r.input; 2], colour, on: true }, window);
+    }
+}
+
+fn paint_lines(area: Bounds<Pixels>, seen: Bounds<Pixels>, history: &History, view: &View, window: &mut Window) {
     let readings: Vec<&Reading> = history.readings.iter().collect();
     if readings.len() < 2 {
         return;
     }
-    window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
+    window.with_content_mask(Some(gpui::ContentMask { bounds: seen }), |window| {
         // Where nothing was measured nothing is drawn, instead of a straight line over it.
         for readings in readings.chunk_by(together).filter(|part| part.len() > 1) {
             let xs: Vec<Pixels> = readings.iter().map(|r| across(area, r.at.elapsed().as_secs_f32())).collect();
@@ -271,12 +307,9 @@ pub fn paint_change(area: Bounds<Pixels>, history: &History, change: &Change, wi
         ribbon(&points, points.iter().map(|p| point(p.x, place(0.0))).collect::<Vec<_>>().into_iter(), change.colour.opacity(0.42), window);
         stroke(&points, 2.0, change.colour, window);
         if change.marks {
-            for (three, at) in readings.windows(3).zip(&points[1..]) {
-                let [before, cut, after] = [0, 1, 2].map(|i| -(change.of)(three[i]));
-                if cut > 1.5 && cut > before && cut >= after {
-                    let dot = Bounds::centered_at(*at, size(px(9.), px(9.)));
-                    window.paint_quad(fill(dot, theme::text()).corner_radii(px(4.5)));
-                }
+            for i in caught(readings, change.of) {
+                let dot = Bounds::centered_at(points[i], size(px(9.), px(9.)));
+                window.paint_quad(fill(dot, theme::text()).corner_radii(px(4.5)));
             }
         }
         }
@@ -314,7 +347,7 @@ mod tests {
     fn heard(levels: impl Iterator<Item = f32>) -> History {
         let mut history = History::default();
         for level in levels {
-            history.hear(&Meters { output: 10f32.powf(level / 20.0), ..Meters::default() });
+            history.hear(&Meters { output: 10f32.powf(level / 20.0), ..Meters::default() }, Instant::now());
         }
         history
     }

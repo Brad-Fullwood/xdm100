@@ -27,7 +27,7 @@ const SAY: &str = "Good morning, everyone. Six slow ships sailed past the old st
 before Thursday, and call me if anything changes.";
 
 /// The settings as they are, when no saved sound has them.
-const UNSAVED: &str = "Not saved yet";
+pub const UNSAVED: &str = "Not saved yet";
 
 /// More of the words than this lost is heard as a voice that drops out.
 const CUTS: f32 = 0.04;
@@ -88,7 +88,8 @@ impl MicApp {
             sounds,
             now: if unsaved { UNSAVED.into() } else { base },
             playing: false,
-            equal: false,
+            // The louder of two sounds seems the better one.
+            equal: true,
             through: Through::Plain,
             waits: false,
             hidden: None,
@@ -233,15 +234,15 @@ pub fn render(app: &MicApp, compare: &Comparison, window: &Window, cx: &mut Cont
     let order = compare.order();
     let rows = order.len().div_ceil(across);
     let there = app.state.compare.take.is_some();
-    // Before there is a take, the cards only say which sounds will be there.
+    // Before there is a take, the cards say what each sound is set to.
     let card_height = if !there {
-        if small { 42.0 } else { 72.0 }
+        if small { 42.0 } else { ((height - 420.0) / rows as f32).clamp(96.0, 210.0) }
     } else if small { 128.0 } else { (height * 0.46 / rows as f32).clamp(150.0, 250.0) };
     let mut cards = div().flex().flex_col().flex_none().gap(px(if small { 8. } else { 12. }));
     for (row, part) in order.chunks(across).enumerate() {
         let mut line = div().flex().gap(px(if small { 8. } else { 12. })).h(px(card_height));
         for (at, i) in part.iter().enumerate() {
-            line = line.child(card(app, compare, row * across + at, *i, small, cx));
+            line = line.child(card(app, compare, row * across + at, *i, small, window, cx));
         }
         // An empty place keeps the others as wide as those over them.
         line = line.children((part.len()..across).map(|_| div().flex_1().p(px(if small { 8. } else { 11. }))));
@@ -283,7 +284,7 @@ pub fn render(app: &MicApp, compare: &Comparison, window: &Window, cx: &mut Cont
         .min_h(px(if small { 0. } else { 560. }))
         .child(head)
         .child(stage(app, compare, small, cx).when(!small, |s| s.flex_1().min_h(px(170.))))
-        .child(options(app, compare, small, cx))
+        .when(there, |s| s.child(options(app, compare, small, cx)))
         .child(cards)
 }
 
@@ -295,11 +296,13 @@ fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicAp
         .flex_col()
         .rounded_md()
         .bg(theme::well())
+        // As thick as when it has a colour, so that the words to read stay where they are.
+        .border_2()
+        .border_color(theme::well())
         .map(|s| if small { s.p_3().gap_2() } else { s.p_4().gap_3() });
     if let Some(secs) = state.recording {
         let levels = app.history.borrow().latest(160);
         return bed
-            .border_2()
             .border_color(theme::red())
             .child(
                 div()
@@ -312,23 +315,24 @@ fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicAp
                             window.focus(&app.ground, cx);
                             app.send(Request::Take(false))
                         })
-                        .min_h(px(40.))
-                        .text_size(px(16.)),
+                        .min_h(px(44.))
+                        .px_5()
+                        .text_size(px(17.)),
                     )
                     .child(lamp(true, theme::red(), 13.))
                     .child(title("Talk now", 24.))
                     .child(div().flex_1())
                     .child(title(format!("{secs:.0} of {LONGEST:.0} seconds"), 19.)),
             )
-            .child(div().flex_1().min_h(px(44.)).child(waveform(levels, None, theme::red(), vec![], vec![])))
-            .child(prompt(small));
+            .child(prompt(small))
+            .child(div().flex_1().min_h(px(44.)).child(waveform(levels, None, theme::red(), vec![], vec![])));
     }
     if app.confirm == Some(Confirm::TakeInCall) {
         let who = app.hearing().join(" and ");
         return bed
-            .border_2()
             .border_color(theme::amber())
             .justify_center()
+            .items_center()
             .child(
                 div()
                     .flex()
@@ -374,7 +378,6 @@ fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicAp
             .into_any_element(),
         };
         return bed
-            .justify_center()
             .child(div().flex().flex_none().items_center().gap_4().child(record).child(div().min_w_0().child(why_not.unwrap_or("Ten seconds is enough. Say anything, or this:"))))
             .child(prompt(small))
             .children(failed)
@@ -403,7 +406,7 @@ fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicAp
             app.change_compare(cx, |c| c.playing = true);
         }))
         .child(canvas(move |bounds, _, _| seen.set(bounds), |_, (), _, _| {}).absolute().inset_0())
-        .child(shape(Some(take.heard.shape.clone()), ready.map(|h| h.shape.clone()), colour(place), played, 4.0));
+        .child(shape(Some(take.heard.shape.clone()), ready.map(|h| h.shape.clone()), colour(place), ready.map(|h| h.cuts.clone()).unwrap_or_default(), played, 4.0));
     let on = compare.playing;
     let side = if small { 48. } else { 64. };
     let play = div()
@@ -455,6 +458,7 @@ fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicAp
             .gap_4()
             .child(title(name, if small { 20. } else { 26. }).flex_1().min_w_0().truncate())
             .when(!small, |s| s.child(key(theme::text().opacity(0.34), "What you said")).child(key(colour(place), "What comes out")))
+            .when(!small && ready.is_some_and(|h| !h.cuts.is_empty()), |s| s.child(key(theme::amber(), "Words cut away")))
             .child(again),
     )
     .child(div().flex().flex_1().min_h(px(if small { 84. } else { 100. })).items_center().gap_4().child(play).child(picture.h_full()))
@@ -518,7 +522,7 @@ fn options(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<Mic
         })
 }
 
-fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool, window: &Window, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let (name, whole) = &compare.sounds[i];
     let hidden = compare.hidden.is_some();
     let state = &app.state.compare;
@@ -558,7 +562,7 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
         .p(px(5.))
         .child(match (&state.take, heard) {
             (Some(take), Some(heard)) => {
-                shape(Some(take.heard.shape.clone()), Some(heard.shape.clone()), colour(place), None, 3.0).into_any_element()
+                shape(Some(take.heard.shape.clone()), Some(heard.shape.clone()), colour(place), heard.cuts.clone(), None, 3.0).into_any_element()
             }
             (take, _) => div()
                 .size_full()
@@ -586,18 +590,17 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
                 .child(icon("check", 15., ink))
                 .child("In use"),
         )
-    } else if chosen {
+    } else {
         let words = if hidden { "This one" } else { "Use this" };
+        let (id, look) = if chosen { ("use-compared".into(), Look::InkChosen) } else { (format!("use-{}", place + 1), Look::Quiet) };
         foot.child(
-            button("use-compared", None, words, Look::InkChosen, cx, move |app, window, cx| {
+            button(id, None, words, look, cx, move |app, window, cx| {
                 cx.stop_propagation();
                 window.focus(&app.ground, cx);
                 app.use_compared(&pick, cx)
             })
             .tooltip(tip("From now on apps hear you with this sound.")),
         )
-    } else {
-        foot
     };
     let selector = id.clone();
     div()
@@ -627,6 +630,28 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
         .child(head)
         .when(!small && !hidden, |s| s.child(div().flex_none().text_size(px(14.)).line_height(px(18.)).truncate().opacity(0.88).child(what)))
         .when(there, |s| s.child(picture).child(foot))
+        .when(!there && !small, |s| s.child(settings(whole, window)))
+}
+
+/// What each step is set to, for before there is something to hear.
+fn settings(whole: &Whole, window: &Window) -> Div {
+    let tight = header::tight(window);
+    let row = |step: &sound_view::Step| {
+        let set = step.set_to(whole);
+        let name = if tight { sound_view::briefly(*step, "").0 } else { step.name() };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .child(div().flex_none().w(px(7.)).h(px(13.)).rounded(px(2.)).border_1().border_color(theme::text().opacity(0.4)).when(set.is_some(), |s| s.bg(step.colour())))
+            .child(div().flex_none().w(px(if tight { 58. } else { 84. })).when(set.is_none(), |s| s.text_color(theme::dim())).child(name))
+            .child(div().flex_1().min_w_0().truncate().when(set.is_none(), |s| s.text_color(theme::dim())).child(set.unwrap_or_else(|| "Off".into())))
+    };
+    div().flex().flex_1().min_h_0().overflow_hidden().gap_4().pt(px(4.)).children(
+        sound_view::Step::ALL[..8].chunks(4).map(|half| div().flex().flex_col().flex_1().min_w_0().children(half.iter().map(row))),
+    )
 }
 
 /// What the ear should notice, in numbers.
@@ -664,8 +689,8 @@ fn facts(heard: &Heard, small: bool) -> Stateful<Div> {
         })
 }
 
-/// The take in grey, and what comes out of it in colour, both from [`xdm100_core::compare::BOTTOM`] to 0 dB.
-fn shape(said: Option<Vec<u8>>, out: Option<Vec<u8>>, colour: Hsla, played: Option<f32>, step: f32) -> impl IntoElement {
+/// The take in grey, what comes out of it in colour, and a yellow mark over the words that are cut away, both from [`xdm100_core::compare::BOTTOM`] to 0 dB.
+fn shape(said: Option<Vec<u8>>, out: Option<Vec<u8>>, colour: Hsla, cuts: Vec<[f32; 2]>, played: Option<f32>, step: f32) -> impl IntoElement {
     canvas(|_, _, _| (), move |area, (), window, _| {
         let count = (f32::from(area.size.width) / step) as usize;
         let mut bars = |levels: &[u8], colour: Hsla, dim: f32| {
@@ -687,6 +712,12 @@ fn shape(said: Option<Vec<u8>>, out: Option<Vec<u8>>, colour: Hsla, played: Opti
         }
         if let Some(out) = &out {
             bars(out, colour, 0.55);
+        }
+        for [from, to] in cuts {
+            let wide = (area.size.width * (to - from)).max(px(3.));
+            let part = Bounds::new(point(area.left() + area.size.width * from, area.top()), gpui::size(wide, area.size.height));
+            window.paint_quad(gpui::fill(part, theme::amber().opacity(0.16)));
+            window.paint_quad(gpui::fill(Bounds::new(part.origin, gpui::size(wide, px(3.))), theme::amber()));
         }
         if let Some(played) = played {
             let head = Bounds::new(point(area.left() + area.size.width * played, area.top()), gpui::size(px(2.), area.size.height));
