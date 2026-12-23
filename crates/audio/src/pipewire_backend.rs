@@ -2,7 +2,7 @@
 //! sinks and sources ONLY while the mixer is enabled, leaving the raw XDM-100 untouched.
 //! With the mixer off, the mic captures and the Monitor playback stream open only while something
 //! needs them, and close after `DEMAND_HOLD` of quiet.
-use crate::{check::MicCheck, dsp::SAMPLE_RATE, engine::MixEngine, filter::{FilterSound, Introductions, LINK_GROUP, Linked, PULSE_STARTED, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring, tune::{Heard, Listener}};
+use crate::{check::MicCheck, dsp::SAMPLE_RATE, engine::MixEngine, filter::{FilterSound, Introductions, LINK_GROUP, Linked, PULSE_STARTED, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring, study::Part, taste::Taster, tune::{Heard, Listener}};
 use anyhow::{Context, Result};
 use pipewire::{
     self as pw,
@@ -34,6 +34,7 @@ use xdm100_core::{
     recording::RecorderState,
     settings::Sound,
     studio::{Studio, Tune},
+    study::Taste,
 };
 
 const BLOCK_FRAMES: usize = 256;
@@ -53,6 +54,8 @@ pub struct AudioSnapshot {
     pub actions: ActiveActions,
     pub recorder: RecorderState,
     pub check: Option<CheckState>,
+    /// A part of a recording is played over and over.
+    pub tasting: bool,
     /// Where the voice set-up is while it listens.
     pub tune: Option<Tune>,
     /// What it heard, when it has finished.
@@ -90,6 +93,10 @@ enum EngineCmd {
     MicCheckReplay,
     MicCheckAsCall(bool),
     Tune(bool),
+    Taste(Option<Taste>),
+    /// What there is to play.
+    TastePart(Option<Part>),
+    SeekTaste(f64),
     Shutdown,
 }
 
@@ -136,6 +143,18 @@ impl AudioHandle {
     /// What went wrong since the last call.
     pub fn take_error(&self) -> Option<String> {
         self.snapshot.lock().unwrap().error.take()
+    }
+
+    pub fn taste(&self, taste: Option<Taste>) {
+        let _ = self.tx.send(EngineCmd::Taste(taste));
+    }
+
+    pub fn taste_part(&self, part: Option<Part>) {
+        let _ = self.tx.send(EngineCmd::TastePart(part));
+    }
+
+    pub fn seek_taste(&self, seconds: f64) {
+        let _ = self.tx.send(EngineCmd::SeekTaste(seconds));
     }
 
     pub fn mic_check(&self, on: bool) {
@@ -266,6 +285,8 @@ struct GraphState {
     filter_sound: Arc<Mutex<FilterSound>>,
     filter_wanted: Demand,
     introductions: Introductions,
+    /// The part of the last study.
+    taste_part: Option<Part>,
 }
 
 impl GraphState {
@@ -742,6 +763,7 @@ fn run_pipewire_loop(
         filter_sound: Arc::default(),
         filter_wanted: Demand::default(),
         introductions: Introductions::default(),
+        taste_part: None,
     }));
 
     // Follow devices that are unplugged and plugged in again.
@@ -895,6 +917,27 @@ fn run_pipewire_loop(
                     }
                 }
                 EngineCmd::Tune(on) => st.engine.tune = on.then(Listener::default),
+                EngineCmd::Taste(None) => st.engine.taste = None,
+                EngineCmd::Taste(Some(taste)) => {
+                    let part = st.taste_part.clone();
+                    match (&mut st.engine.taste, part) {
+                        (Some(taster), _) => taster.set(taste),
+                        (none, Some(part)) => *none = Some(Taster::new(part, taste)),
+                        _ => {}
+                    }
+                }
+                EngineCmd::TastePart(part) => {
+                    match (&mut st.engine.taste, &part) {
+                        (Some(taster), Some(part)) => taster.set_part(part.clone()),
+                        (playing, _) => *playing = None,
+                    }
+                    st.taste_part = part;
+                }
+                EngineCmd::SeekTaste(seconds) => {
+                    if let Some(taster) = &mut st.engine.taste {
+                        taster.seek(seconds);
+                    }
+                }
                 EngineCmd::MicCheckReplay => {
                     if let Some(check) = &mut st.engine.check {
                         check.replay();
@@ -927,6 +970,7 @@ fn run_pipewire_loop(
             snap.actions = st.engine.active_actions();
             snap.recorder = st.engine.recorder.state();
             snap.check = st.engine.check.as_ref().map(MicCheck::state);
+            snap.tasting = st.engine.taste.is_some();
             snap.tune = st.engine.tune.as_ref().map(Listener::state);
             if err.is_some() {
                 snap.error = err;
@@ -949,7 +993,7 @@ fn run_pipewire_loop(
             let checks = engine.check.is_some() || engine.tune.is_some();
             let pads = !engine.mixer.enabled && engine.pads.is_busy();
             let records = !engine.mixer.enabled && engine.recorder.is_recording();
-            let plays = engine.recorder.is_auditioning();
+            let plays = engine.recorder.is_auditioning() || engine.taste.is_some();
             let mut changed = st.mics.update(checks || pads || records, DEMAND_HOLD, now);
             changed |= st.speakers.update(checks || pads || plays, DEMAND_HOLD, now);
             changed |= st.filter_wanted.update(sound.is_active(), FILTER_HOLD, now);

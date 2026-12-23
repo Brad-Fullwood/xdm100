@@ -201,7 +201,7 @@ pub(crate) fn age(created: u64) -> String {
 }
 
 /// The shape of the sound. `played` is how far through it is, from 0 to 1.
-fn waveform(peaks: Vec<f32>, played: Option<f32>, colour: Hsla, markers: Vec<f32>, cuts: Vec<[f32; 2]>) -> impl IntoElement {
+pub fn waveform(peaks: Vec<f32>, played: Option<f32>, colour: Hsla, markers: Vec<f32>, cuts: Vec<[f32; 2]>) -> impl IntoElement {
     // Drawn relative to its own loudest part, so a quiet recording is still visible.
     let top = peaks.iter().copied().fold(0.0f32, f32::max).max(0.02);
     canvas(|_, _, _| (), move |area, (), window, _| {

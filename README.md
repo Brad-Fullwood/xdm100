@@ -9,6 +9,7 @@ Linux software for the RØDE XDM-100 USB microphone. It replaces RØDE UNIFY, wh
 - **Mic.** Gain, rumble filter, noise gate, compressor, Aural Exciter and Big Bottom. These run inside the microphone, so every program hears the result. Gain assist listens for 8 seconds and sets the gain. Sounds can be saved as presets.
 - **Set up my voice.** Stay quiet for 3 seconds, then read a few lines aloud. It measures your room and your voice, sets the gain, the filters, the equaliser and the compressor to match, and says what it found. One click puts your old sound back.
 - **Studio sound.** Noise removal, an equaliser with a live spectrum, a de-esser and a steady level. It runs on the computer. Programs keep using the ordinary "XDM-100" microphone and hear the result.
+- **Voice.** Shows a recording of your voice as a landscape in 3D, with your words along its edge and the melody of your voice above it. Play it, switch between the plain and the studio sound while it plays, and hear it as a call, a colleague's laptop or a phone would play it. Turn a dial and the land changes shape. The page also says in plain words how high, lively, fast, sharp and noisy the voice is. "Live" draws what you say as you say it.
 - **Mic check.** Plays back what you say each time you stop talking, so you can compare settings while it plays. "Like a call" plays it at the quality a call sends.
 - **Voice effects.** Reverb, echo, pitch, robot, megaphone and disguise. These run on the computer, so programs hear them through the ordinary microphone too. The window lists the programs that are using a microphone and lets you choose, for each one, the plain XDM-100 or a mix with the effects.
 - **Mixer.** Combines the microphone, programs and pads, with a separate blend for a stream, a call, recordings, speakers and headphones. While it is on, it adds PipeWire devices whose names start with "Mixer:". They go away when it is turned off. The XDM-100 itself stays available as a normal microphone.
@@ -18,6 +19,8 @@ Linux software for the RØDE XDM-100 USB microphone. It replaces RØDE UNIFY, wh
 - **Transcripts.** Get the text of a recording, read along while it plays, search in it, and cross out words that saved copies leave out. The recording itself keeps everything.
 - **Dictation.** Press a key, speak, and the words are typed into the focused window, or put on the clipboard on desktops that do not let apps type. Both use a speech model that you download once (672 MB) and that runs on your computer. Nothing you say is sent anywhere.
 - **Firmware.** Downloads the update from RØDE, tries it on a simulated microphone and installs it.
+
+![The Voice page, with a public domain reading from LibriVox](docs/images/voice.png)
 
 ![The Calls page](docs/images/calls.png)
 

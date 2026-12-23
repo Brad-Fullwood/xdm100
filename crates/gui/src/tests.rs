@@ -22,7 +22,8 @@ use xdm100_core::{
     protocol::{Effect, Firmware},
     recording::RecordingEntry,
     settings::{Param, Settings},
-    studio::{Finding, Grade, Studio, Tune, TuneReport, TuneStep},
+    studio::{Finding, Grade, SPECTRUM, Studio, Tune, TuneReport, TuneStep},
+    study::{Change, Portrait, Study, StudyRequest, Taste, Through},
     words::{Dictation, Model, Said, Transcript, Who, Word, WordsSettings, WordsState},
 };
 
@@ -387,6 +388,7 @@ fn recording(name: &str, created_unix: u64) -> RecordingEntry {
         tracks: Default::default(),
         sample_rate: 48000,
         markers: Vec::new(),
+        voice_file: None,
         loudness: Some(-16.0),
         levelled_db: Some(30.0),
         peaks: vec![0.5; 100],
@@ -1086,4 +1088,147 @@ fn dictation_options_and_names_are_saved(cx: &mut TestAppContext) {
         last,
         Some(WordsSettings { vocabulary: vec!["Business Central".into()], type_text: false, transcribe_new: false })
     );
+}
+
+fn study(from: f64, studio: Studio) -> Study {
+    let rows = 480;
+    let hill = |i: usize| if (100..400).contains(&(i / SPECTRUM)) { 180 } else { 60 };
+    Study {
+        dir: "/recordings/one".into(),
+        from,
+        secs: 12.0,
+        untouched: true,
+        total: 60.0,
+        before: (0..rows * SPECTRUM).map(hill).collect(),
+        after: (0..rows * SPECTRUM).map(|i| hill(i) / 2).collect(),
+        pitch: vec![110.0; rows],
+        portrait: Portrait {
+            speech: 12.5,
+            pitch: Some([85.0, 110.0, 150.0]),
+            melody: 2.0,
+            pace: Some(4.0),
+            pauses: 9.0,
+            noise: 30.0,
+            echo: Some(0.3),
+        },
+        change: Change {
+            tone: vec![(100.0, [4.0, 2.0]), (1000.0, [0.0, 0.0]), (8000.0, [-4.0, 0.0])],
+            sharp: Some([-9.0, -14.0]),
+            noise: [30.0, 55.0],
+        },
+        fitted: Some(Studio { on: true, ..Studio::default() }),
+        studio,
+        error: None,
+    }
+}
+
+/// The Voice page with a recording of a minute on it.
+fn voice_page(cx: &mut TestAppContext) -> (Entity<MicApp>, Sent, &mut VisualTestContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Voice);
+    tell(&app, cx, Event::Recordings(vec![recording("one", 1)]));
+    let wanted = last_study(&sent);
+    assert_eq!((wanted.dir.to_str(), wanted.from), (Some("/recordings/one"), None));
+    tell(&app, cx, Event::Study(Box::new(study(20.0, wanted.studio))));
+    (app, sent, cx)
+}
+
+fn last_study(sent: &Sent) -> StudyRequest {
+    let asked = sent.service.try_iter().filter_map(|r| if let Request::Study(s) = r { Some(s) } else { None });
+    asked.last().expect("a Study request")
+}
+
+fn last_taste(sent: &Sent) -> Option<Taste> {
+    let asked = sent.service.try_iter().filter_map(|r| if let Request::Taste(t) = r { Some(t) } else { None });
+    asked.last().expect("a Taste request")
+}
+
+#[gpui::test]
+fn the_voice_page_draws_a_recording_at_every_size(cx: &mut TestAppContext) {
+    let (_, _, cx) = voice_page(cx);
+    for (width, height) in [(1280., 3600.), (1160., 3600.), (760., 3600.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        for id in ["land", "lab-before", "lab-after", "lab-play", "lab-strip", "try-fitted", "lab-record"] {
+            let at = centre(cx, id);
+            assert!(at.x < px(width) && at.x > px(0.), "{id} is off the edge at {width}");
+        }
+    }
+}
+
+#[gpui::test]
+fn both_sounds_play_from_where_the_land_is_clicked(cx: &mut TestAppContext) {
+    let (app, sent, cx) = voice_page(cx);
+    click(cx, "lab-play");
+    assert!(!last_taste(&sent).expect("a sound").processed);
+    click(cx, "lab-after");
+    assert!(last_taste(&sent).expect("a sound").processed);
+    click(cx, "lab-through-2");
+    assert_eq!(last_taste(&sent).expect("a sound").through, Through::Laptop);
+    let front = centre(cx, "land") + point(px(0.), px(120.));
+    cx.simulate_click(front, Modifiers::default());
+    let sought = requests(&sent);
+    assert!(matches!(sought.as_slice(), [Request::SeekTaste(at)] if (1.0..11.0).contains(at)), "{sought:?}");
+    click(cx, "lab-play");
+    assert_eq!(last_taste(&sent), None);
+    // Leaving the page is silence too.
+    click(cx, "lab-play");
+    app.update(cx, |app, cx| app.open_page(Page::Pads, cx));
+    assert_eq!(last_taste(&sent), None);
+}
+
+#[gpui::test]
+fn a_drag_turns_the_land_and_plays_nothing(cx: &mut TestAppContext) {
+    let (_, sent, cx) = voice_page(cx);
+    let from = centre(cx, "land");
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(from + point(px(80.), px(10.)), MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(from + point(px(80.), px(10.)), MouseButton::Left, Modifiers::default());
+    assert_eq!(requests(&sent), []);
+}
+
+#[gpui::test]
+fn a_tried_sound_is_heard_by_others_only_when_it_is_used(cx: &mut TestAppContext) {
+    let (app, sent, cx) = voice_page(cx);
+    drag(cx, Control::TryBand(3), 40.0, Modifiers::default());
+    let sent_so_far = requests(&sent);
+    assert!(!sent_so_far.iter().any(|r| matches!(r, Request::SetStudio(_))), "{sent_so_far:?}");
+    let first = sent_so_far.iter().find_map(|r| if let Request::Study(s) = r { Some(s.clone()) } else { None });
+    // One question at a time, and the answer brings the last one.
+    tell(&app, cx, Event::Study(Box::new(study(20.0, first.expect("a study").studio))));
+    let last = last_study(&sent);
+    assert_eq!(last.from, Some(20.0));
+    assert!(last.studio.eq.bands[3].gain > 3.0);
+    click(cx, "use-try");
+    assert_eq!(last_studio(&sent), last.studio);
+    tell(&app, cx, Event::Study(Box::new(study(20.0, last.studio))));
+    click(cx, "try-fitted");
+    assert!(last_study(&sent).studio.on);
+}
+
+#[gpui::test]
+fn another_part_of_a_long_recording_is_looked_at(cx: &mut TestAppContext) {
+    let (_, sent, cx) = voice_page(cx);
+    click(cx, "lab-strip");
+    let from = last_study(&sent).from.expect("a place");
+    assert!((from - 24.0).abs() < 1.5, "{from}");
+}
+
+#[gpui::test]
+fn without_a_recording_the_voice_is_live_and_a_sample_can_be_made(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Voice);
+    assert!(app.read_with(cx, |app, _| app.lab.live));
+    click(cx, "lab-record");
+    let asked = requests(&sent);
+    assert!(asked.iter().any(|r| matches!(r, Request::RecordStart { .. })), "{asked:?}");
+    app.update(cx, |app, cx| {
+        let mut state = app.state.clone();
+        state.recorder.recording = true;
+        app.receive(Update::Service(Event::State(state)), cx);
+    });
+    cx.run_until_parked();
+    click(cx, "lab-stop");
+    assert!(requests(&sent).contains(&Request::RecordStop));
+    tell(&app, cx, Event::Recordings(vec![recording("one", 1)]));
+    assert_eq!(last_study(&sent).dir.to_str(), Some("/recordings/one"));
+    assert!(!app.read_with(cx, |app, _| app.lab.live));
 }

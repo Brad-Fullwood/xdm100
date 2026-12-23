@@ -2,7 +2,7 @@
 //!
 //! libopus itself, because every imitation (a low-pass and some noise) sounds like something else.
 use crate::dsp::SAMPLE_RATE;
-use opus::{Application, Bitrate, Channels, Decoder, Encoder};
+use opus::{Application, Bandwidth, Bitrate, Channels, Decoder, Encoder};
 use std::collections::VecDeque;
 
 /// Opus packets of 20 ms, the length nearly every call program sends.
@@ -21,6 +21,17 @@ pub struct CallCodec {
 }
 
 impl CallCodec {
+    /// One packet, and what the encoder looks ahead.
+    pub const DELAY: usize = PACKET + SAMPLE_RATE as usize * 65 / 10_000;
+
+    /// The narrow band of a telephone, at the rate of a mobile phone.
+    pub fn phone() -> Result<Self, opus::Error> {
+        let mut codec = Self::new()?;
+        codec.encoder.set_max_bandwidth(Bandwidth::Narrowband)?;
+        codec.encoder.set_bitrate(Bitrate::Bits(12_000))?;
+        Ok(codec)
+    }
+
     pub fn new() -> Result<Self, opus::Error> {
         let mut encoder = Encoder::new(SAMPLE_RATE as u32, Channels::Mono, Application::Voip)?;
         encoder.set_bitrate(Bitrate::Bits(BITS_PER_SECOND))?;

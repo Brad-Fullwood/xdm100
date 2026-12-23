@@ -63,12 +63,12 @@ impl Default for Listener {
     }
 }
 
-fn level(sound: &[f32]) -> f32 {
+pub(crate) fn level(sound: &[f32]) -> f32 {
     10.0 * (sound.iter().map(|s| s * s).sum::<f32>() / sound.len().max(1) as f32 + 1e-14).log10()
 }
 
 /// The value that this part of the list lies below.
-fn rank(values: &[f32], part: f32) -> f32 {
+pub(crate) fn rank(values: &[f32], part: f32) -> f32 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f32::total_cmp);
     sorted.get((sorted.len().saturating_sub(1) as f32 * part) as usize).copied().unwrap_or(-140.0)
@@ -169,13 +169,13 @@ const FFT: usize = 4096;
 const HOP: usize = FFT / 2;
 
 /// Power in each bin, averaged over the frames that `keep` takes.
-struct Spectra {
+pub(crate) struct Spectra {
     /// One spectrum for each hop.
     frames: Vec<Vec<f32>>,
 }
 
 impl Spectra {
-    fn of(sound: &[f32]) -> Self {
+    pub fn of(sound: &[f32]) -> Self {
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT);
         let window: Vec<f32> =
             (0..FFT).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / FFT as f32).cos()).collect();
@@ -194,7 +194,7 @@ impl Spectra {
         Self { frames }
     }
 
-    fn mean(&self, keep: impl Fn(&[f32]) -> bool) -> Vec<f32> {
+    pub fn mean(&self, keep: impl Fn(&[f32]) -> bool) -> Vec<f32> {
         let mut sum = vec![0.0; FFT / 2 + 1];
         let mut count = 0usize;
         for frame in self.frames.iter().filter(|f| keep(f)) {
@@ -214,7 +214,7 @@ fn power(spectrum: &[f32], from: f32, to: f32) -> f32 {
     spectrum[bin(from)..=bin(to).min(FFT / 2)].iter().sum()
 }
 
-fn db(power: f32) -> f32 {
+pub(crate) fn db(power: f32) -> f32 {
     10.0 * (power + 1e-14).log10()
 }
 
@@ -259,7 +259,7 @@ const USUAL: [(f32, f32); 21] = [
 ];
 
 /// How much more of each third of an octave this voice has than usual, in dB.
-fn against_usual(voice: &[f32], room: &[f32]) -> Vec<(f32, f32)> {
+pub(crate) fn against_usual(voice: &[f32], room: &[f32]) -> Vec<(f32, f32)> {
     let third = 2f32.powf(1.0 / 6.0);
     let mut over: Vec<(f32, f32)> = USUAL
         .iter()
@@ -283,7 +283,7 @@ fn average(over: &[(f32, f32)], from: f32, to: f32) -> f32 {
 
 /// Seconds a sound needs to fall by 60 dB in this room, from how fast the voice falls after words.
 /// Words also fade by themselves, so the fastest falls say most about the room.
-fn echo(speech: &[f32], floor: f32) -> Option<f32> {
+pub(crate) fn echo(speech: &[f32], floor: f32) -> Option<f32> {
     const STEP: usize = RATE / 100;
     // Over 30 ms, because shorter ones jump about within a word.
     let levels: Vec<f32> = speech.windows(3 * STEP).step_by(STEP).map(level).collect();
@@ -319,6 +319,62 @@ fn echo(speech: &[f32], floor: f32) -> Option<f32> {
 
 fn finding(grade: Grade, what: &str, heard: String, advice: impl Into<String>) -> Finding {
     Finding { grade, what: what.into(), heard, advice: advice.into() }
+}
+
+/// How much noise removal a voice needs that is this many dB louder than the noise.
+fn clean_for(over: f32) -> f32 {
+    let clean = ((50.0 - over) / 25.0).clamp(0.0, 1.0) * 45.0 + 45.0;
+    (clean / 5.0).round() * 5.0
+}
+
+/// How loud the S sounds are against the voice in dB, from frames with most of their power up high.
+pub(crate) fn sharpness(speech: &Spectra, voice: &[f32], start: f32) -> Option<f32> {
+    let hiss: Vec<f32> = speech
+        .frames
+        .iter()
+        .filter(|f| power(f, 4500.0, 11_000.0) > power(f, 200.0, 3500.0))
+        .map(|f| db(power(f, 4500.0, 11_000.0)))
+        .filter(|l| *l > start)
+        .collect();
+    (hiss.len() >= 3).then(|| rank(&hiss, 0.8) - db(voice.iter().sum()))
+}
+
+/// Studio sound for a voice.
+pub(crate) struct Fitted {
+    pub studio: Studio,
+    pub usual: Vec<(f32, f32)>,
+}
+
+/// `voice` and `still` are the mean spectra with and without speech, `start` is the level that speech
+/// starts at, and `over` is how far speech is above the noise.
+pub(crate) fn fit(speech: &Spectra, voice: &[f32], still: &[f32], start: f32, over: f32) -> Fitted {
+    // Tone: go half of the way to the usual voice, and a little over it where words are told apart.
+    let usual = against_usual(voice, still);
+    let mut studio = Studio { on: true, ..Studio::default() };
+    let parts = [(100.0, 160.0), (200.0, 400.0), (800.0, 1250.0), (2500.0, 5000.0), (8000.0, 10_000.0)];
+    let extra = [0.0, -0.5, 0.0, 1.5, 0.5];
+    // More low end soon sounds thick, and more nose never helps.
+    let most = [2.5, 0.5, 0.5, 4.0, 3.0];
+    for (((band, (from, to)), extra), most) in studio.eq.bands.iter_mut().zip(parts).zip(extra).zip(most) {
+        let off = average(&usual, from, to);
+        // There is nothing here to lift.
+        let gain = if off < -18.0 { 0.0 } else { (extra - off * 0.5).clamp(-5.0, most) };
+        band.gain = f64::from((gain * 2.0).round() / 2.0);
+    }
+    // Lifting the top also lifts the hiss.
+    if over < 35.0 {
+        studio.eq.bands[4].gain = studio.eq.bands[4].gain.min(1.0);
+    }
+    studio.eq.on = true;
+
+    let over_it = sharpness(speech, voice, start).unwrap_or(-40.0) + 11.0;
+    studio.deess.on = over_it > 0.0;
+    studio.deess.amount = f64::from((over_it / 9.0).clamp(0.0, 1.0) * 45.0 + 40.0).round();
+    studio.clean.on = true;
+    studio.clean.amount = f64::from(clean_for(over));
+    studio.steady.on = true;
+    studio.steady.amount = 70.0;
+    Fitted { studio, usual }
 }
 
 /// `gain_db` is the input gain during the recording.
@@ -376,7 +432,6 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
     // Noise.
     let mean = |levels: &[f32]| db(levels.iter().map(|l| 10f32.powf(l / 10.0)).sum::<f32>() / levels.len() as f32);
     let over = mean(&voiced) - floor;
-    let clean = ((50.0 - over) / 25.0).clamp(0.0, 1.0) * 45.0 + 45.0;
     let grade = match over {
         o if o >= 42.0 => Grade::Good,
         o if o >= 28.0 => Grade::Fair,
@@ -387,7 +442,7 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
         grade,
         "Noise",
         format!("{how}: your voice is {over:.0} dB louder than the room."),
-        format!("Noise removal is on at {:.0}%, for fans and also for keys.", (clean / 5.0).round() * 5.0),
+        format!("Noise removal is on at {:.0}%, for fans and also for keys.", clean_for(over)),
     ));
 
     let (room, speech) = (Spectra::of(&heard.room), Spectra::of(&heard.speech));
@@ -428,24 +483,7 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
         findings.push(finding(grade, "Echo", how.into(), advice));
     }
 
-    // Tone: go half of the way to the usual voice, and a little over it where words are told apart.
-    let usual = against_usual(&voice, &still);
-    let mut studio = Studio { on: true, ..Studio::default() };
-    let parts = [(100.0, 160.0), (200.0, 400.0), (800.0, 1250.0), (2500.0, 5000.0), (8000.0, 10_000.0)];
-    let extra = [0.0, -0.5, 0.0, 1.5, 0.5];
-    // More low end soon sounds thick, and more nose never helps.
-    let most = [2.5, 0.5, 0.5, 4.0, 3.0];
-    for (((band, (from, to)), extra), most) in studio.eq.bands.iter_mut().zip(parts).zip(extra).zip(most) {
-        let off = average(&usual, from, to);
-        // There is nothing here to lift.
-        let gain = if off < -18.0 { 0.0 } else { (extra - off * 0.5).clamp(-5.0, most) };
-        band.gain = f64::from((gain * 2.0).round() / 2.0);
-    }
-    // Lifting the top also lifts the hiss.
-    if over < 35.0 {
-        studio.eq.bands[4].gain = studio.eq.bands[4].gain.min(1.0);
-    }
-    studio.eq.on = true;
+    let Fitted { studio, usual } = fit(&speech, &voice, &still, start, over);
     let names = ["body", "mud", "nose", "clarity", "air"];
     let most = |sign: f64| {
         let bands = studio.eq.bands.iter().zip(names);
@@ -472,18 +510,6 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
         },
     ));
 
-    // S sounds: frames with most of their power up high.
-    let speaking = db(voice.iter().sum());
-    let hiss: Vec<f32> = speech
-        .frames
-        .iter()
-        .filter(|f| power(f, 4500.0, 11_000.0) > power(f, 200.0, 3500.0))
-        .map(|f| db(power(f, 4500.0, 11_000.0)))
-        .filter(|l| *l > start)
-        .collect();
-    let sharp = if hiss.len() >= 3 { rank(&hiss, 0.8) - speaking } else { -40.0 };
-    studio.deess.on = sharp > -11.0;
-    studio.deess.amount = f64::from(((sharp + 11.0) / 9.0).clamp(0.0, 1.0) * 45.0 + 40.0).round();
     if studio.deess.on {
         findings.push(finding(
             Grade::Fair,
@@ -492,8 +518,6 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
             format!("The de-esser softens them, at {:.0}%.", studio.deess.amount),
         ));
     }
-    studio.clean.on = true;
-    studio.clean.amount = f64::from((clean / 5.0).round() * 5.0);
 
     // The compressor in the mic evens out syllables, and steady level the minutes.
     let (usual_level, loud_level) = (rank(&voiced, 0.5) + shift, rank(&voiced, 0.95) + shift);
@@ -505,8 +529,6 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
     sound.set(Param::CompressorAttack, 10.0);
     sound.set(Param::CompressorRelease, 150.0);
     sound.set(Param::CompressorGain, f64::from(((loud_level - threshold) * 0.4).clamp(0.0, 4.0).round()));
-    studio.steady.on = true;
-    studio.steady.amount = 70.0;
     let swing = rank(&voiced, 0.90) - rank(&voiced, 0.50);
     findings.push(finding(
         Grade::Good,

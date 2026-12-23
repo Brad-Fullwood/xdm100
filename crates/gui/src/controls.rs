@@ -19,7 +19,7 @@ use xdm100_core::{
     gain,
     mixer::{FADER, Mix},
     settings::{MONITOR_LEVEL, Param, Spec},
-    studio::{AMOUNT, EQ_FREQ, EQ_GAIN, EQ_Q, Eq},
+    studio::{AMOUNT, BANDS, EQ_FREQ, EQ_GAIN, EQ_Q, Eq},
 };
 
 /// Everything with a dial or a fader.
@@ -30,6 +30,9 @@ pub enum Control {
     Param(Param),
     /// The dial of a studio sound module.
     Studio(Module),
+    /// The same two on the Voice page, where they change only what is tried.
+    Try(Module),
+    TryBand(usize),
     /// A point of the equaliser.
     BandGain(usize),
     BandFreq(usize),
@@ -74,6 +77,16 @@ impl Control {
             Self::MonitorLevel => MONITOR_LEVEL,
             Self::Param(param) => param.spec(),
             Self::Studio(_) => AMOUNT,
+            Self::Try(module) => Spec {
+                label: match module {
+                    Module::Clean => "Noise removal",
+                    Module::Deess => "De-esser",
+                    Module::Steady => "Steady level",
+                },
+                default: 0.0,
+                ..AMOUNT
+            },
+            Self::TryBand(i) => Spec { label: BANDS[i].0, default: 0.0, ..EQ_GAIN },
             Self::BandGain(i) => Spec { default: Eq::default().bands[i].gain, ..EQ_GAIN },
             Self::BandFreq(i) => Spec { default: Eq::default().bands[i].freq, ..EQ_FREQ },
             Self::BandWidth(i) => Spec { label: "Focus", default: Eq::default().bands[i].q, ..EQ_Q },
@@ -122,12 +135,13 @@ impl Control {
                 BigBottomDrive => "How much warmth is added.",
                 BigBottomTune => "The pitch of the warmth. Lower is deeper.",
             },
-            Self::Studio(Module::Clean) => {
+            Self::TryBand(i) => BANDS[i].1,
+            Self::Studio(Module::Clean) | Self::Try(Module::Clean) => {
                 "How much of the noise goes. At 100% a very noisy room can make your voice sound \
                  thin, so use what you need."
             }
-            Self::Studio(Module::Deess) => "How much a sharp S is turned down.",
-            Self::Studio(Module::Steady) => {
+            Self::Studio(Module::Deess) | Self::Try(Module::Deess) => "How much a sharp S is turned down.",
+            Self::Studio(Module::Steady) | Self::Try(Module::Steady) => {
                 "How closely your loudness is held. Lower keeps more of the difference between \
                  quiet and loud."
             }

@@ -6,6 +6,7 @@ use crate::{
     pads::PadEngine,
     recorder::Recorder,
     studio::StudioChain,
+    taste::Taster,
     voice_fx::VoiceFxProcessor,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -34,6 +35,8 @@ pub struct MixEngine {
     pub recorder: Recorder,
     /// Set while the mic check is on.
     pub check: Option<MicCheck>,
+    /// Set while a part of a recording is played over and over.
+    pub taste: Option<Taster>,
     /// Set while the voice set-up listens.
     pub tune: Option<Listener>,
     dsp: HashMap<Source, ChannelDsp>,
@@ -57,6 +60,7 @@ impl MixEngine {
             pads: PadEngine::new(),
             recorder: Recorder::new(),
             check: None,
+            taste: None,
             tune: None,
             dsp: HashMap::new(),
             voice_fx: HashMap::new(),
@@ -163,6 +167,7 @@ impl MixEngine {
                     check.hear(&buf);
                 }
                 let mut mono: Vec<f32> = buf.iter().map(|f| (f[0] + f[1]) / 2.0).collect();
+                self.recorder.push_voice(&mono);
                 self.chain.process(&mut mono, &self.studio);
                 for (to, s) in buf.iter_mut().zip(mono) {
                     *to = [s; 2];
@@ -278,6 +283,10 @@ impl MixEngine {
 
             if mix == Mix::Monitor {
                 self.recorder.mix_audition(&mut bus);
+                if let Some(taste) = &mut self.taste {
+                    taste.play(&mut bus);
+                    meters.taste = Some(taste.position());
+                }
                 if let Some(check) = &mut self.check {
                     check.play(&mut bus, &self.studio, &effective_voice);
                 }

@@ -272,24 +272,66 @@ impl Limiter {
 
 const FFT: usize = 2048;
 
-/// Levels over frequency of the last 43 ms, falling slowly enough to look at.
-struct Spectrum {
+pub const QUIET_DB: f32 = -100.0;
+
+/// Levels over frequency of 43 ms of sound.
+pub(crate) struct Look {
     fft: Arc<dyn RealToComplex<f32>>,
+    window: Vec<f32>,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        let turn = |i: usize| std::f32::consts::TAU * i as f32 / FFT as f32;
+        Self {
+            fft: RealFftPlanner::new().plan_fft_forward(FFT),
+            window: (0..FFT).map(|i| 0.5 - 0.5 * turn(i).cos()).collect(),
+        }
+    }
+}
+
+impl Look {
+    pub const LENGTH: usize = FFT;
+
+    /// [`SPECTRUM`] levels in dB for [`Self::LENGTH`] frames.
+    pub fn levels(&mut self, sound: &[f32]) -> Vec<f32> {
+        let mut block: Vec<f32> = sound.iter().zip(&self.window).map(|(s, w)| s * w).collect();
+        let mut bins = vec![Complex32::default(); FFT / 2 + 1];
+        if self.fft.process(&mut block, &mut bins).is_err() {
+            return vec![QUIET_DB; SPECTRUM];
+        }
+        let half_step = (spectrum_freq(1) / spectrum_freq(0)).sqrt();
+        let bin = |freq: f64| freq * FFT as f64 / f64::from(SAMPLE_RATE);
+        let size = |i: usize| bins.get(i).map_or(0.0, |c| c.norm()) * 4.0 / FFT as f32;
+        (0..SPECTRUM)
+            .map(|point| {
+                let at = spectrum_freq(point);
+                let (low, high) = (bin(at / half_step), bin(at * half_step));
+                // Low notes are finer than the bins, so read between two of them.
+                let now = if high - low < 1.0 {
+                    let left = bin(at) as usize;
+                    let part = (bin(at) - left as f64) as f32;
+                    size(left) * (1.0 - part) + size(left + 1) * part
+                } else {
+                    (low.round() as usize..=high.round() as usize).map(size).fold(0.0, f32::max)
+                };
+                lin_to_db(now).clamp(QUIET_DB, 0.0)
+            })
+            .collect()
+    }
+}
+
+/// The last levels, falling slowly enough to look at.
+struct Spectrum {
+    look: Look,
     heard: VecDeque<f32>,
     levels: Vec<f32>,
     blocks: u32,
 }
 
-pub const QUIET_DB: f32 = -100.0;
-
 impl Default for Spectrum {
     fn default() -> Self {
-        Self {
-            fft: RealFftPlanner::new().plan_fft_forward(FFT),
-            heard: vec![0.0; FFT].into(),
-            levels: vec![QUIET_DB; SPECTRUM],
-            blocks: 0,
-        }
+        Self { look: Look::default(), heard: vec![0.0; FFT].into(), levels: vec![QUIET_DB; SPECTRUM], blocks: 0 }
     }
 }
 
@@ -301,27 +343,7 @@ impl Spectrum {
         if !self.blocks.is_multiple_of(3) {
             return;
         }
-        let window = |i: usize| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / FFT as f32).cos();
-        let mut block: Vec<f32> = self.heard.iter().enumerate().map(|(i, s)| s * window(i)).collect();
-        let mut bins = vec![Complex32::default(); FFT / 2 + 1];
-        if self.fft.process(&mut block, &mut bins).is_err() {
-            return;
-        }
-        let half_step = (spectrum_freq(1) / spectrum_freq(0)).sqrt();
-        let bin = |freq: f64| freq * FFT as f64 / f64::from(SAMPLE_RATE);
-        for (point, level) in self.levels.iter_mut().enumerate() {
-            let at = spectrum_freq(point);
-            let (low, high) = (bin(at / half_step), bin(at * half_step));
-            let size = |i: usize| bins.get(i).map_or(0.0, |c| c.norm()) * 4.0 / FFT as f32;
-            // Low notes are finer than the bins, so read between two of them.
-            let now = if high - low < 1.0 {
-                let left = bin(at) as usize;
-                let part = (bin(at) - left as f64) as f32;
-                size(left) * (1.0 - part) + size(left + 1) * part
-            } else {
-                (low.round() as usize..=high.round() as usize).map(size).fold(0.0, f32::max)
-            };
-            let now = lin_to_db(now).max(QUIET_DB);
+        for (level, now) in self.levels.iter_mut().zip(self.look.levels(self.heard.make_contiguous())) {
             *level = now.max(*level + (now - *level) * 0.18);
         }
     }

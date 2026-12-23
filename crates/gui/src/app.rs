@@ -4,6 +4,8 @@ use crate::{
     controls::{Control, Grab},
     dictation_view, firmware_view, header,
     hero::{self, Shared},
+    lab::Lab,
+    lab_view,
     light::{Screen, Trail},
     mic_view, mixer_view, pads_view, recordings_view, studio_view, theme,
     transcript_view::Reading,
@@ -49,6 +51,7 @@ pub const SILENT: f32 = -120.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Mic,
+    Voice,
     Calls,
     Recordings,
     Dictation,
@@ -58,8 +61,9 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Mic,
+        Self::Voice,
         Self::Calls,
         Self::Recordings,
         Self::Dictation,
@@ -72,6 +76,7 @@ impl Page {
     pub fn name(self) -> &'static str {
         match self {
             Self::Mic => "mic",
+            Self::Voice => "voice",
             Self::Calls => "calls",
             Self::Dictation => "dictation",
             Self::Mixer => "mixer",
@@ -181,6 +186,7 @@ pub struct MicApp {
     pub(crate) held_pad: Option<u8>,
     pub(crate) recordings: Vec<RecordingEntry>,
     pub(crate) selected_recording: Option<PathBuf>,
+    pub(crate) lab: Lab,
     pub(crate) tracks: Tracks,
     pub(crate) export_preset: ExportPreset,
     pub(crate) export_format: ExportFormat,
@@ -297,6 +303,7 @@ impl MicApp {
             held_pad: None,
             recordings: Vec::new(),
             selected_recording: None,
+            lab: Lab::new(),
             tracks: Tracks::Stereo,
             export_preset: ExportPreset::Spotify,
             export_format: ExportFormat::Mp3 { kbps: 320 },
@@ -401,6 +408,10 @@ impl MicApp {
                 }
                 let [before, after] = meters.studio.peaks;
                 self.trail.borrow_mut().hear(before, after);
+                if self.page == Page::Voice {
+                    self.lab.land.borrow_mut().hear(&meters.studio);
+                }
+                self.hear_taste(meters.taste);
                 self.studio_meters = meters.studio;
                 self.output_trail.borrow_mut().hear(meters.output, meters.output);
                 update_all(&mut self.channel_meters, meters.channels);
@@ -416,6 +427,7 @@ impl MicApp {
                     self.select_recording(newest(&list), cx);
                 }
                 self.recordings = list;
+                self.look_at_voice();
             }
             Update::Service(Event::ExportResult { output, error }) => {
                 let text = self.reading.saving.take_if(|path| !self.exporting || Some(&*path) == output.as_ref());
@@ -447,6 +459,7 @@ impl MicApp {
             Update::Service(Event::Transcript { dir, transcript }) => {
                 self.receive_transcript(dir, transcript);
             }
+            Update::Service(Event::Study(study)) => self.receive_study(*study),
             Update::Gain(gain) => {
                 if !recent(self.gain_edited) {
                     self.gain = gain;
@@ -505,8 +518,8 @@ impl MicApp {
     }
 
     /// The spectra cost some work, so the service sends them only to the page that draws them.
-    fn watch_sound(&self) {
-        self.send(Request::Spectrum(self.page == Page::Mic));
+    pub(crate) fn watch_sound(&self) {
+        self.send(Request::Spectrum(self.page == Page::Mic || (self.page == Page::Voice && self.lab.live)));
     }
 
     pub(crate) fn edit_mixer(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Mixer)) {
@@ -575,6 +588,7 @@ impl MicApp {
         self.renaming = None;
         self.confirm = None;
         self.open_transcript();
+        self.look_at_voice();
         cx.notify();
     }
 
@@ -588,6 +602,9 @@ impl MicApp {
     }
 
     pub fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.lab.playing && page != Page::Voice {
+            self.play_taste(false, cx);
+        }
         self.page = page;
         self.watch_sound();
         self.menu = None;
@@ -603,6 +620,11 @@ impl MicApp {
                 let _ = self.workers.firmware.send(FirmwareRequest::Check);
             }
             Page::Calls => self.send(Request::ListCalls),
+            Page::Voice => {
+                self.send(Request::ListRecordings);
+                self.open_transcript();
+                self.look_at_voice();
+            }
             Page::Mic | Page::Pads | Page::Dictation => {}
         }
         cx.notify();
@@ -825,6 +847,7 @@ impl MicApp {
                 }
                 module.of(s).amount = value;
             }),
+            Control::Try(_) | Control::TryBand(_) => self.turn_try(control, value, cx),
             Control::BandGain(i) => self.edit_band(i, cx, |b| b.gain = value),
             Control::BandFreq(i) => self.edit_band(i, cx, |b| b.freq = value),
             Control::BandWidth(i) => self.edit_band(i, cx, |b| b.q = value),
@@ -1092,6 +1115,7 @@ impl Render for MicApp {
         }
         let page = match self.page {
             Page::Mic => mic_view::render(self, window, cx),
+            Page::Voice => lab_view::render(self, window, cx),
             Page::Calls => calls_view::render(self, window, cx),
             Page::Dictation => dictation_view::render(self, window, cx),
             Page::Mixer => mixer_view::render(self, cx),

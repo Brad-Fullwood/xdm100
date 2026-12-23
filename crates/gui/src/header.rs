@@ -78,6 +78,7 @@ fn scope(app: &MicApp, colour: Hsla) -> impl IntoElement {
 fn page_colour(page: Page) -> Hsla {
     match page {
         Page::Mic => theme::cream(),
+        Page::Voice => theme::paint(7),
         Page::Calls => theme::live(),
         Page::Dictation => theme::phones(),
         Page::Mixer => theme::big_bottom(),
@@ -90,6 +91,7 @@ fn page_colour(page: Page) -> Hsla {
 fn tab(app: &MicApp, page: Page, cx: &mut Context<MicApp>) -> impl IntoElement {
     let (glyph, label) = match page {
         Page::Mic => ("mic", "Mic"),
+        Page::Voice => ("audio-waveform", "Voice"),
         Page::Calls => ("phone", "Calls"),
         Page::Dictation => ("keyboard", "Dictation"),
         Page::Mixer => ("sliders-vertical", "Mixer"),

@@ -128,6 +128,9 @@ pub struct RecordingEntry {
     pub sample_rate: u32,
     #[serde(default)]
     pub markers: Vec<Marker>,
+    /// The voice as the mic sent it, so that another sound can be tried on it later.
+    #[serde(default)]
+    pub voice_file: Option<PathBuf>,
     /// Loudness of the mix as saved, in LUFS.
     #[serde(default)]
     pub loudness: Option<f64>,

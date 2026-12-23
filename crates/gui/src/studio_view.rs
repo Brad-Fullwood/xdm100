@@ -37,7 +37,7 @@ impl Module {
         }
     }
 
-    fn read(self, studio: &Studio) -> Amount {
+    pub fn read(self, studio: &Studio) -> Amount {
         match self {
             Self::Clean => studio.clean,
             Self::Deess => studio.deess,

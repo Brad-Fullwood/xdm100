@@ -1,0 +1,870 @@
+//! The Voice page: a recording of the voice as a landscape, the studio sound to try on it, and what it
+//! says about the voice.
+use crate::{
+    app::MicApp,
+    controls::{
+        Control, Look, blocked, button, choices, dial, duration, icon, lamp, menu, note, on_plate,
+        panel, plate, tip, title,
+    },
+    lab::{Land, Origin, heard_by_all, presets},
+    recordings_view,
+    studio_view::Module,
+    theme, tune_view,
+};
+use gpui::{
+    App, Bounds, Context, Div, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role,
+    SharedString, TextAlign, TextRun, Toggled, Window, canvas, div, fill, font, point, prelude::*, px, size,
+};
+use std::{cell::Cell, rc::Rc};
+use xdm100_core::{
+    ipc::Request,
+    mixer::Tracks,
+    studio::{SPECTRUM, spectrum_freq},
+    study::{ENOUGH, PART, Study, Through},
+    words::Model,
+};
+
+const TALL: f32 = 470.0;
+const TALL_LIVE: f32 = 640.0;
+
+fn before() -> Hsla {
+    theme::amber()
+}
+
+fn after() -> Hsla {
+    theme::paint(7)
+}
+
+pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
+    let study = app.lab.study.as_deref().filter(|s| s.error.is_none() && !app.lab.live);
+    let records = app.state.recorder.recording;
+    div()
+        .flex()
+        .flex_col()
+        .gap_5()
+        .child(stage(app, cx))
+        .when(records, |s| s.child(script(app, cx)))
+        .when(app.lab.live && !records, |s| s.child(invite(app, cx)))
+        .children(study.map(|study| transport(app, study, cx)))
+        .children(study.map(|_| sounds(app, window, cx)))
+        .children(study.map(|study| readings(app, study, cx)))
+}
+
+/// The landscape with its switches on top.
+fn stage(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let lab = &app.lab;
+    let (land, clock, ground) = (lab.land.clone(), app.clock(), [0.070, 0.063, 0.058]);
+    let there = lab.live || lab.study.as_ref().is_some_and(|s| s.error.is_none());
+    let words = if lab.live { vec![] } else { words(app) };
+    let hover = lab.hover.filter(|_| there);
+    let live = lab.live;
+    let secs = lab.study.as_ref().map_or(PART, |s| s.secs);
+    let from = lab.study.as_ref().map_or(0.0, |s| s.from);
+    let picture = canvas(|_, _, _| (), move |area, (), window, cx| {
+        let mut land = land.borrow_mut();
+        land.paint(area, clock, ground, window);
+        if there {
+            paint_words(&land, &words, live, from, secs, window, cx);
+        }
+        if let Some([x, y]) = hover.and_then(|at| land.surface(at)) {
+            let centre = area.origin + point(px(x), px(y));
+            let dot = Bounds::centered_at(centre, size(px(9.), px(9.)));
+            window.paint_quad(fill(dot, theme::text()).corner_radii(px(5.)));
+        }
+    });
+    let sources = [(true, "Live".into()), (false, "A recording".into())];
+    let names: Vec<(SharedString, bool)> = app
+        .recordings
+        .iter()
+        .map(|r| (format!("{}, {}", r.name, duration(r.duration_secs)).into(), Some(&r.dir) == lab.dir.as_ref()))
+        .collect();
+    let left = div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(choices("lab-source", sources, &lab.live, theme::cream(), cx, |app, live, cx| app.go_live(live, cx)))
+        .when(!lab.live && !names.is_empty(), |s| {
+            let shown = app.recording().map_or("Choose a recording".into(), |r| r.name.clone());
+            s.child(menu(app, "lab-recording", shown, names, cx, |app, i, cx| {
+                let dir = app.recordings.get(i).map(|r| r.dir.clone());
+                app.select_recording(dir, cx);
+            }))
+        });
+    let which = div()
+        .flex()
+        .gap(px(3.))
+        .p(px(3.))
+        .rounded_lg()
+        .bg(theme::chassis())
+        .child(side("lab-before", if lab.live { "The mic" } else { "As recorded" }, !lab.processed, before(), false, cx))
+        .child(side("lab-after", "With studio sound", lab.processed, after(), true, cx));
+    div()
+        .relative()
+        .h(px(if live && !app.state.recorder.recording { TALL_LIVE } else { TALL }))
+        .rounded_lg()
+        .overflow_hidden()
+        .bg(theme::well())
+        .child(
+            div()
+                .id("land")
+                .debug_selector(|| "land".into())
+                .role(Role::Image)
+                .aria_label("The voice as a landscape. Time runs to the right, low notes are at the back and loud is high.")
+                .absolute()
+                .inset_0()
+                .when(there, |s| {
+                    s.cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|app, e: &MouseDownEvent, _, _| app.press_land(e.position)),
+                        )
+                        .on_mouse_move(cx.listener(|app, e: &MouseMoveEvent, _, cx| {
+                            app.move_over_land(e.position, e.dragging(), cx);
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|app, e: &MouseUpEvent, _, cx| {
+                                app.release_land(e.position, e.click_count, cx);
+                            }),
+                        )
+                        .on_hover(cx.listener(|app, over: &bool, _, cx| {
+                            if !over {
+                                app.lab.hover = None;
+                                cx.notify();
+                            }
+                        }))
+                })
+                .child(picture.size_full()),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(14.))
+                .left(px(14.))
+                .right(px(14.))
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .child(left)
+                .child(which),
+        )
+        .children(hover.map(|at| {
+            div().absolute().top(px(62.)).left(px(18.)).max_w(px(400.)).child(place(app, at))
+        }))
+        .when(!there, |s| s.child(empty(app, cx)))
+}
+
+/// One of the two sounds, large enough to hit without looking.
+fn side(id: &'static str, name: &'static str, on: bool, colour: Hsla, processed: bool, cx: &mut Context<MicApp>) -> impl IntoElement {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::RadioButton)
+        .aria_label(name)
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .h(px(40.))
+        .px_4()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(if on { colour } else { gpui::transparent_black() })
+        .text_color(if on { theme::ink() } else { theme::text() })
+        .when(!on, |s| s.hover(|s| s.bg(theme::raised())))
+        .focus_visible(|s| s.border_2().border_color(theme::text()))
+        .on_click(cx.listener(move |app, _, _, cx| app.show_processed(processed, cx)))
+        .child(title(name, 19.))
+}
+
+/// What to do when there is nothing to see.
+fn empty(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let error = app.lab.study.as_ref().and_then(|s| s.error.clone());
+    let there = app.connected && app.state.mic.is_some();
+    let (head, about) = match error {
+        Some(error) => ("This recording cannot be shown", error),
+        None if app.lab.dir.is_some() => ("Looking at the recording", "This takes a moment.".into()),
+        None => (
+            "See your voice",
+            "Record yourself for about 20 seconds. Your words become a landscape that you can listen to with \
+             other settings, and the page tells you what your voice is like."
+                .into(),
+        ),
+    };
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .child(title(head, 34.))
+        .child(note(about).max_w(px(520.)).text_align(TextAlign::Center))
+        .when(app.lab.dir.is_none(), |s| s.child(sample(there, cx)))
+}
+
+fn sample(there: bool, cx: &mut Context<MicApp>) -> impl IntoElement {
+    if !there {
+        return blocked("lab-record", "Record a sample", "The mic is not connected");
+    }
+    button("lab-record", Some("circle"), "Record a sample", Look::Lit(theme::amber()), cx, |app, _, cx| {
+        app.play_taste(false, cx);
+        app.go_live(true, cx);
+        app.send(Request::RecordStart { tracks: Tracks::Stereo, name: Some("Voice sample".into()) });
+    })
+    .tooltip(tip("Shows a text to read aloud. Stop when you are done, and it opens here."))
+}
+
+/// Under the live voice: what a recording adds.
+fn invite(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let there = app.connected && app.state.mic.is_some();
+    panel().p_5().child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_5()
+            .child(
+                div().flex_1().min_w(px(360.)).flex().flex_col().gap_1().child(title("Get to know your voice", 26.)).child(note(
+                    "Record yourself for about 20 seconds. You can then listen to it with other settings, on a call \
+                     or through a colleague's laptop, and read what your voice is like.",
+                )),
+            )
+            .child(sample(there, cx)),
+    )
+}
+
+/// A text to read while the landscape grows.
+fn script(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let secs = app.state.recorder.elapsed_secs;
+    panel()
+        .p_6()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_4()
+                .child(lamp(true, theme::red(), 16.))
+                .child(title(format!("Recording {}", duration(secs)), 28.).flex_1())
+                .child(button("lab-stop", Some("square"), "Stop and look at it", Look::Lit(theme::red()), cx, |app, _, cx| {
+                    app.send(Request::RecordStop);
+                    app.go_live(false, cx);
+                })),
+        )
+        .child(note("Read this aloud the way you talk on calls, or say anything you like for 20 seconds."))
+        .child(div().max_w(px(860.)).text_size(px(24.)).line_height(px(37.)).child(tune_view::TEXT))
+}
+
+/// What the ear hears at this place.
+fn part_of_voice(freq: f64) -> &'static str {
+    match freq {
+        f if f < 70.0 => "Below every voice: rumble",
+        f if f < 170.0 => "The chest of a voice",
+        f if f < 350.0 => "Warmth, and mud when there is too much",
+        f if f < 900.0 => "The body of vowels",
+        f if f < 2000.0 => "What tells vowels apart",
+        f if f < 4500.0 => "Clarity, the edges of words",
+        f if f < 9500.0 => "S, F and SH sounds",
+        _ => "Breath and air",
+    }
+}
+
+fn hertz(freq: f64) -> String {
+    if freq < 1000.0 { format!("{:.0} Hz", (freq / 5.0).round() * 5.0) } else { format!("{:.1} kHz", freq / 1000.0) }
+}
+
+/// The words beside the dot under the mouse.
+fn place(app: &MicApp, [time, note]: [f32; 2]) -> Div {
+    let point = (note * (SPECTRUM - 1) as f32).round() as usize;
+    let freq = spectrum_freq(point);
+    let study = app.lab.study.as_ref().filter(|_| !app.lab.live);
+    let when = study.map(|s| format!("{:.1} s, ", s.from + f64::from(time) * s.secs)).unwrap_or_default();
+    let change = study.and_then(|s| {
+        let at = (time * (s.rows() - 1) as f32).round() as usize * SPECTRUM + point;
+        let (a, b) = (f32::from(*s.before.get(at)?) / 2.55 - 100.0, f32::from(*s.after.get(at)?) / 2.55 - 100.0);
+        // Silence that gets more silent is nothing to talk about.
+        if a.max(b) < -75.0 {
+            return Some("Silence here".to_owned());
+        }
+        Some(match (b - a).round() as i32 {
+            0 => "The same with studio sound".to_owned(),
+            d if d > 0 => format!("{d} dB louder with studio sound"),
+            d => format!("{} dB quieter with studio sound", -d),
+        })
+    });
+    div()
+        .child(title(format!("{when}{}", hertz(freq)), 22.))
+        .child(div().text_size(px(15.)).child(part_of_voice(freq)))
+        .children(change.map(|c| div().text_size(px(15.)).text_color(theme::dim()).child(c)))
+}
+
+/// The words said in the part on screen: text, start and end in seconds of the part.
+fn words(app: &MicApp) -> Vec<(SharedString, f32, f32)> {
+    let (Some(study), Some(transcript)) = (&app.lab.study, &app.reading.transcript) else { return vec![] };
+    let end = study.from + study.secs;
+    transcript
+        .said
+        .iter()
+        .flat_map(|said| &said.words)
+        .filter(|w| w.end > study.from && w.start < end)
+        .map(|w| {
+            let at = |t: f64| (t - study.from).clamp(0.0, study.secs) as f32;
+            (w.text.trim().to_owned().into(), at(w.start), at(w.end))
+        })
+        .collect()
+}
+
+fn paint_text(text: SharedString, points: f32, colour: Hsla, at: [f32; 2], window: &mut Window, cx: &mut App) {
+    let run = TextRun {
+        len: text.len(),
+        font: font(theme::LABEL).bold(),
+        color: colour,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window.text_system().shape_line(text, px(points), &[run], None);
+    let _ = line.paint(point(px(at[0]), px(at[1])), px(points * 1.2), TextAlign::Left, None, window, cx);
+}
+
+fn text_width(text: &SharedString, points: f32, window: &Window) -> f32 {
+    let run = TextRun {
+        len: text.len(),
+        font: font(theme::LABEL).bold(),
+        color: theme::text(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    f32::from(window.text_system().shape_line(text.clone(), px(points), &[run], None).width)
+}
+
+/// Words along the front edge, and what the edges mean.
+fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from: f64, secs: f64, window: &mut Window, cx: &mut App) {
+    let Some(camera) = land.camera else { return };
+    let (left, top) = (f32::from(land.area.left()), f32::from(land.area.top()));
+    let on = |time: f32, note: f32, height: f32| {
+        let [x, y] = camera.point(time, note, height);
+        [x + left, y + top]
+    };
+    for (note, name) in [(0.06, "Low notes"), (0.52, "Vowels"), (0.97, "S sounds")] {
+        // All at one distance, clear of the hills in front, with a line to the edge.
+        let [x, y] = on(1.0, note, 0.0);
+        let clear = on(1.0, 0.97, 0.0)[0].max(x) + 12.0;
+        let line = Bounds::new(point(px(x + 6.0), px(y)), size(px((clear - x - 12.0).max(0.0)), px(1.)));
+        window.paint_quad(fill(line, theme::text().opacity(0.22)));
+        paint_text(name.into(), 14.5, theme::dim(), [clear, y - 9.0], window, cx);
+    }
+    let mut rows = [f32::MIN; 2];
+    if live {
+        let [x, y] = on(1.0, 1.0, 0.0);
+        let text: SharedString = "Now".into();
+        let wide = text_width(&text, 16.0, window);
+        paint_text(text, 16.0, theme::text(), [x - wide, y + 5.0], window, cx);
+        let [x, y] = on(0.0, 1.0, 0.0);
+        paint_text("12 seconds ago".into(), 14.5, theme::dim(), [x, y + 5.0], window, cx);
+        return;
+    }
+    if words.is_empty() {
+        for second in (0..=secs as usize).step_by(2) {
+            let [x, y] = on(second as f32 / secs as f32, 1.0, 0.0);
+            let text = SharedString::from(duration(from + second as f64));
+            let wide = text_width(&text, 14.5, window);
+            paint_text(text, 14.5, theme::dim(), [x - wide / 2.0, y + 6.0], window, cx);
+        }
+        return;
+    }
+    let edge = f32::from(land.area.right()) - 8.0;
+    for (text, start, end) in words {
+        let lit = land.lit(*start, *end);
+        let points = 16.0;
+        let wide = text_width(text, points, window);
+        let [x, y] = on((start + end) / 2.0 / secs as f32, 1.0, 0.0);
+        let x = (x - wide / 2.0).max(left + 8.0).min(edge - wide);
+        // Two lines, so that short words have room. One that fits in neither waits until it is heard.
+        let Some(row) = (0..2).find(|row| rows[*row] + 7.0 < x) else { continue };
+        rows[row] = x + wide;
+        let colour = theme::mix(theme::dim(), gpui::white(), lit);
+        paint_text(text.clone(), points, colour, [x, y + 4.0 + row as f32 * 18.0], window, cx);
+    }
+}
+
+/// Play, the whole recording, and what it is heard through.
+fn transport(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> Div {
+    let on = app.lab.playing;
+    let play = div()
+        .id("lab-play")
+        .debug_selector(|| "lab-play".into())
+        .role(Role::Button)
+        .aria_label(if on { "Stop" } else { "Play" })
+        .tab_index(0)
+        .flex_none()
+        .size(px(64.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(if on { theme::raised() } else { theme::cream() })
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.88))
+        .focus_visible(|s| s.border_2().border_color(theme::text()))
+        .on_click(cx.listener(move |app, _, _, cx| app.play_taste(!on, cx)))
+        .child(icon(if on { "square" } else { "play" }, 26., if on { theme::text() } else { theme::ink() }));
+    let through = [
+        (Through::Plain, "As it is".into()),
+        (Through::Call, "A call".into()),
+        (Through::Laptop, "A colleague's laptop".into()),
+        (Through::Phone, "A phone".into()),
+    ];
+    let about = match app.lab.through {
+        _ if on && app.lab.through == Through::Plain => "Switch between the two sounds above. Both are equally loud.",
+        Through::Plain => "Play, or click a place in the landscape to hear it from there. Drag to look around.",
+        Through::Call => "Sent through Opus at 32 kbit/s, where calls in a browser start, to good headphones.",
+        Through::Laptop => "Sent as a call and played by small speakers, which have no low notes.",
+        Through::Phone => "The narrow band of a telephone, 300 to 3400 Hz.",
+    };
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_5()
+        .child(play)
+        .when(study.total > study.secs + 1.0, |s| s.child(strip(app, study, cx)))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(460.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(title("Hear it through", 18.).flex_none())
+                        .child(choices("lab-through", through, &app.lab.through, theme::cream(), cx, |app, through, cx| {
+                            app.hear_through(through, cx)
+                        })),
+                )
+                .child(note(about)),
+        )
+}
+
+/// The whole recording, with the part that is on screen.
+fn strip(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> impl IntoElement {
+    let peaks = app.recording().map(|r| r.peaks.clone()).filter(|p| !p.is_empty()).unwrap_or(vec![0.0; 2]);
+    let (total, secs) = (study.total, study.secs);
+    let (left, wide) = ((study.from / total) as f32, (secs / total) as f32);
+    let area = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let seen = area.clone();
+    div()
+        .id("lab-strip")
+        .debug_selector(|| "lab-strip".into())
+        .relative()
+        .flex_1()
+        .min_w(px(300.))
+        .h(px(64.))
+        .p_2()
+        .rounded_md()
+        .bg(theme::well())
+        .cursor_pointer()
+        .tooltip(tip("The whole recording. Click to look at another part."))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                let area = area.get();
+                let at = f64::from((event.position.x - area.left()) / area.size.width.max(px(1.)));
+                app.show_part((at * total - secs / 2.0).clamp(0.0, total - secs), cx);
+            }),
+        )
+        .child(recordings_view::waveform(peaks, None, theme::dim(), vec![], vec![]))
+        .child(
+            canvas(move |bounds, _, _| seen.set(bounds), move |area, (), window, _| {
+                let x = area.left() + area.size.width * left;
+                let part = Bounds::new(point(x, area.top()), size((area.size.width * wide).max(px(6.)), area.size.height));
+                window.paint_quad(fill(part, theme::cream().opacity(0.22)).corner_radii(px(4.)).border_widths(px(1.5)).border_color(theme::cream()));
+            })
+            .absolute()
+            .inset_0(),
+        )
+}
+
+/// The studio sound that is tried on the recording.
+fn sounds(app: &MicApp, _: &Window, cx: &mut Context<MicApp>) -> Div {
+    let lab = &app.lab;
+    let study = lab.study.as_deref();
+    let fitted = study.and_then(|s| s.fitted.clone());
+    let presets = presets(app);
+    let skin = on_plate();
+    let same = lab.studio == app.studio;
+    let module = |module: Module| {
+        let amount = module.read(&lab.studio);
+        (Control::Try(module), if amount.on { amount.amount } else { 0.0 })
+    };
+    let band = |i: usize| (Control::TryBand(i), if lab.studio.eq.on { lab.studio.eq.bands[i].gain } else { 0.0 });
+    let dials = [module(Module::Clean), module(Module::Deess), band(0), band(1), band(2), band(3), band(4), module(Module::Steady)]
+        .map(|(control, value)| dial(control, Some(value), 58., skin, cx));
+    let chosen = |on: bool| if on { Look::InkChosen } else { Look::Ink };
+    let mut row = div().flex().flex_wrap().items_center().gap_2().child(
+        button("try-mine", None, "What everyone hears now", chosen(lab.origin == Origin::Mine), cx, |app, _, cx| {
+            app.try_sound(heard_by_all(&app.studio), Origin::Mine, cx)
+        }),
+    );
+    row = match fitted {
+        Some(studio) => row.child(
+            button("try-fitted", Some("wand"), "Fitted to this voice", chosen(lab.origin == Origin::Fitted), cx, move |app, _, cx| {
+                app.try_sound(studio.clone(), Origin::Fitted, cx)
+            })
+            .tooltip(tip("Worked out from this recording: its tone against usual speech, its S sounds and its noise.")),
+        ),
+        None => row.child(
+            blocked("try-fitted", "Fitted to this voice", format!("Needs {ENOUGH:.0} seconds of speech in the recording"))
+                .border_color(theme::ink().opacity(0.35))
+                .text_color(theme::ink().opacity(0.72)),
+        ),
+    };
+    for (i, (name, studio)) in presets.into_iter().take(6).enumerate() {
+        let origin = Origin::Preset(name.clone());
+        let look = chosen(lab.origin == origin);
+        row = row.child(button(format!("try-preset-{i}"), None, name, look, cx, move |app, _, cx| {
+            app.try_sound(studio.clone(), origin.clone(), cx)
+        }));
+    }
+    plate(after())
+        .p_5()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .min_h(px(32.))
+                .gap_4()
+                .child(title("Try a studio sound", 26.).flex_none())
+                .child(div().flex_1().min_w(px(240.)).text_size(px(14.5)).child(
+                    "Turn a dial and watch the landscape change. Only you hear it, until you take it into use.",
+                ))
+                .child(if same {
+                    div().text_size(px(14.5)).child("In use now").into_any_element()
+                } else {
+                    button("use-try", Some("check"), "Use this sound", Look::InkChosen, cx, |app, _, cx| app.use_try(cx))
+                        .tooltip(tip("Every app that uses the mic hears it from then on."))
+                        .into_any_element()
+                }),
+        )
+        .child(row)
+        .child(div().flex().flex_wrap().justify_between().gap_2().children(dials))
+}
+
+struct Reading {
+    name: &'static str,
+    /// What was measured, in plain words.
+    says: String,
+    /// Positions from 0 to 1 with their colour, and the range around them.
+    marks: Vec<(f32, Hsla)>,
+    range: Option<[f32; 2]>,
+    ends: [&'static str; 2],
+    /// It says more about the words than about the voice.
+    early: bool,
+}
+
+fn along(value: f32, low: f32, high: f32) -> f32 {
+    ((value - low) / (high - low)).clamp(0.0, 1.0)
+}
+
+fn list(study: &Study) -> Vec<Reading> {
+    let (portrait, change) = (&study.portrait, &study.change);
+    let early = !portrait.is_enough();
+    let mut list = vec![];
+    if let Some([low, middle, high]) = portrait.pitch {
+        let kind = match middle {
+            m if m < 100.0 => "deep",
+            m if m < 135.0 => "low",
+            m if m < 180.0 => "in the middle",
+            m if m < 230.0 => "high",
+            _ => "very high",
+        };
+        let at = |hz: f32| along(hz.ln(), 60f32.ln(), 350f32.ln());
+        list.push(Reading {
+            name: "Pitch",
+            says: format!("{middle:.0} Hz, which is {kind}. It moves between {low:.0} and {high:.0} Hz."),
+            marks: vec![(at(middle), theme::cream())],
+            range: Some([at(low), at(high)]),
+            ends: ["Deep", "High"],
+            early: false,
+        });
+        let kind = match portrait.melody {
+            m if m < 1.5 => "You stay close to one note, which can sound flat.",
+            m if m < 3.0 => "A calm voice that rises and falls a little.",
+            m if m < 5.0 => "A lively voice that is easy to listen to.",
+            _ => "A very lively voice.",
+        };
+        list.push(Reading {
+            name: "Melody",
+            says: format!("{kind} Your pitch moves about {:.1} semitones from its middle.", portrait.melody),
+            marks: vec![(along(portrait.melody, 0.0, 6.5), theme::cream())],
+            range: None,
+            ends: ["Flat", "Lively"],
+            early,
+        });
+    }
+    if let Some(pace) = portrait.pace {
+        let kind = match pace {
+            p if p < 3.2 => "Slow and deliberate.",
+            p if p < 4.8 => "Easy to follow.",
+            p if p < 6.0 => "Quick. Small speakers and people who listen in a second language need more time.",
+            _ => "Very fast. Leave more pauses.",
+        };
+        list.push(Reading {
+            name: "Pace",
+            says: if early {
+                format!("{kind} About {pace:.0} syllables a second.")
+            } else {
+                format!("{kind} About {pace:.0} syllables a second, and {:.0} pauses a minute.", portrait.pauses)
+            },
+            marks: vec![(along(pace, 1.5, 7.5), theme::cream())],
+            range: None,
+            ends: ["Slow", "Fast"],
+            early,
+        });
+    }
+    let [raw, clean] = change.noise;
+    if raw > 0.0 {
+        let kind = match raw {
+            r if r < 20.0 => "The room is loud behind you.",
+            r if r < 35.0 => "Some noise is heard between your words.",
+            _ => "Quiet between your words.",
+        };
+        list.push(Reading {
+            name: "Noise",
+            says: format!("{kind} Your voice is {raw:.0} dB louder than the noise, and {clean:.0} dB with studio sound."),
+            marks: vec![(along(raw, 5.0, 75.0), before()), (along(clean, 5.0, 75.0), after())],
+            range: None,
+            ends: ["Noisy", "Silent"],
+            early: false,
+        });
+    }
+    if let Some([raw, soft]) = change.sharp {
+        let kind = match raw {
+            s if s > -11.0 => "Sharp.",
+            s if s > -17.0 => "Clear, without being sharp.",
+            _ => "Soft.",
+        };
+        list.push(Reading {
+            name: "S sounds",
+            says: format!("{kind} They are {:.0} dB under your voice, and {:.0} dB with studio sound.", -raw, -soft),
+            marks: vec![(along(raw, -28.0, 0.0), before()), (along(soft, -28.0, 0.0), after())],
+            range: None,
+            ends: ["Soft", "Sharp"],
+            early,
+        });
+    }
+    if let Some(echo) = portrait.echo {
+        let kind = match echo {
+            e if e < 0.40 => "Little echo.",
+            e if e < 0.70 => "Some echo. Sit closer to the mic.",
+            _ => "A lot of echo. Sit closer, and put something soft behind the mic.",
+        };
+        list.push(Reading {
+            name: "Room",
+            says: format!("{kind} A sound dies away in {echo:.1} seconds. No setting takes echo out."),
+            marks: vec![(along(echo, 0.0, 1.2), theme::cream())],
+            range: None,
+            ends: ["Dry", "Echoing"],
+            early: false,
+        });
+    }
+    list
+}
+
+fn readings(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> Div {
+    let there = app.connected && app.state.mic.is_some();
+    let list = list(study);
+    let heard = study.portrait.speech;
+    let mut notes = vec![];
+    if heard < ENOUGH {
+        notes.push(format!(
+            "There are only {heard:.0} seconds of speech in this recording. The dimmed lines describe the words as \
+             much as the voice, so read a longer text for a fair answer."
+        ));
+    }
+    if !study.untouched {
+        notes.push(
+            "This is an older recording or a call, so studio sound and voice effects that were on at the time are \
+             already in it."
+                .into(),
+        );
+    }
+    let transcribes = app.reading.transcript.is_none() && matches!(app.state.words.model, Model::Ready);
+    let head = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_3()
+        .child(title("What this says about your voice", 26.).flex_1())
+        .when(transcribes, |s| s.child(write_words(app, study, cx)))
+        .child(sample(there, cx));
+    let odd = list.len() % 2 == 1;
+    if list.is_empty() {
+        return panel().p_5().child(head).child(note("No voice was found in this part of the recording."));
+    }
+    panel()
+        .p_5()
+        .gap_4()
+        .child(head)
+        .children(notes.into_iter().map(note))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_x(px(48.))
+                .children(list.into_iter().map(line))
+                // Keeps the last one as wide as the others.
+                .when(odd, |s| s.child(div().flex_1().min_w(px(420.)))),
+        )
+        .when(!study.change.tone.is_empty(), |s| s.child(tone(study)))
+}
+
+fn write_words(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> Div {
+    let dir = study.dir.clone();
+    let busy = app.state.words.working.as_ref().is_some_and(|(d, _)| *d == dir) || app.state.words.waiting.contains(&dir);
+    div().child(if busy {
+        div().text_size(px(14.5)).text_color(theme::dim()).child("Writing down the words").into_any_element()
+    } else {
+        button("lab-words", Some("captions"), "Show the words", Look::Quiet, cx, move |app, _, _| {
+            app.send(Request::Transcribe(dir.clone()))
+        })
+        .tooltip(tip("Writes down what was said, on this computer. The words then stand along the landscape."))
+        .into_any_element()
+    })
+}
+
+fn line(reading: Reading) -> Div {
+    let Reading { name, says, marks, range, ends, early } = reading;
+    let scale = canvas(|_, _, _| (), move |area, (), window, _| {
+        let middle = area.center().y;
+        let bar = |from: f32, to: f32, tall: f32, colour: Hsla| {
+            let left = area.left() + area.size.width * from;
+            let bounds = Bounds::new(point(left, middle - px(tall / 2.0)), size(area.size.width * (to - from), px(tall)));
+            fill(bounds, colour).corner_radii(px(tall / 2.0))
+        };
+        window.paint_quad(bar(0.0, 1.0, 6.0, theme::well()));
+        if let Some([from, to]) = range {
+            window.paint_quad(bar(from, to, 6.0, theme::cream().opacity(0.45)));
+        }
+        if let [(a, _), (b, _)] = marks[..] {
+            window.paint_quad(bar(a.min(b), a.max(b), 6.0, after().opacity(0.45)));
+        }
+        for (at, colour) in &marks {
+            let centre = point(area.left() + area.size.width * *at, middle);
+            window.paint_quad(fill(Bounds::centered_at(centre, size(px(16.), px(16.))), *colour).corner_radii(px(8.)));
+        }
+    });
+    let end = |text: &'static str| div().text_size(px(13.)).text_color(theme::dim()).child(text);
+    div()
+        .flex_1()
+        .min_w(px(420.))
+        .py_3()
+        .when(early, |s| s.opacity(0.62))
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap_3()
+                .child(title(name, 20.).w(px(78.)).flex_none())
+                .child(div().flex_1().min_w_0().pt(px(2.)).text_size(px(15.)).child(says)),
+        )
+        .child(
+            div()
+                .pl(px(90.))
+                .pt_2()
+                .child(scale.w_full().h(px(18.)))
+                .child(div().flex().justify_between().child(end(ends[0])).child(end(ends[1]))),
+        )
+}
+
+/// How the voice differs from what is usual, from low to high notes.
+fn tone(study: &Study) -> Div {
+    let tone = study.change.tone.clone();
+    let average = |from: f32, to: f32, which: usize| {
+        let part: Vec<f32> = tone.iter().filter(|(f, _)| (from..=to).contains(f)).map(|(_, v)| v[which]).collect();
+        part.iter().sum::<f32>() / part.len().max(1) as f32
+    };
+    let parts = [
+        ("bass", 100.0, 200.0),
+        ("warmth", 250.0, 400.0),
+        ("middle", 500.0, 1600.0),
+        ("clarity", 2000.0, 4000.0),
+        ("hiss and air", 5000.0, 10_000.0),
+    ];
+    let said: Vec<String> = parts
+        .iter()
+        .filter_map(|(name, from, to)| {
+            let off = average(*from, *to, 0);
+            (off.abs() >= 3.0).then(|| format!("{} {name}", if off > 0.0 { "more" } else { "less" }))
+        })
+        .collect();
+    let says = match &said[..] {
+        [] => "Close to the usual voice from low to high.".to_owned(),
+        [one] => format!("Your voice has {one} than usual."),
+        [first @ .., last] => format!("Your voice has {} and {last} than usual.", first.join(", ")),
+    };
+    let early = !study.portrait.is_enough();
+    let graph = canvas(|_, _, _| (), move |area, (), window, cx| {
+        let wide = f32::from(area.size.width);
+        let (low, high) = (tone[0].0.ln(), tone[tone.len() - 1].0.ln());
+        let at = |freq: f32, db: f32| {
+            let x = area.left() + px((freq.ln() - low) / (high - low) * wide);
+            let y = area.center().y - area.size.height * (db.clamp(-15.0, 15.0) / 32.0);
+            point(x, y)
+        };
+        // Within 3 dB nobody would call it different.
+        let usual = Bounds::from_corners(at(tone[0].0, 3.0), at(tone[tone.len() - 1].0, -3.0));
+        window.paint_quad(fill(usual, theme::text().opacity(0.09)));
+        for (which, colour) in [(0, before()), (1, after())] {
+            let mut path = gpui::PathBuilder::stroke(px(3.));
+            for (i, (freq, db)) in tone.iter().enumerate() {
+                let to = at(*freq, db[which]);
+                if i == 0 { path.move_to(to) } else { path.line_to(to) }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, colour);
+            }
+        }
+        for (freq, name) in [(100.0, "100 Hz"), (300.0, "300"), (1000.0, "1 kHz"), (3000.0, "3 kHz"), (8000.0, "8 kHz")] {
+            let place = at(freq, -15.0);
+            paint_text(name.into(), 13.5, theme::dim(), [f32::from(place.x) + 4.0, f32::from(area.bottom()) - 19.0], window, cx);
+        }
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_baseline()
+                .gap_3()
+                .child(title("Tone", 20.).w(px(78.)).flex_none())
+                .child(div().flex_1().min_w(px(300.)).text_size(px(15.)).child(says))
+                .child(key("Usual speech", theme::text().opacity(0.3)))
+                .child(key("As recorded", before()))
+                .child(key("With studio sound", after())),
+        )
+        .when(early, |s| s.opacity(0.75))
+        .child(div().h(px(170.)).rounded_md().bg(theme::well()).overflow_hidden().child(graph.size_full()))
+}
+
+fn key(name: &'static str, colour: Hsla) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_size(px(14.))
+        .child(div().w(px(18.)).h(px(4.)).rounded_full().bg(colour))
+        .child(name)
+}

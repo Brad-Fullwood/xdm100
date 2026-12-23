@@ -17,11 +17,20 @@ use std::{
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use xdm100_core::{
-    mixer::Tracks,
+    mixer::{Source, Tracks},
     recording::{
         Marker, PEAKS, RecorderState, RecordingEntry, delete_recording, recordings_dir, save_recording_meta,
     },
 };
+
+/// Not the key of any channel.
+const VOICE: &str = "/voice";
+
+/// The recording in this folder.
+pub fn load(dir: &Path) -> Result<RecordingEntry> {
+    let saved = std::fs::read_to_string(dir.join("recording.json")).context("This recording is gone")?;
+    Ok(serde_json::from_str(&saved)?)
+}
 
 enum RecMsg {
     Mix(Vec<[f32; 2]>),
@@ -149,6 +158,11 @@ impl Recorder {
         let mix_writer = WavWriter::create(&mix_file, spec(if self.voices { 1 } else { 2 }, 24))?;
         let mut track_writers = BTreeMap::new();
         let mut track_files = vec![];
+        // Calls run for hours and are for reading, so they keep no second copy of the voice.
+        let voice_file = (!self.voices && channel_keys.contains(&Source::Xdm100.key())).then(|| dir.join("voice.wav"));
+        if let Some(path) = &voice_file {
+            track_writers.insert(VOICE.into(), WavWriter::create(path, spec(1, 24))?);
+        }
         if tracks == Tracks::Multi {
             let spec = if self.voices { spec(1, 16) } else { spec(2, 24) };
             for key in channel_keys {
@@ -169,6 +183,7 @@ impl Recorder {
             tracks,
             sample_rate: SAMPLE_RATE as u32,
             markers: vec![],
+            voice_file,
             loudness: None,
             levelled_db: None,
             peaks: vec![],
@@ -180,8 +195,7 @@ impl Recorder {
 
     /// Go on with a recording that was cut off, for example by a restart.
     pub fn resume(&mut self, dir: &Path) -> Result<()> {
-        let saved = std::fs::read_to_string(dir.join("recording.json"))?;
-        let entry: RecordingEntry = serde_json::from_str(&saved)?;
+        let entry = load(dir)?;
         let mix_writer = WavWriter::append(&entry.mix_file)?;
         let mut track_writers = BTreeMap::new();
         for path in &entry.track_files {
@@ -232,6 +246,15 @@ impl Recorder {
             let _ = session
                 .tx
                 .try_send(RecMsg::Track(key.to_owned(), frames.to_vec()));
+        }
+    }
+
+    /// The voice before any studio sound or pedal.
+    pub fn push_voice(&mut self, sound: &[f32]) {
+        if let Some(session) = &mut self.active
+            && session.entry.voice_file.is_some()
+        {
+            let _ = session.tx.try_send(RecMsg::Track(VOICE.into(), sound.iter().map(|s| [*s; 2]).collect()));
         }
     }
 

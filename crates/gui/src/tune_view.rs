@@ -11,7 +11,7 @@ use xdm100_core::{
 };
 
 /// Every sound of English, a few sharp S sounds, and full stops, after which the room is heard.
-const TEXT: &str = "Good morning, everyone. I'm just checking how I sound today. Six slow ships \
+pub const TEXT: &str = "Good morning, everyone. I'm just checking how I sound today. Six slow ships \
 sailed past the old stone bridge, while the moon rose above them. Please look at the budget before \
 Thursday, and call me if anything changes. The first choice is usually the right one. That's all \
 from me. Thanks for listening.";

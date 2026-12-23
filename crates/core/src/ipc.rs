@@ -6,6 +6,7 @@ use crate::{
     recording::{ExportFormat, ExportPreset, RecorderState, RecordingEntry},
     settings::Settings,
     studio::{Studio, StudioMeters, Tune, TuneStep},
+    study::{Study, StudyRequest, Taste},
     words::{TextFormat, Transcript, WordsSettings, WordsState},
 };
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,13 @@ pub enum Request {
     MicCheckReplay,
     /// Play the mic check as a call sends it: through Opus at 32 kbit/s.
     MicCheckAsCall(bool),
+    /// Look at the voice in a recording. Answered with an [`Event::Study`].
+    Study(StudyRequest),
+    /// Play the part of the last study over and over, change how, or stop. It ends by itself when no
+    /// client has meters on.
+    Taste(Option<Taste>),
+    /// Move to this many seconds into the part.
+    SeekTaste(f64),
     /// Move the recording being played to this many seconds from its start.
     SeekRecording(f64),
     RenameRecording {
@@ -132,6 +140,8 @@ pub enum Event {
     PastCalls(Vec<PastCall>),
     /// `None` when there is no transcript.
     Transcript { dir: PathBuf, transcript: Option<Transcript> },
+    /// Only to clients that have asked for one.
+    Study(Box<Study>),
 }
 
 /// Peaks from 0.0 to 1.0. A stage that is off has no `[before, after]`.
@@ -144,6 +154,8 @@ pub struct Meters {
     pub channels: BTreeMap<String, [f32; 2]>,
     pub mixes: BTreeMap<Mix, [f32; 2]>,
     pub studio: StudioMeters,
+    /// Seconds into the part that [`Request::Taste`] plays.
+    pub taste: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

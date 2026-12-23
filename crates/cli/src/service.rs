@@ -21,6 +21,7 @@ use std::{
 use xdm100_audio::{
     export::export_recording,
     pipewire_backend::{AudioHandle, list_audio_devices},
+    study::{Part, Student},
 };
 use xdm100_core::{
     apps,
@@ -31,6 +32,7 @@ use xdm100_core::{
     protocol::{self, Command, DeviceParam, Effect, Refused, Stage},
     recording,
     settings::{self, ButtonMode, Settings},
+    study::{Study, StudyRequest},
 };
 
 /// How often to look for the mic, and to read the button.
@@ -50,6 +52,8 @@ struct Peer {
     unsent: Vec<u8>,
     meters: bool,
     spectrum: bool,
+    /// It has asked about a recording.
+    study: bool,
 }
 
 struct ExportDone {
@@ -95,6 +99,30 @@ struct Service {
     /// The recording of the call going on. It is listed when it is finished.
     call_recording: Option<PathBuf>,
     words: Words,
+    /// Recordings to look at, and what was found.
+    study: (Sender<StudyRequest>, Receiver<Studied>),
+}
+
+/// What there is to see, and to play.
+type Studied = (Study, Option<Part>);
+
+/// Looks at recordings on a thread of its own, because it takes up to a second.
+fn studies() -> (Sender<StudyRequest>, Receiver<Studied>) {
+    let (tx, wanted) = channel::<StudyRequest>();
+    let (found, rx) = channel();
+    thread::spawn(move || {
+        let mut student = Student::default();
+        while let Ok(mut request) = wanted.recv() {
+            // Only the last turn of a dial matters.
+            while let Ok(newer) = wanted.try_recv() {
+                request = newer;
+            }
+            if found.send(student.learn(&request)).is_err() {
+                break;
+            }
+        }
+    });
+    (tx, rx)
 }
 
 pub fn run() -> Result<()> {
@@ -179,6 +207,7 @@ pub fn run() -> Result<()> {
         muted: Muted::default(),
         call_recording: None,
         words,
+        study: studies(),
     };
 
     let mut next_slow = Instant::now();
@@ -189,6 +218,7 @@ pub fn run() -> Result<()> {
             next_slow = now + SLOW;
         }
         service.drain_exports();
+        service.drain_studies();
         service.drain_calls();
         service.sync_words();
         let metering = service.peers.iter().any(|p| p.meters);
@@ -198,10 +228,13 @@ pub fn run() -> Result<()> {
         } else {
             service.set_apps(Programs::default());
             // The window that asked for it has closed.
-            if service.state.check.is_some()
-                && let Some(audio) = &service.audio
-            {
-                audio.mic_check(false);
+            if let Some(audio) = &service.audio {
+                if service.state.check.is_some() {
+                    audio.mic_check(false);
+                }
+                if audio.snapshot().tasting {
+                    audio.taste(None);
+                }
             }
         }
         // The window that asked for the voice set-up shows the meters too.
@@ -288,6 +321,15 @@ impl Service {
                 Ok(_) => {}
                 Err(e) => self.request_error = Some(format!("{e:#}")),
             }
+        }
+    }
+
+    fn drain_studies(&mut self) {
+        while let Ok((study, part)) = self.study.1.try_recv() {
+            if let Some(audio) = &self.audio {
+                audio.taste_part(part);
+            }
+            self.broadcast(&Event::Study(Box::new(study)), |p| p.study);
         }
     }
 
@@ -597,6 +639,7 @@ impl Service {
                 unsent: vec![],
                 meters: false,
                 spectrum: false,
+                study: false,
             });
         }
         Ok(())
@@ -740,6 +783,22 @@ impl Service {
                     audio.mic_check(on);
                 }
             }
+            Request::Study(request) => {
+                let _ = self.study.0.send(request);
+                return;
+            }
+            Request::Taste(taste) => {
+                if let Some(audio) = &self.audio {
+                    audio.taste(taste);
+                }
+                return;
+            }
+            Request::SeekTaste(seconds) => {
+                if let Some(audio) = &self.audio {
+                    audio.seek_taste(seconds);
+                }
+                return;
+            }
             Request::MicCheckReplay => {
                 if let Some(audio) = &self.audio {
                     audio.mic_check_replay();
@@ -851,7 +910,10 @@ impl Peer {
             match serde_json::from_slice(&line) {
                 Ok(Request::Meters(on)) => self.meters = on,
                 Ok(Request::Spectrum(on)) => self.spectrum = on,
-                Ok(request) => requests.push(request),
+                Ok(request) => {
+                    self.study |= matches!(request, Request::Study(_));
+                    requests.push(request);
+                }
                 Err(e) => {
                     eprintln!("bad request: {e}");
                     return false;
@@ -924,7 +986,7 @@ mod tests {
     fn a_request_counts_when_the_client_leaves_at_once() {
         let (stream, mut client) = UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
-        let mut peer = Peer { stream, pending: vec![], unsent: vec![], meters: false, spectrum: false };
+        let mut peer = Peer { stream, pending: vec![], unsent: vec![], meters: false, spectrum: false, study: false };
         client.write_all(b"\"get\"\n").unwrap();
         drop(client);
         assert!(!peer.send(&Event::Recordings(vec![])));
