@@ -355,6 +355,14 @@ pub(crate) fn audio_format_pod(channels: u32) -> Vec<u8> {
     info.set_format(AudioFormat::F32LE);
     info.set_rate(SAMPLE_RATE as u32);
     info.set_channels(channels);
+    // Without positions WirePlumber does not fit programs to our channels: a program linked to a mono
+    // source then hears it in its left channel only.
+    let mut position = [0; pw::spa::param::audio::MAX_CHANNELS];
+    match channels {
+        1 => position[0] = pw::spa::sys::SPA_AUDIO_CHANNEL_MONO,
+        _ => position[..2].copy_from_slice(&[pw::spa::sys::SPA_AUDIO_CHANNEL_FL, pw::spa::sys::SPA_AUDIO_CHANNEL_FR]),
+    }
+    info.set_position(position);
     let obj = pw::spa::pod::Object {
         type_: pw::spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
         id: pw::spa::param::ParamType::EnumFormat.as_raw(),

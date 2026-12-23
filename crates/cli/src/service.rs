@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     io::{ErrorKind, Read, Write},
+    net::Shutdown,
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
     sync::{
@@ -515,8 +516,12 @@ impl Service {
     }
 
     fn broadcast(&mut self, event: &Event, to: impl Fn(&Peer) -> bool) {
-        self.peers
-            .retain_mut(|p| !to(p) || p.send(event));
+        for peer in &mut self.peers {
+            if to(peer) && !peer.send(event) {
+                // `wait` still reads what it sent, and then sees the end.
+                let _ = peer.stream.shutdown(Shutdown::Both);
+            }
+        }
     }
 
     fn read_meters(&mut self) {
@@ -580,7 +585,7 @@ impl Service {
         }
         drop(fds);
         let mut requests = vec![];
-        self.peers.retain_mut(|peer| peer.flush() && peer.read(&mut requests));
+        self.peers.retain_mut(|peer| peer.read(&mut requests) && peer.flush());
         for request in requests {
             self.handle(request);
         }
@@ -829,17 +834,18 @@ impl Peer {
         true
     }
 
-    /// Collect complete requests. False when the client has gone or sent something unreadable.
+    /// Collect complete requests. False when the client has gone or sent something unreadable. A client
+    /// may send something and leave at once, so what it sent counts.
     fn read(&mut self, requests: &mut Vec<Request>) -> bool {
         let mut buf = [0; 4096];
-        loop {
+        let here = loop {
             match self.stream.read(&mut buf) {
-                Ok(0) => return false,
+                Ok(0) => break false,
                 Ok(n) => self.pending.extend_from_slice(&buf[..n]),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(_) => return false,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break true,
+                Err(_) => break false,
             }
-        }
+        };
         while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.pending.drain(..=end).collect();
             match serde_json::from_slice(&line) {
@@ -852,7 +858,7 @@ impl Peer {
                 }
             }
         }
-        true
+        here
     }
 }
 
@@ -908,4 +914,23 @@ fn route_app(id: u32, to: Option<Virtual>) -> Result<()> {
     .context("run pw-metadata")?;
     ensure!(status.success(), "pw-metadata exited with {status}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_counts_when_the_client_leaves_at_once() {
+        let (stream, mut client) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut peer = Peer { stream, pending: vec![], unsent: vec![], meters: false, spectrum: false };
+        client.write_all(b"\"get\"\n").unwrap();
+        drop(client);
+        assert!(!peer.send(&Event::Recordings(vec![])));
+        peer.stream.shutdown(Shutdown::Both).unwrap();
+        let mut requests = vec![];
+        assert!(!peer.read(&mut requests));
+        assert!(matches!(requests[..], [Request::Get]));
+    }
 }
