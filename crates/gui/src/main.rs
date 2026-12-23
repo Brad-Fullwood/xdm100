@@ -16,6 +16,7 @@ mod recordings_view;
 mod studio_view;
 mod theme;
 mod tune_view;
+mod transcript_view;
 mod voice;
 mod workers;
 

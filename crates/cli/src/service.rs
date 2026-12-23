@@ -2,6 +2,7 @@
 mod tune;
 
 use crate::calls::{self, Before, Do, Muted, News};
+use crate::words::Words;
 use anyhow::{Context, Result, bail, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
@@ -92,6 +93,7 @@ struct Service {
     muted: Muted,
     /// The recording of the call going on. It is listed when it is finished.
     call_recording: Option<PathBuf>,
+    words: Words,
 }
 
 pub fn run() -> Result<()> {
@@ -140,6 +142,7 @@ pub fn run() -> Result<()> {
         Err(e) => (None, Some(format!("calls: {e:#}"))),
     };
 
+    let words = Words::start(&words_settings)?;
     let mut service = Service {
         mic: None,
         audio,
@@ -174,6 +177,7 @@ pub fn run() -> Result<()> {
         calls: calls_thread,
         muted: Muted::default(),
         call_recording: None,
+        words,
     };
 
     let mut next_slow = Instant::now();
@@ -185,6 +189,7 @@ pub fn run() -> Result<()> {
         }
         service.drain_exports();
         service.drain_calls();
+        service.sync_words();
         let metering = service.peers.iter().any(|p| p.meters);
         service.apps_wanted.store(metering, Ordering::Relaxed);
         if metering {
@@ -259,6 +264,7 @@ impl Service {
     fn send_recordings(&mut self) {
         let mut list = recording::list_recordings().unwrap_or_default();
         list.retain(|r| Some(&r.dir) != self.call_recording.as_ref());
+        self.words.new_recordings(&list);
         xdm100_audio::recorder::backfill_analysis(&list);
         self.broadcast(&Event::Recordings(list), |_| true);
     }
@@ -364,6 +370,20 @@ impl Service {
         }
         if let Err(e) = calls::forget_before() {
             self.request_error = Some(format!("{e:#}"));
+        }
+    }
+
+    /// Passes on what the speech threads did.
+    fn sync_words(&mut self) {
+        let muted = self.state.mic.as_ref().is_some_and(|m| m.muted);
+        self.words.tick(muted, self.state.recorder.recording);
+        while let Some(event) = self.words.event() {
+            self.broadcast(&event, |_| true);
+        }
+        let words = self.words.state();
+        if self.state.words != words {
+            self.state.words = words;
+            self.broadcast(&Event::State(self.state.clone()), |_| true);
         }
     }
 
@@ -744,14 +764,24 @@ impl Service {
             Request::ListCalls => return self.call(Do::List),
             Request::ClearCalls => self.call(Do::Clear),
             // Speech to text
-            Request::SetWords(_)
-            | Request::DownloadModel
+            Request::SetWords(settings) => {
+                if let Err(e) = settings::save_words(&settings) {
+                    self.request_error = Some(format!("{e:#}"));
+                }
+                self.words.set(&settings);
+                self.state.words_settings = settings;
+            }
+            request @ (Request::DownloadModel
             | Request::RemoveModel
             | Request::Dictate(_)
             | Request::Transcribe(_)
+            | Request::StopTranscript(_)
             | Request::GetTranscript(_)
             | Request::SetCuts { .. }
-            | Request::SaveTranscript { .. } => {}
+            | Request::SaveTranscript { .. }) => {
+                self.words.handle(request);
+                self.state.words = self.words.state();
+            }
             Request::Get | Request::Meters(_) | Request::Spectrum(_) => {}
         }
         self.sync_audio_state();

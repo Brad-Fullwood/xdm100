@@ -104,4 +104,29 @@ pub struct WordsState {
     pub dictation: Dictation,
     /// What was dictated last.
     pub last_words: String,
+    /// Recordings that get a transcript after the one being worked on.
+    pub waiting: Vec<PathBuf>,
+    /// Why the last transcript could not be made.
+    pub failed: Option<(PathBuf, String)>,
+    /// What the user should know about the last dictation.
+    pub notice: Option<String>,
+}
+
+/// What the service asks the speech program: this line, and after it as many mono samples as 32-bit
+/// floats, lowest byte first.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Hear {
+    pub samples: usize,
+    /// Samples a second.
+    pub rate: u32,
+}
+
+/// What the speech program answers. The first is `Ready` or `Failed`, then one for each [`Hear`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Heard {
+    Ready,
+    /// Times are from the start of the sound.
+    Words(Vec<Word>),
+    Failed(String),
 }

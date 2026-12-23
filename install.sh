@@ -10,7 +10,7 @@ fi
 target_dir="${CARGO_TARGET_DIR:-target}"
 
 cargo build --release
-install -Dm755 -t "$HOME/.local/bin" "$target_dir/release/xdm100d" "$target_dir/release/xdm100-gui"
+install -Dm755 -t "$HOME/.local/bin" "$target_dir/release/"{xdm100d,xdm100-gui,xdm100-words}
 install -Dm644 -t "$HOME/.local/share/applications" desktop/xdm100.desktop
 install -Dm644 -t "$HOME/.config/systemd/user" systemd/xdm100.service
 

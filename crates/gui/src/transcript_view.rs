@@ -1,0 +1,776 @@
+//! The transcript of the open recording: read along while it plays, search, and choose words that
+//! copies leave out.
+use crate::{
+    app::{InputField, MicApp, Page},
+    controls::{
+        Look, blocked, button, duration, icon, menu, note, on_rack, tip, title, toggle,
+    },
+    theme,
+};
+use gpui::{
+    ClipboardItem, Context, Div, FontWeight, HighlightStyle, Hsla, ListAlignment, ListOffset,
+    ListState, MouseButton, MouseMoveEvent, Pixels, Point, SharedString, StrikethroughStyle,
+    StyledText, TextLayout, Window, div, list, prelude::*, px, relative,
+};
+use std::{
+    cell::Cell,
+    ops::Range,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use xdm100_core::{
+    ipc::Request,
+    recording::RecordingEntry,
+    transcript::{clock, cut_at, is_cut, kept, leave_out},
+    words::{Model, TextFormat, Transcript, Who, Word},
+};
+
+/// How often the marked word moves on while it plays.
+const TICK: Duration = Duration::from_millis(50);
+/// The service may still report the old place this long after a jump.
+const JUMP: Duration = Duration::from_millis(600);
+/// After the user scrolls, the text stays put for this long.
+const HANDS_OFF: Duration = Duration::from_secs(5);
+const HEIGHT: f32 = 460.;
+
+/// A row of the text and a word in it.
+type Place = (usize, usize);
+
+struct Row {
+    text: SharedString,
+    /// Where each word is in `text`.
+    words: Vec<Range<usize>>,
+}
+
+pub struct Reading {
+    dir: Option<PathBuf>,
+    /// Whether the service has said if there is a transcript.
+    known: bool,
+    pub transcript: Option<Transcript>,
+    rows: Vec<Row>,
+    list: ListState,
+    scrolled: Rc<Cell<Option<Instant>>>,
+    pub search: String,
+    hits: Vec<(usize, Range<usize>)>,
+    hit: usize,
+    chosen: Option<(Place, Place)>,
+    /// The word under a pressed mouse button.
+    pressed: Option<Place>,
+    undo: Vec<Vec<[f64; 2]>>,
+    pauses: Vec<[f64; 2]>,
+    fillers: Vec<[f64; 2]>,
+    as_edited: bool,
+    /// Where playback was, and when.
+    at: Option<(f64, Instant)>,
+    jumped: Option<Instant>,
+    /// Where to begin once the file plays. Opening a long one takes the service a while, and a jump before that is lost.
+    start: Option<f64>,
+    ticking: bool,
+    row_now: Option<usize>,
+    pub saving: Option<PathBuf>,
+    pub saved: Option<Result<PathBuf, String>>,
+}
+
+impl Reading {
+    pub fn new() -> Self {
+        let list = ListState::new(0, ListAlignment::Top, px(200.));
+        let scrolled = Rc::new(Cell::new(None));
+        let seen = scrolled.clone();
+        list.set_scroll_handler(move |_, _, _| seen.set(Some(Instant::now())));
+        Self {
+            dir: None,
+            known: false,
+            transcript: None,
+            rows: vec![],
+            list,
+            scrolled,
+            search: String::new(),
+            hits: vec![],
+            hit: 0,
+            chosen: None,
+            pressed: None,
+            undo: vec![],
+            pauses: vec![],
+            fillers: vec![],
+            as_edited: true,
+            at: None,
+            jumped: None,
+            start: None,
+            ticking: false,
+            row_now: None,
+            saving: None,
+            saved: None,
+        }
+    }
+
+    pub fn cuts(&self) -> &[[f64; 2]] {
+        self.transcript.as_ref().map_or(&[], |t| &t.cuts)
+    }
+
+    fn word(&self, (row, word): Place) -> Option<&Word> {
+        self.transcript.as_ref()?.said.get(row)?.words.get(word)
+    }
+
+    /// The chosen words, row by row.
+    fn chosen_words(&self) -> Vec<&[Word]> {
+        let (Some((from, to)), Some(transcript)) = (self.chosen, &self.transcript) else {
+            return vec![];
+        };
+        (from.0..=to.0)
+            .filter_map(|row| {
+                let words = &transcript.said.get(row)?.words;
+                let first = if row == from.0 { from.1 } else { 0 };
+                let last = if row == to.0 { to.1 + 1 } else { words.len() };
+                words.get(first..last)
+            })
+            .collect()
+    }
+
+    fn count_edits(&mut self) {
+        self.pauses = self.transcript.as_ref().map(Transcript::long_pauses).unwrap_or_default();
+        self.fillers = self.transcript.as_ref().map(Transcript::fillers).unwrap_or_default();
+    }
+
+    pub fn find(&mut self) {
+        let wanted = self.search.trim().to_lowercase();
+        self.hit = 0;
+        self.hits.clear();
+        if wanted.is_empty() {
+            return;
+        }
+        for (i, row) in self.rows.iter().enumerate() {
+            let mut text = row.text.to_lowercase();
+            // A few letters change their length in lower case, which would shift the marks.
+            if text.len() != row.text.len() {
+                text = row.text.to_ascii_lowercase();
+            }
+            self.hits.extend(text.match_indices(&wanted).map(|(at, s)| (i, at..at + s.len())));
+        }
+        self.show_hit();
+    }
+
+    fn show_hit(&self) {
+        if let Some((row, _)) = self.hits.get(self.hit) {
+            self.scrolled.set(Some(Instant::now()));
+            self.list.scroll_to(ListOffset { item_ix: row.saturating_sub(1), offset_in_item: px(0.) });
+        }
+    }
+
+    /// The hit on screen and how many there are.
+    pub fn place_in_hits(&self) -> (usize, usize) {
+        (self.hit, self.hits.len())
+    }
+
+    pub fn next_hit(&mut self, back: bool) {
+        let count = self.hits.len();
+        if count > 0 {
+            self.hit = (self.hit + if back { count - 1 } else { 1 }) % count;
+            self.show_hit();
+        }
+    }
+}
+
+impl MicApp {
+    /// Ask for the transcript of the open recording.
+    pub(crate) fn open_transcript(&mut self) {
+        let dir = self.selected_recording.clone();
+        if self.reading.dir != dir {
+            let as_edited = self.reading.as_edited;
+            self.reading = Reading { dir: dir.clone(), as_edited, ticking: self.reading.ticking, ..Reading::new() };
+        }
+        if let Some(dir) = dir {
+            self.send(Request::GetTranscript(dir));
+        }
+    }
+
+    pub(crate) fn receive_transcript(&mut self, dir: PathBuf, transcript: Option<Transcript>) {
+        let reading = &mut self.reading;
+        if reading.dir.as_ref() != Some(&dir) {
+            return;
+        }
+        reading.known = true;
+        let rows: Vec<Row> = transcript.iter().flat_map(|t| &t.said).map(|said| {
+            let mut from = 0;
+            let words = said.words.iter().map(|word| {
+                let range = from..from + word.text.len();
+                from = range.end + 1;
+                range
+            });
+            Row { words: words.collect(), text: said.text().into() }
+        }).collect();
+        if !rows.iter().map(|r| &r.text).eq(reading.rows.iter().map(|r| &r.text)) {
+            reading.list.reset(rows.len());
+            reading.rows = rows;
+            reading.chosen = None;
+            reading.undo.clear();
+            reading.find();
+        }
+        reading.transcript = transcript;
+        reading.count_edits();
+    }
+
+    fn set_cuts(&mut self, cuts: Vec<[f64; 2]>, cx: &mut Context<Self>) {
+        let old = self.reading.cuts().to_vec();
+        self.reading.undo.push(old);
+        self.apply_cuts(cuts, cx);
+    }
+
+    fn apply_cuts(&mut self, cuts: Vec<[f64; 2]>, cx: &mut Context<Self>) {
+        if let (Some(dir), Some(transcript)) = (&self.reading.dir, &mut self.reading.transcript) {
+            transcript.cuts = cuts.clone();
+            let request = Request::SetCuts { dir: dir.clone(), cuts };
+            self.reading.count_edits();
+            self.send(request);
+        }
+        cx.notify();
+    }
+
+    fn leave_out(&mut self, parts: &[[f64; 2]], cx: &mut Context<Self>) {
+        self.set_cuts(leave_out(self.reading.cuts(), parts), cx);
+    }
+
+    /// Bring back every cut that touches a moment in one of these parts.
+    fn bring_back(&mut self, times: &[f64], cx: &mut Context<Self>) {
+        let mut cuts = self.reading.cuts().to_vec();
+        cuts.retain(|cut| !times.iter().any(|&t| cut_at(&[*cut], t).is_some()));
+        self.set_cuts(cuts, cx);
+    }
+
+    /// Where playback of the open recording is now, in seconds.
+    fn play_position(&self) -> Option<f64> {
+        let playing = self.state.recorder.playing.as_deref()?;
+        let entry = self.recording()?;
+        let (at, when) = self.reading.at?;
+        (entry.mix_file.to_string_lossy() == playing)
+            .then(|| (at + when.elapsed().as_secs_f64()).min(entry.duration_secs))
+    }
+
+    fn jump(&mut self, seconds: f64) {
+        self.reading.at = Some((seconds, Instant::now()));
+        self.reading.jumped = Some(Instant::now());
+        self.send(Request::SeekRecording(seconds));
+    }
+
+    fn play_from(&mut self, seconds: f64) {
+        if self.play_position().is_none()
+            && let Some(entry) = self.recording()
+        {
+            let file = entry.mix_file.clone();
+            self.reading.start = Some(seconds);
+            self.send(Request::PlayRecording(Some(file)));
+        } else {
+            self.jump(seconds);
+        }
+    }
+
+    /// The service said where playback is.
+    pub(crate) fn hear_position(&mut self, cx: &mut Context<Self>) {
+        let recorder = &self.state.recorder;
+        let playing = recorder.playing.is_some();
+        if self.reading.jumped.is_none_or(|t| t.elapsed() > JUMP) {
+            self.reading.at = playing.then(|| (recorder.play_position_secs, Instant::now()));
+        }
+        if self.play_position().is_some()
+            && let Some(start) = self.reading.start.take()
+        {
+            self.jump(start);
+        }
+        if playing && !self.reading.ticking {
+            self.reading.ticking = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(TICK).await;
+                    if !this.update(cx, |app, cx| app.follow(cx)).unwrap_or(false) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Mark the word being heard, and jump over what the edit leaves out. False when nothing plays.
+    pub(crate) fn follow(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.recorder.playing.is_none() {
+            self.reading.ticking = false;
+            return false;
+        }
+        let (Some(at), Some(transcript)) = (self.play_position(), &self.reading.transcript) else {
+            return true;
+        };
+        let row = transcript.said.partition_point(|s| s.start() <= at).checked_sub(1);
+        if row != self.reading.row_now {
+            self.reading.row_now = row;
+            if let Some(row) = row
+                && self.reading.scrolled.get().is_none_or(|t| t.elapsed() > HANDS_OFF)
+            {
+                self.reading.list.scroll_to_reveal_item(row);
+            }
+        }
+        if self.reading.as_edited
+            && let Some([_, end]) = cut_at(self.reading.cuts(), at)
+        {
+            if self.recording().is_some_and(|e| end >= e.duration_secs - 0.05) {
+                self.send(Request::PlayRecording(None));
+            } else {
+                self.jump(end);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    fn click_word(&mut self, place: Place, cx: &mut Context<Self>) {
+        let Some(word) = self.reading.word(place).cloned() else { return };
+        if is_cut(self.reading.cuts(), &word) {
+            self.reading.chosen = None;
+            self.bring_back(&[f64::midpoint(word.start, word.end)], cx);
+        } else if self.play_position().is_some() {
+            self.jump(word.start);
+        }
+    }
+
+    pub(crate) fn copy(&mut self, id: &'static str, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied = Some(id);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.copied.take_if(|c| *c == id);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn save_transcript(&mut self, format: TextFormat, cx: &mut Context<Self>) {
+        let extension = match format {
+            TextFormat::Markdown => "md",
+            TextFormat::Srt => "srt",
+            TextFormat::Plain => "txt",
+        };
+        let Some(dir) = self.reading.dir.clone() else { return };
+        self.ask_where(extension, cx, move |app, answer| match answer {
+            Ok(output) => {
+                app.reading.saving = Some(output.clone());
+                app.reading.saved = None;
+                app.send(Request::SaveTranscript { dir, output, format });
+            }
+            Err(why) => app.reading.saved = Some(Err(why)),
+        });
+    }
+}
+
+/// A button that says so when the text is on the clipboard.
+pub fn copy_button(
+    app: &MicApp,
+    id: &'static str,
+    label: &'static str,
+    look: Look,
+    cx: &mut Context<MicApp>,
+    text: impl Fn(&MicApp) -> String + 'static,
+) -> gpui::Stateful<Div> {
+    let done = app.copied == Some(id);
+    button(id, Some(if done { "check" } else { "copy" }), if done { "Copied" } else { label }, look, cx, move |app, _, cx| {
+        let text = text(app);
+        app.copy(id, text, cx);
+    })
+}
+
+/// How far a job is, from 0 to 1.
+pub fn progress_bar(part: f32, colour: Hsla) -> Div {
+    div().w_full().h(px(10.)).rounded_full().bg(theme::well()).overflow_hidden().child(
+        div().h_full().w(relative(part.clamp(0., 1.))).rounded_full().bg(colour),
+    )
+}
+
+pub fn result_line(result: &Result<PathBuf, String>) -> Div {
+    let (glyph, colour, text) = match result {
+        Ok(path) => ("check", theme::live(), format!("Saved {}", path.display())),
+        Err(why) => ("triangle-alert", theme::amber(), format!("Not saved: {why}")),
+    };
+    div().flex().items_center().gap_2().min_w_0().child(icon(glyph, 18., colour)).child(div().min_w_0().child(text))
+}
+
+fn counted(n: usize, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+}
+
+pub fn render(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Context<MicApp>) -> Div {
+    let section = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .pt_3()
+        .border_t_1()
+        .border_color(theme::line());
+    let words = &app.state.words;
+    let dir = entry.dir.clone();
+    if let Some((_, part)) = words.working.as_ref().filter(|(working, _)| *working == dir) {
+        return section
+            .child(title("Writing down what was said", 21.))
+            .child(progress_bar(*part, theme::live()))
+            .child(
+                div().flex().flex_wrap().items_center().gap_3()
+                    .child(format!("{:.0}% done", part * 100.))
+                    .child(button("stop-transcript", Some("square"), "Stop", Look::Quiet, cx, move |app, _, _| {
+                        app.send(Request::StopTranscript(dir.clone()))
+                    }))
+                    .child(note("You can leave this page. It goes on by itself.")),
+            );
+    }
+    if words.waiting.contains(&dir) {
+        return section
+            .child(title("What was said", 21.))
+            .child(
+                div().flex().flex_wrap().items_center().gap_3()
+                    .child(icon("clock", 18., theme::amber()))
+                    .child("Waiting for another recording to finish.")
+                    .child(button("stop-transcript", Some("x"), "Do not wait", Look::Quiet, cx, move |app, _, _| {
+                        app.send(Request::StopTranscript(dir.clone()))
+                    })),
+            );
+    }
+    let failed = words.failed.as_ref().filter(|(failed, _)| *failed == dir).map(|(_, why)| {
+        div().flex().items_center().gap_2()
+            .child(icon("triangle-alert", 18., theme::amber()))
+            .child(format!("No transcript was made. {why}"))
+    });
+    let reading = &app.reading;
+    match &reading.transcript {
+        Some(transcript) if !reading.rows.is_empty() => {
+            let shown = pane(app, entry, transcript, window, cx);
+            section.children(failed).child(shown)
+        }
+        _ if !reading.known => section.child(title("What was said", 21.)).child(note("Looking for a transcript")),
+        empty => {
+            let ready = words.model == Model::Ready;
+            let story = if empty.is_some() {
+                "No words were found in this recording."
+            } else {
+                "Get the text of this recording, to read along, search in, and cut words out of \
+                 the copies you share. It is made on this computer and nothing is sent anywhere."
+            };
+            let make = if empty.is_some() { "Try again" } else { "Make a transcript" };
+            section
+                .child(title("What was said", 21.))
+                .child(note(story))
+                .children(failed)
+                .child(if ready {
+                    div().flex().flex_wrap().items_center().gap_4()
+                        .child(button("transcribe", Some("captions"), make, Look::Lit(theme::live()), cx, move |app, _, _| {
+                            app.send(Request::Transcribe(dir.clone()))
+                        }))
+                        .child(always(app, "transcribe-new", cx))
+                } else {
+                    let (label, more) = match words.model {
+                        Model::Downloading { .. } => ("See the download", "The speech model is on its way."),
+                        _ => ("Get the speech model", "This needs a one-time download."),
+                    };
+                    div().flex().flex_wrap().items_center().gap_3()
+                        .child(button("get-model", Some("download"), label, Look::Lit(theme::live()), cx, |app, _, cx| {
+                            app.open_page(Page::Dictation, cx)
+                        }))
+                        .child(note(more))
+                })
+        }
+    }
+}
+
+/// The switch for transcripts of new recordings.
+pub fn always(app: &MicApp, id: &'static str, cx: &mut Context<MicApp>) -> gpui::Stateful<Div> {
+    toggle(id, "Make one for every new recording", app.state.words_settings.transcribe_new, on_rack(theme::live()), cx, |app, cx| {
+        app.edit_words(cx, |s| s.transcribe_new = !s.transcribe_new)
+    })
+}
+
+fn pane(
+    app: &MicApp,
+    entry: &RecordingEntry,
+    transcript: &Transcript,
+    window: &Window,
+    cx: &mut Context<MicApp>,
+) -> Div {
+    let reading = &app.reading;
+    let length = entry.duration_secs;
+    let searching = !reading.search.trim().is_empty();
+    let found = match reading.place_in_hits() {
+        (_, 0) => "Not found".to_owned(),
+        (i, n) => format!("{} of {n}", i + 1),
+    };
+    let formats = ["Document (Markdown)", "Subtitles (SRT)", "Plain text"];
+    let name = entry.name.clone();
+    let top = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(title("What was said", 21.))
+        .child(
+            div().flex().flex_wrap().items_center().gap_2()
+                .child(icon("search", 18., theme::dim()))
+                .child(app.text_field("search-words", InputField::Search, "Find a word", px(200.), window, cx))
+                .when(searching, |s| s.child(div().debug_selector(|| "hits".into()).text_color(theme::dim()).child(found)))
+                .when(searching && reading.hits.len() > 1, |s| {
+                    s.child(button("hit-back", None, "Previous", Look::Quiet, cx, |app, _, cx| {
+                        app.reading.next_hit(true);
+                        cx.notify();
+                    }))
+                    .child(button("hit-next", None, "Next", Look::Quiet, cx, |app, _, cx| {
+                        app.reading.next_hit(false);
+                        cx.notify();
+                    }))
+                })
+                .child(copy_button(app, "copy-transcript", "Copy all", Look::Quiet, cx, move |app| {
+                    app.reading.transcript.as_ref().map(|t| t.to_text(&name, TextFormat::Plain)).unwrap_or_default()
+                }))
+                .child(menu(app, "save-transcript", "Save the text as", formats.map(|f| (f.into(), false)).to_vec(), cx, |app, i, cx| {
+                    let format = [TextFormat::Markdown, TextFormat::Srt, TextFormat::Plain][i];
+                    app.save_transcript(format, cx);
+                })),
+        );
+    let scrolls = reading.list.max_offset_for_scrollbar().y > px(0.);
+    // Room for a short text only. A guess on the high side: a list knows its height after it is drawn.
+    let height = 24. + reading.rows.iter().map(|r| 12. + 24. * r.text.len().div_ceil(95) as f32).sum::<f32>();
+    let text = div()
+        .debug_selector(|| "transcript".into())
+        .h(px(height.min(HEIGHT)))
+        // Without this the page scrolls along with the text.
+        .when(scrolls, |s| s.occlude())
+        .p_3()
+        .rounded_md()
+        .bg(theme::well())
+        .child(list(reading.list.clone(), cx.processor(|app, i, _, cx| row(app, i, cx).into_any_element())).size_full());
+    tools(app, transcript, length, cx)
+        .into_iter()
+        .fold(div().flex().flex_col().gap_3().child(top).child(text), |s, row| s.child(row))
+        .children(reading.saved.as_ref().map(result_line))
+}
+
+/// The rows of buttons under the text.
+fn tools(app: &MicApp, transcript: &Transcript, length: f64, cx: &mut Context<MicApp>) -> Vec<Div> {
+    let reading = &app.reading;
+    let line = || div().flex().flex_wrap().items_center().gap_2().min_h(px(32.));
+    let chosen = reading.chosen_words();
+    let count = chosen.iter().map(|w| w.len()).sum::<usize>();
+    let any = |cut: bool| chosen.iter().copied().flatten().any(|w| is_cut(&transcript.cuts, w) == cut);
+    let selection = if count == 0 {
+        line().child(note("Click a word to choose it, or drag over several. While it plays, a click jumps to that word."))
+    } else {
+        line()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(counted(count, "word chosen", "words chosen")))
+            .when(any(false), |s| {
+                s.child(button("cut-words", Some("scissors"), "Leave out", Look::Lit(theme::amber()), cx, |app, _, cx| {
+                    let Some(transcript) = &app.reading.transcript else { return };
+                    let parts: Vec<_> = app.reading.chosen_words().iter()
+                        .filter_map(|w| Some(transcript.part(w.first()?.start, w.last()?.end)))
+                        .collect();
+                    app.reading.chosen = None;
+                    app.leave_out(&parts, cx);
+                }))
+            })
+            .when(any(true), |s| {
+                s.child(button("keep-words", Some("undo-2"), "Bring back", Look::Quiet, cx, |app, _, cx| {
+                    let times: Vec<_> = app.reading.chosen_words().concat().iter().map(|w| f64::midpoint(w.start, w.end)).collect();
+                    app.reading.chosen = None;
+                    app.bring_back(&times, cx);
+                }))
+            })
+            .child(button("play-from", Some("play"), "Play from here", Look::Quiet, cx, |app, _, cx| {
+                if let Some(at) = app.reading.chosen.and_then(|(from, _)| app.reading.word(from)).map(|w| w.start) {
+                    app.play_from(at);
+                }
+                cx.notify();
+            }))
+            .child(copy_button(app, "copy-words", "Copy", Look::Quiet, cx, |app| {
+                app.reading.chosen_words().concat().iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
+            }))
+            .child(button("choose-none", Some("x"), "", Look::Quiet, cx, |app, _, cx| {
+                app.reading.chosen = None;
+                cx.notify();
+            }).tooltip(tip("Choose nothing")))
+    };
+    let seconds = |parts: &[[f64; 2]]| parts.iter().map(|[a, b]| b - a).sum::<f64>();
+    let edits = line()
+        .child(match reading.pauses.len() {
+            0 => blocked("cut-pauses", "No long pauses", "Every pause of more than 1.5 seconds is already left out, or there are none."),
+            n => button("cut-pauses", Some("scissors"), format!("Remove {} ({:.0} s)", counted(n, "long pause", "long pauses"), seconds(&reading.pauses)), Look::Quiet, cx, |app, _, cx| {
+                let parts = app.reading.pauses.clone();
+                app.leave_out(&parts, cx);
+            }).tooltip(tip("Shortens every silence of more than 1.5 seconds.")),
+        })
+        .child(match reading.fillers.len() {
+            0 => blocked("cut-fillers", "No um or uh", "None are in the text. The speech model often skips them by itself, so you may still hear some."),
+            n => button("cut-fillers", Some("scissors"), format!("Remove um and uh ({n})"), Look::Quiet, cx, |app, _, cx| {
+                let parts = app.reading.fillers.clone();
+                app.leave_out(&parts, cx);
+            }),
+        })
+        .when(!reading.undo.is_empty(), |s| {
+            s.child(button("undo-cut", Some("undo-2"), "Undo", Look::Quiet, cx, |app, _, cx| {
+                if let Some(cuts) = app.reading.undo.pop() {
+                    app.apply_cuts(cuts, cx);
+                }
+            }))
+        })
+        .when(!transcript.cuts.is_empty(), |s| {
+            s.child(button("keep-all", None, "Bring everything back", Look::Quiet, cx, |app, _, cx| {
+                app.set_cuts(vec![], cx)
+            }))
+            .child(div().pl_2().child(toggle("as-edited", "Play as edited", reading.as_edited, on_rack(theme::amber()), cx, |app, cx| {
+                app.reading.as_edited = !app.reading.as_edited;
+                cx.notify();
+            })))
+        });
+    let mut rows = vec![selection, edits];
+    if !transcript.cuts.is_empty() {
+        rows.push(
+            line().child(format!(
+                "A copy will be {} long instead of {}.",
+                duration(kept(&transcript.cuts, length)),
+                duration(length),
+            ))
+            .child(note("The recording keeps everything. Click a crossed-out word to bring it back.")),
+        );
+    }
+    rows
+}
+
+/// Marks that may overlap, as the separate ranges GPUI wants. The later mark wins. `gpui::combine_highlights` gives no
+/// order: the background of one mark could end up under the text colour of another.
+fn layered(marks: &[(Range<usize>, HighlightStyle)]) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut edges: Vec<usize> = marks.iter().flat_map(|(range, _)| [range.start, range.end]).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let part = |edge: &[usize]| {
+        marks
+            .iter()
+            .filter(|(range, _)| range.start <= edge[0] && edge[1] <= range.end)
+            .map(|(_, style)| *style)
+            .reduce(HighlightStyle::highlight)
+            .map(|style| (edge[0]..edge[1], style))
+    };
+    edges.windows(2).filter_map(part).collect()
+}
+
+/// One paragraph: when, who, and the words.
+fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
+    let reading = &app.reading;
+    let (Some(row), Some(said)) = (
+        reading.rows.get(index),
+        reading.transcript.as_ref().and_then(|t| t.said.get(index)),
+    ) else {
+        return div();
+    };
+    let span = |from: usize, to: usize| row.words[from].start..row.words[to].end;
+    let mut crossed: Vec<(Range<usize>, HighlightStyle)> = vec![];
+    for (i, word) in said.words.iter().enumerate() {
+        if !is_cut(reading.cuts(), word) {
+            continue;
+        }
+        match crossed.last_mut() {
+            Some((range, _)) if range.end + 1 == row.words[i].start => range.end = row.words[i].end,
+            _ => crossed.push((span(i, i), HighlightStyle {
+                color: Some(theme::dim()),
+                strikethrough: Some(StrikethroughStyle { thickness: px(1.5), color: Some(theme::red()) }),
+                ..Default::default()
+            })),
+        }
+    }
+    let marked = |colour: Hsla, text: Option<Hsla>| HighlightStyle {
+        background_color: Some(colour),
+        color: text,
+        ..Default::default()
+    };
+    let chosen = reading.chosen.filter(|(from, to)| (from.0..=to.0).contains(&index)).map(|(from, to)| {
+        let first = if index == from.0 { from.1 } else { 0 };
+        let last = if index == to.0 { to.1 } else { said.words.len() - 1 };
+        (span(first, last), marked(theme::mix(theme::well(), theme::amber(), 0.38), None))
+    });
+    let first = reading.hits.partition_point(|(r, _)| *r < index);
+    let hits = reading.hits[first..].iter().take_while(|(r, _)| *r == index).enumerate().map(|(i, (_, range))| {
+        let colour = if first + i == reading.hit { theme::amber() } else { theme::cream() };
+        (range.clone(), marked(colour, Some(theme::ink())))
+    });
+    let now = app.play_position().and_then(|at| {
+        let i = said.words.partition_point(|w| w.start <= at).checked_sub(1)?;
+        (at < said.words[i].end + 0.25).then(|| (span(i, i), marked(theme::live(), Some(theme::ink()))))
+    });
+    let marks: Vec<_> = crossed.into_iter().chain(chosen).chain(hits).chain(now).collect();
+    let text = StyledText::new(row.text.clone()).with_highlights(layered(&marks));
+    let layout = text.layout().clone();
+    let who = said.who.map(|who| match who {
+        Who::You => ("You", theme::amber()),
+        Who::Them => ("Them", theme::big_bottom()),
+    });
+    div()
+        .flex()
+        .gap_3()
+        .pb_3()
+        .child(div().flex_none().w(px(58.)).text_size(px(13.)).text_color(theme::dim()).child(clock(said.start())))
+        .children(who.map(|(name, colour)| {
+            div().flex_none().w(px(44.)).font_weight(FontWeight::SEMIBOLD).text_color(colour).child(name)
+        }))
+        .child(
+            div()
+                .id(("said", index))
+                .debug_selector(move || format!("said-{index}"))
+                .flex_1()
+                .min_w_0()
+                .max_w(px(860.))
+                .text_size(px(16.))
+                .line_height(px(24.))
+                .cursor_text()
+                .on_mouse_down(MouseButton::Left, {
+                    let layout = layout.clone();
+                    cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
+                        let place = (index, app.word_at(index, &layout, event.position));
+                        app.reading.chosen = Some((place, place));
+                        app.reading.pressed = Some(place);
+                        cx.notify();
+                    })
+                })
+                .on_mouse_move({
+                    let layout = layout.clone();
+                    cx.listener(move |app, event: &MouseMoveEvent, _, cx| {
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            return;
+                        }
+                        if let Some(from) = app.reading.pressed {
+                            let place = (index, app.word_at(index, &layout, event.position));
+                            app.reading.chosen = Some((from.min(place), from.max(place)));
+                            cx.notify();
+                        }
+                    })
+                })
+                .on_mouse_up(MouseButton::Left, cx.listener(move |app, event: &gpui::MouseUpEvent, _, cx| {
+                    let place = (index, app.word_at(index, &layout, event.position));
+                    if app.reading.pressed.take() == Some(place) {
+                        app.click_word(place, cx);
+                        cx.notify();
+                    }
+                }))
+                .child(text),
+        )
+}
+
+impl MicApp {
+    fn word_at(&self, row: usize, layout: &TextLayout, position: Point<Pixels>) -> usize {
+        let at = layout.index_for_position(position).unwrap_or_else(|nearest| nearest);
+        let words = &self.reading.rows[row].words;
+        words.partition_point(|w| w.end <= at).min(words.len().saturating_sub(1))
+    }
+}
+
+#[test]
+fn the_later_mark_wins_where_marks_overlap() {
+    let mark = |colour| HighlightStyle { background_color: Some(colour), ..Default::default() };
+    let struck = HighlightStyle { strikethrough: Some(StrikethroughStyle::default()), ..Default::default() };
+    let marks = [(0..9, struck), (2..8, mark(theme::amber())), (4..6, mark(theme::live()))];
+    let layers = layered(&marks);
+    assert_eq!(layers.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(), [0..2, 2..4, 4..6, 6..8, 8..9]);
+    assert_eq!(layers[2].1, HighlightStyle { background_color: Some(theme::live()), ..struck });
+}

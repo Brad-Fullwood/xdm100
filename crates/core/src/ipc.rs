@@ -104,6 +104,8 @@ pub enum Request {
     Dictate(bool),
     /// Make a transcript of the recording in this folder.
     Transcribe(PathBuf),
+    /// Stop making that transcript, or take it out of the queue.
+    StopTranscript(PathBuf),
     /// Answered with an [`Event::Transcript`].
     GetTranscript(PathBuf),
     /// Change which parts of a recording its copies leave out.

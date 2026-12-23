@@ -11,7 +11,10 @@ use gpui::{
     Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px,
     size,
 };
-use std::sync::mpsc::{Receiver, channel};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{Receiver, channel},
+};
 use xdm100_core::{
     calls::{Call, CallSettings, PastCall, Talk},
     ipc::{AppStream, CheckPhase, CheckState, Event, Hears, Listener, MicState, Request, State},
@@ -20,6 +23,7 @@ use xdm100_core::{
     recording::RecordingEntry,
     settings::{Param, Settings},
     studio::{Finding, Grade, Studio, Tune, TuneReport, TuneStep},
+    words::{Dictation, Model, Said, Transcript, Who, Word, WordsSettings, WordsState},
 };
 
 struct Sent {
@@ -396,6 +400,7 @@ fn recordings_play_seek_rename_and_delete(cx: &mut TestAppContext) {
         app.receive(Update::Service(Event::Recordings(vec![recording("one", 1)])), cx)
     });
     cx.run_until_parked();
+    assert_eq!(requests(&sent), [Request::GetTranscript("/recordings/one".into())]);
     click(cx, "play");
     let dir = std::path::PathBuf::from("/recordings/one");
     let sound = dir.join("mix.wav");
@@ -437,6 +442,7 @@ fn a_copy_is_made_from_the_sound_file(cx: &mut TestAppContext) {
         app.receive(Update::Service(Event::Recordings(vec![recording("one", 1)])), cx)
     });
     cx.run_until_parked();
+    assert_eq!(requests(&sent), [Request::GetTranscript("/recordings/one".into())]);
     click(cx, "export");
     cx.simulate_new_path_selection(|_| Some("/music/one.mp3".into()));
     cx.run_until_parked();
@@ -874,4 +880,210 @@ fn a_long_history_starts_short(cx: &mut TestAppContext) {
     assert!(on_screen(cx, "call-6") && !on_screen(cx, "call-7"));
     click(cx, "calls-all");
     assert!(on_screen(cx, "call-8") && !on_screen(cx, "calls-all"));
+}
+
+/// Three paragraphs: "Um, first point here", "second point" after a long pause, and an answer.
+fn transcript() -> Transcript {
+    let said = |who, from: f64, text: &str| Said {
+        who,
+        words: text.split(' ').enumerate().map(|(i, word)| Word {
+            start: from + i as f64 * 0.5,
+            end: from + i as f64 * 0.5 + 0.4,
+            text: word.into(),
+        }).collect(),
+    };
+    Transcript {
+        said: vec![
+            said(Some(Who::You), 1.0, "Um, first point here"),
+            said(Some(Who::You), 10.0, "second point"),
+            said(Some(Who::Them), 11.5, "I agree"),
+        ],
+        cuts: vec![],
+    }
+}
+
+fn open_transcript(cx: &mut TestAppContext) -> (Entity<MicApp>, Sent, &mut VisualTestContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Recordings);
+    app.update(cx, |app, cx| {
+        app.receive(Update::Service(Event::Recordings(vec![recording("one", 1)])), cx);
+        let answer = Event::Transcript { dir: "/recordings/one".into(), transcript: Some(transcript()) };
+        app.receive(Update::Service(answer), cx);
+    });
+    cx.run_until_parked();
+    assert!(requests(&sent).contains(&Request::GetTranscript("/recordings/one".into())));
+    (app, sent, cx)
+}
+
+/// The left end of a paragraph, which is in its first word.
+fn first_word(cx: &mut VisualTestContext, row: &'static str) -> Point<Pixels> {
+    let area = cx.debug_bounds(row).unwrap();
+    point(area.left() + px(4.), area.center().y)
+}
+
+fn last_cuts(sent: &Sent) -> Vec<[f64; 2]> {
+    let mut cuts = requests(sent).into_iter().filter_map(|r| match r {
+        Request::SetCuts { cuts, .. } => Some(cuts),
+        _ => None,
+    });
+    cuts.next_back().expect("a SetCuts request")
+}
+
+#[gpui::test]
+fn chosen_words_are_left_out_and_come_back(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open_transcript(cx);
+    let (from, to) = (first_word(cx, "said-1"), first_word(cx, "said-2"));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    click(cx, "copy-words");
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("second point I"));
+    click(cx, "cut-words");
+    let cuts = last_cuts(&sent);
+    assert_eq!(cuts.len(), 1);
+    assert!(cuts[0][0] < 10.0 && cuts[0][1] > 11.9 && cuts[0][1] < 12.0, "{cuts:?}");
+    // A click on a crossed-out word brings its cut back.
+    cx.simulate_click(from, Modifiers::default());
+    cx.run_until_parked();
+    assert!(last_cuts(&sent).is_empty());
+    click(cx, "undo-cut");
+    assert_eq!(last_cuts(&sent), cuts);
+    click(cx, "keep-all");
+    assert!(last_cuts(&sent).is_empty());
+    app.update(cx, |app, _| assert!(app.reading.cuts().is_empty()));
+}
+
+#[gpui::test]
+fn one_press_removes_pauses_and_fillers(cx: &mut TestAppContext) {
+    let (_, sent, cx) = open_transcript(cx);
+    click(cx, "cut-pauses");
+    let pauses = last_cuts(&sent);
+    assert!(pauses.iter().any(|[a, b]| *a > 2.9 && *b < 10.0 && b - a > 6.0), "{pauses:?}");
+    click(cx, "cut-fillers");
+    assert!(last_cuts(&sent).iter().any(|[a, b]| *a <= 1.0 && *b >= 1.4));
+}
+
+#[gpui::test]
+fn a_click_jumps_while_it_plays_and_cuts_are_skipped(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open_transcript(cx);
+    let at = first_word(cx, "said-1");
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+    assert!(requests(&sent).is_empty(), "nothing plays, so a click only chooses");
+    click(cx, "play-from");
+    assert_eq!(requests(&sent), [Request::PlayRecording(Some("/recordings/one/mix.wav".into()))]);
+    app.update(cx, |app, cx| {
+        let mut state = app.state.clone();
+        state.recorder.playing = Some("/recordings/one/mix.wav".into());
+        state.recorder.play_duration_secs = 60.0;
+        app.receive(Update::Service(Event::State(state)), cx);
+    });
+    assert_eq!(requests(&sent), [Request::SeekRecording(10.0)], "only once the file is open");
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(requests(&sent), [Request::SeekRecording(10.0)]);
+    click(cx, "cut-words");
+    let cut = last_cuts(&sent)[0];
+    app.update(cx, |app, cx| app.follow(cx));
+    assert_eq!(requests(&sent), [Request::SeekRecording(cut[1])]);
+}
+
+#[gpui::test]
+fn search_counts_and_steps_through_the_hits(cx: &mut TestAppContext) {
+    let (app, _, cx) = open_transcript(cx);
+    click(cx, "search-words");
+    cx.simulate_input("POINT");
+    cx.run_until_parked();
+    app.update(cx, |app, _| assert_eq!(app.reading.place_in_hits(), (0, 2)));
+    click(cx, "hit-next");
+    app.update(cx, |app, _| assert_eq!(app.reading.place_in_hits(), (1, 2)));
+    click(cx, "hit-next");
+    click(cx, "hit-back");
+    app.update(cx, |app, _| assert_eq!(app.reading.place_in_hits(), (1, 2)));
+    click(cx, "search-words");
+    cx.simulate_keystrokes("escape");
+    app.update(cx, |app, _| assert_eq!(app.reading.place_in_hits().1, 0));
+}
+
+fn words_state(app: &Entity<MicApp>, cx: &mut VisualTestContext, change: impl FnOnce(&mut WordsState)) {
+    app.update(cx, |app, cx| {
+        let mut state = app.state.clone();
+        change(&mut state.words);
+        app.receive(Update::Service(Event::State(state)), cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_recording_without_a_transcript_offers_one(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Recordings);
+    let dir = PathBuf::from("/recordings/one");
+    app.update(cx, |app, cx| {
+        app.receive(Update::Service(Event::Recordings(vec![recording("one", 1)])), cx);
+        app.receive(Update::Service(Event::Transcript { dir: dir.clone(), transcript: None }), cx);
+    });
+    cx.run_until_parked();
+    assert!(on_screen(cx, "get-model") && !on_screen(cx, "transcribe"));
+    words_state(&app, cx, |w| w.model = Model::Ready);
+    requests(&sent);
+    click(cx, "transcribe");
+    click(cx, "transcribe-new");
+    let made = requests(&sent);
+    assert_eq!(made[0], Request::Transcribe(dir.clone()));
+    assert!(matches!(&made[1], Request::SetWords(s) if s.transcribe_new));
+    words_state(&app, cx, |w| w.working = Some((dir.clone(), 0.4)));
+    click(cx, "stop-transcript");
+    words_state(&app, cx, |w| {
+        w.working = None;
+        w.waiting = vec![dir.clone()];
+    });
+    click(cx, "stop-transcript");
+    assert_eq!(requests(&sent), [Request::StopTranscript(dir.clone()), Request::StopTranscript(dir)]);
+}
+
+#[gpui::test]
+fn the_dictation_page_downloads_starts_and_deletes(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Dictation);
+    click(cx, "download-model");
+    words_state(&app, cx, |w| w.model = Model::Downloading { done: 5, total: 10 });
+    click(cx, "stop-download");
+    words_state(&app, cx, |w| w.model = Model::Failed("It stopped.".into()));
+    assert!(on_screen(cx, "model-failed"));
+    click(cx, "download-model");
+    click(cx, "drop-download");
+    use Request::{Dictate, DownloadModel, RemoveModel};
+    assert_eq!(requests(&sent), [DownloadModel, RemoveModel, DownloadModel, RemoveModel]);
+    words_state(&app, cx, |w| w.model = Model::Ready);
+    click(cx, "dictate");
+    words_state(&app, cx, |w| {
+        w.dictation = Dictation::Listening;
+        w.last_words = "Hello there.".into();
+    });
+    click(cx, "dictate");
+    assert_eq!(requests(&sent), [Dictate(true), Dictate(false)]);
+    click(cx, "copy-last");
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("Hello there."));
+    click(cx, "delete-model");
+    assert!(requests(&sent).is_empty(), "it asks first");
+    click(cx, "delete-model-yes");
+    assert_eq!(requests(&sent), [RemoveModel]);
+}
+
+#[gpui::test]
+fn dictation_options_and_names_are_saved(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Dictation);
+    words_state(&app, cx, |w| w.model = Model::Ready);
+    click(cx, "type-text-1");
+    click(cx, "term");
+    cx.simulate_input("ForNAV, Business Central");
+    cx.simulate_keystrokes("enter");
+    click(cx, "term-0");
+    let last = requests(&sent).into_iter().filter_map(|r| match r {
+        Request::SetWords(settings) => Some(settings),
+        _ => None,
+    }).next_back();
+    assert_eq!(
+        last,
+        Some(WordsSettings { vocabulary: vec!["Business Central".into()], type_text: false, transcribe_new: false })
+    );
 }

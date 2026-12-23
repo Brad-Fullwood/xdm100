@@ -201,7 +201,7 @@ pub fn save_recording_meta(entry: &RecordingEntry) -> Result<()> {
 
 /// Resolves `dir` and checks that it is a folder inside the recordings directory. Changing or
 /// deleting anything outside it is refused.
-fn checked_recording_dir(dir: &Path) -> Result<PathBuf> {
+pub fn checked_recording_dir(dir: &Path) -> Result<PathBuf> {
     let root = recordings_dir()?;
     let canon_root = fs::canonicalize(&root).unwrap_or(root);
     let canon_dir = fs::canonicalize(dir)?;

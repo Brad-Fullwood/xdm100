@@ -12,6 +12,8 @@ Linux software for the RØDE XDM-100 USB microphone. It replaces RØDE UNIFY, wh
 - **Pads.** 64 buttons that play a sound, change your voice, control the mix or send MIDI.
 - **Recordings.** One WAV file, or one for each channel as well. The volume is set to -16 LUFS when you stop. Copies can be saved at the loudness Spotify, YouTube and other services ask for.
 - **Calls.** Notices when Teams, Zoom or another program you name uses the microphone. It shows who talks and for how long, keeps a history, and can change the sound, pause music and turn voice effects off for the call. Only the times are kept. The sound of a call is kept only after you press "Take notes" in it.
+- **Transcripts.** Get the text of a recording, read along while it plays, search in it, and cross out words that saved copies leave out. The recording itself keeps everything.
+- **Dictation.** Press a key, speak, and the words are typed into the focused window, or put on the clipboard on desktops that do not let apps type. Both use a speech model that you download once (672 MB) and that runs on your computer. Nothing you say is sent anywhere.
 - **Firmware.** Downloads the update from RØDE, tries it on a simulated microphone and installs it.
 
 ![The Mixer page](docs/images/mixer.png)
@@ -51,6 +53,8 @@ xdm100d record list
 xdm100d calls
 xdm100d call notes on|off
 xdm100d export <mix.wav> <out.wav> spotify wav24
+xdm100d transcribe <recording folder>
+xdm100d dictate on|off|toggle
 xdm100d firmware check
 xdm100d firmware fetch
 xdm100d firmware update --simulate
@@ -61,6 +65,7 @@ xdm100d firmware update --simulate
 - `crates/core`: microphone protocol, settings, mixer and pad models, messages between the service and its clients
 - `crates/audio`: sound processing, recorder, pads and PipeWire devices
 - `crates/firmware`: download, update and the simulated microphone
+- `crates/words`: `xdm100-words`, turns sound into text in its own process and ends when it is not used
 - `crates/cli`: `xdm100d`, the service and command line
 - `crates/gui`: `xdm100-gui`, the window
 - `docs/protocol.md`: how the microphone is controlled over USB
