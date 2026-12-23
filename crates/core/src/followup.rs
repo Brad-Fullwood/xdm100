@@ -109,6 +109,17 @@ const SHORT_FORMS: &[&str] = &["mr.", "mrs.", "ms.", "dr.", "e.g.", "i.e.", "vs.
 /// "Right?" and "You sure?" ask for nothing that is still open after the call.
 const TAG_WORDS: usize = 2;
 
+/// "Will do", "I can do that" and "Leave it with me" say nothing on their own an hour later. Lead-ins do not count.
+const SHORT_PROMISE: usize = 4;
+
+/// What a short promise answers ended at most this many seconds before it.
+const ANSWERED_WITHIN: f64 = 15.0;
+
+/// "Fine, thanks" is not what a promise answers. The sentence before it is.
+const MANNERS: &[&str] = &[
+    "brilliant", "cheers", "fine", "lovely", "much", "perfect", "please", "so", "thank", "thanks", "very", "you",
+];
+
 /// Where a sentence is in the transcript. It never goes on into the next paragraph.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sentence {
@@ -119,6 +130,12 @@ pub struct Sentence {
 impl Sentence {
     pub fn of<'a>(&self, transcript: &'a Transcript) -> &'a [Word] {
         transcript.said.get(self.said).and_then(|s| s.words.get(self.words.clone())).unwrap_or_default()
+    }
+
+    /// Without the words that copies leave out.
+    pub fn kept(&self, transcript: &Transcript) -> String {
+        let kept: Vec<_> = self.of(transcript).iter().filter(|w| !is_cut(&transcript.cuts, w)).map(|w| w.text.as_str()).collect();
+        kept.join(" ")
     }
 }
 
@@ -145,15 +162,50 @@ pub fn follow_up(transcript: &Transcript) -> FollowUp {
     found
 }
 
+/// What the other side said just before a promise of yours that is too short to stand alone. Nothing for any other
+/// sentence, and nothing that copies leave out whole.
+pub fn answered(transcript: &Transcript, promise: &Sentence) -> Option<Sentence> {
+    let words = promise.of(transcript);
+    let heard = Heard::new(words);
+    if transcript.said.get(promise.said)?.who != Some(Who::You) || heard.words.len() > SHORT_PROMISE || !heard.promises() {
+        return None;
+    }
+    let at = words.first()?.start;
+    // People talk over each other, so the paragraph before the promise need not have the last sentence before it.
+    let near = |words: &[Word]| {
+        words.first().is_some_and(|w| w.start < at) && words.last().is_some_and(|w| at - w.end <= ANSWERED_WITHIN)
+    };
+    let mut last: Option<(f64, Sentence)> = None;
+    for (said, part) in transcript.said.iter().enumerate().filter(|(_, s)| s.who == Some(Who::Them) && near(&s.words)) {
+        for range in sentences(&part.words) {
+            let words = &part.words[range.clone()];
+            if near(words)
+                && last.as_ref().is_none_or(|(start, _)| *start < words[0].start)
+                && !Heard::new(words).words.iter().all(|w| MANNERS.contains(&w.as_str()))
+                && words.iter().any(|w| !is_cut(&transcript.cuts, w))
+            {
+                last = Some((words[0].start, Sentence { said, words: range }));
+            }
+        }
+    }
+    last.map(|(_, sentence)| sentence)
+}
+
 /// The sentences as lines to paste, under `heading`. Words that copies leave out are not in it. Nothing when no word is
 /// left.
 pub fn to_lines(transcript: &Transcript, sentences: &[Sentence], heading: &str) -> Option<String> {
     let lines: String = sentences
         .iter()
         .filter_map(|sentence| {
-            let words = sentence.of(transcript);
-            let kept: Vec<_> = words.iter().filter(|w| !is_cut(&transcript.cuts, w)).map(|w| w.text.as_str()).collect();
-            (!kept.is_empty()).then(|| format!("{} {}\n", clock(words[0].start), kept.join(" ")))
+            let text = sentence.kept(transcript);
+            if text.is_empty() {
+                return None;
+            }
+            let line = match answered(transcript, sentence) {
+                Some(to) => format!("{} (to: {})", text.trim_end_matches(['.', '!']), to.kept(transcript)),
+                None => text,
+            };
+            Some(format!("{} {line}\n", clock(sentence.of(transcript)[0].start)))
         })
         .collect();
     (!lines.is_empty()).then(|| format!("{heading}\n{lines}"))
@@ -363,6 +415,57 @@ mod tests {
         assert!(!found.call);
         assert_eq!((found.promised.len(), found.asked.len()), (1, 1));
         assert_eq!(follow_up(&Transcript::default()), FollowUp::default());
+    }
+
+    /// What the last promise answers.
+    fn answers(said: Vec<Said>, cuts: Vec<[f64; 2]>) -> Option<String> {
+        let transcript = Transcript { said, cuts };
+        let found = follow_up(&transcript);
+        answered(&transcript, found.promised.last().expect("a promise")).map(|to| to.kept(&transcript))
+    }
+
+    #[test]
+    fn a_short_promise_has_what_it_answers() {
+        let before = |text: &str| said(Some(Who::Them), 0.0, text);
+        let you = |from: f64, text: &str| said(Some(Who::You), from, text);
+        let asked = || before("It is dry. Paint the door today.");
+        for text in ["Will do.", "Yeah, OK, will do!", "I will.", "I'll do it.", "I can do that.", "Leave it with me."] {
+            assert_eq!(answers(vec![asked(), you(8.0, text)], vec![]).as_deref(), Some("Paint the door today."), "{text}");
+        }
+        assert_eq!(answers(vec![asked(), you(8.0, "I will paint the whole door.")], vec![]), None, "it says enough");
+        // Their last word ends at 6.5.
+        assert!(answers(vec![asked(), you(21.0, "Will do.")], vec![]).is_some());
+        assert_eq!(answers(vec![asked(), you(22.0, "Will do.")], vec![]), None, "too long ago");
+        assert_eq!(answers(vec![you(8.0, "Will do."), said(Some(Who::Them), 11.0, "Paint the door.")], vec![]), None, "after it");
+        let own = answers(vec![asked(), you(8.0, "Good idea. Will do.")], vec![]);
+        assert_eq!(own.as_deref(), Some("Paint the door today."), "your own words are not what you answer");
+        let thanks = answers(vec![before("Paint the door today. OK, thank you."), you(8.0, "Will do.")], vec![]);
+        assert_eq!(thanks.as_deref(), Some("Paint the door today."));
+        assert_eq!(answers(vec![before("Thanks."), you(3.0, "Will do.")], vec![]), None);
+        // They spoke into a paragraph of yours, so theirs comes after it in the list.
+        let over = vec![you(0.0, "The door is green now. Will do."), said(Some(Who::Them), 2.5, "Paint it red.")];
+        assert_eq!(answers(over, vec![]).as_deref(), Some("Paint it red."));
+    }
+
+    #[test]
+    fn what_a_promise_answers_needs_two_sides_and_words_that_are_kept() {
+        let one_track = vec![said(None, 0.0, "Paint the door."), said(None, 5.0, "Will do.")];
+        assert_eq!(answers(one_track, vec![]), None);
+        let call = || vec![said(Some(Who::Them), 0.0, "It is dry. Paint um it."), said(Some(Who::You), 8.0, "Will do.")];
+        assert_eq!(answers(call(), vec![[3.75, 4.75]]).as_deref(), Some("Paint it."));
+        assert_eq!(answers(call(), vec![[2.75, 6.75]]).as_deref(), Some("It is dry."));
+        assert_eq!(answers(call(), vec![[0.0, 6.75]]), None);
+    }
+
+    #[test]
+    fn the_lines_say_what_a_short_promise_answers() {
+        let transcript = Transcript {
+            said: vec![said(Some(Who::Them), 60.0, "Can you paint it?"), said(Some(Who::You), 66.0, "Will do.")],
+            cuts: vec![],
+        };
+        let found = follow_up(&transcript);
+        assert_eq!(to_lines(&transcript, &found.promised, "Garden").unwrap(), "Garden\n1:06 Will do (to: Can you paint it?)\n");
+        assert_eq!(to_lines(&transcript, &found.asked, "Garden").unwrap(), "Garden\n1:00 Can you paint it?\n");
     }
 
     #[test]

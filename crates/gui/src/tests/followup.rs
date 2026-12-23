@@ -164,3 +164,27 @@ fn the_choices_and_the_text_fit_a_small_window_together(cx: &mut TestAppContext)
     assert_eq!((area(cx, "said-all").origin, area(cx, "transcript")), before, "nothing jumps");
     assert!(area(cx, "said-copy-list").right() < px(750.));
 }
+
+#[gpui::test]
+fn a_short_promise_shows_copies_and_plays_what_it_answers(cx: &mut TestAppContext) {
+    let mut asked = call();
+    asked.said.push(said(Some(Who::You), 24.0, "Will do."));
+    let (app, sent, cx) = open_with(cx, asked);
+    click(cx, "said-promised");
+    click(cx, "said-copy-list");
+    assert_eq!(copied(cx)[1..], ["0:12 I will ring the baker today.", "0:24 Will do (to: Can you bring the cake?)"]);
+    let at = first_word(cx, "said-1");
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+    app.update(cx, |app, cx| {
+        let mut state = app.state.clone();
+        state.recorder.playing = Some("/recordings/one/mix.wav".into());
+        state.recorder.play_duration_secs = 60.0;
+        app.receive(Update::Service(Event::State(state)), cx);
+    });
+    assert_eq!(requests(&sent).last(), Some(&Request::SeekRecording(20.0)), "the question first");
+    click(cx, "search-words");
+    cx.simulate_input("cake");
+    cx.run_until_parked();
+    assert_eq!(app.read_with(cx, |app, _| app.reading.place_in_hits().1), 1);
+}

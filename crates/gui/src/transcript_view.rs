@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 use xdm100_core::{
-    followup::{FollowUp, Sentence, follow_up},
+    followup::{FollowUp, Sentence, answered, follow_up},
     ipc::Request,
     recording::RecordingEntry,
     transcript::{clock, cut_at, is_cut, kept, leave_out},
@@ -46,6 +46,8 @@ struct Row {
     text: SharedString,
     /// Where each word is in `text`.
     words: Vec<Range<usize>>,
+    /// What this short promise answers. It stands in `text` after the words, so that the search finds it too.
+    answers: Option<Sentence>,
 }
 
 impl Row {
@@ -58,7 +60,15 @@ impl Row {
             range
         });
         let words = words.collect();
-        Self { words, text: said.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ").into(), from }
+        Self { words, text: said.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ").into(), from, answers: None }
+    }
+
+    fn with_answered(mut self, transcript: &Transcript) -> Self {
+        self.answers = answered(transcript, &self.from);
+        if let Some(to) = &self.answers {
+            self.text = format!("{}  to: {}", self.text, to.kept(transcript)).into();
+        }
+        self
     }
 }
 
@@ -159,6 +169,9 @@ impl Reading {
         let whole = || transcript.said.iter().enumerate().map(|(said, s)| Sentence { said, words: 0..s.words.len() }).collect();
         let parts = shown.sentences(&self.follow_up).map_or_else(whole, <[_]>::to_vec);
         self.rows = parts.into_iter().map(|from| Row::new(transcript, from)).collect();
+        if shown == Shown::Promised {
+            self.rows = std::mem::take(&mut self.rows).into_iter().map(|row| row.with_answered(transcript)).collect();
+        }
         self.shown = shown;
         self.list.reset(self.rows.len());
         self.list.scroll_to(if shown == Shown::Everything { self.place } else { ListOffset::default() });
@@ -401,8 +414,11 @@ impl MicApp {
 
     fn click_word(&mut self, place: Place, cx: &mut Context<Self>) {
         if self.reading.shown != Shown::Everything {
-            // From its first word, so that it can be understood.
-            if let Some(start) = self.reading.word((place.0, 0)).map(|w| w.start) {
+            // From its first word, or from what it answers, so that it can be understood.
+            let reading = &self.reading;
+            let first = |s: &Sentence| Some(s.of(reading.transcript.as_ref()?).first()?.start);
+            let start = reading.rows.get(place.0).and_then(|row| first(row.answers.as_ref().unwrap_or(&row.from)));
+            if let Some(start) = start {
                 self.play_from(start);
             }
             return;
@@ -800,7 +816,11 @@ fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
         let i = words.partition_point(|w| w.start <= at).checked_sub(1)?;
         (at < words[i].end + 0.25).then(|| (span(i, i), marked(theme::live(), Some(theme::ink()))))
     });
-    let marks: Vec<_> = crossed.into_iter().chain(chosen).chain(hits).chain(now).collect();
+    let quiet = row.answers.is_some().then(|| {
+        let from = row.words.last().map_or(0, |w| w.end);
+        (from..row.text.len(), HighlightStyle { color: Some(theme::dim()), ..Default::default() })
+    });
+    let marks: Vec<_> = quiet.into_iter().chain(crossed).chain(chosen).chain(hits).chain(now).collect();
     let text = StyledText::new(row.text.clone()).with_highlights(layered(&marks));
     let layout = text.layout().clone();
     let who = who.map(|who| match who {

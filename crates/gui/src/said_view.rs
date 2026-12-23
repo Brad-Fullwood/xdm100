@@ -20,7 +20,7 @@ use xdm100_core::{
 };
 
 /// Typing has stopped when no letter came for this long.
-const PAUSE: Duration = Duration::from_millis(250);
+pub const PAUSE: Duration = Duration::from_millis(250);
 /// Fewer letters than this are in nearly every sentence.
 const LETTERS: usize = 3;
 /// The found words stand within this many letters of the start of a row, or its two lines could end before them.
@@ -45,9 +45,14 @@ impl Finding {
     }
 }
 
+/// Whether these are letters enough to look for.
+pub fn enough(typed: &str) -> bool {
+    typed.chars().filter(|c| c.is_alphanumeric()).count() >= LETTERS
+}
+
 impl MicApp {
     fn looks_for_said(&self) -> bool {
-        self.library_search.chars().filter(|c| c.is_alphanumeric()).count() >= LETTERS
+        enough(&self.library_search)
     }
 
     /// The text in the box has changed.
@@ -88,7 +93,7 @@ impl MicApp {
     }
 
     /// Open the recording at this sentence and play from there.
-    fn open_said(&mut self, dir: PathBuf, sentence: &Sentence, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_said(&mut self, dir: PathBuf, sentence: &Sentence, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_recording.as_ref() != Some(&dir) {
             self.select_recording(Some(dir.clone()), cx);
         }
@@ -106,6 +111,12 @@ impl MicApp {
         }
         if crate::header::narrow(window) {
             self.finding.text.scroll_to(window, cx);
+            // That goes to where the text was drawn last. In another recording it moves, so go again once that is drawn.
+            let text = self.finding.text.clone();
+            window.on_next_frame(move |window, cx| {
+                text.scroll_to(window, cx);
+                window.on_next_frame(|window, _| window.refresh());
+            });
         }
         cx.notify();
     }
@@ -177,11 +188,9 @@ fn small(text: impl Into<gpui::SharedString>) -> Div {
     note(text).text_size(px(13.)).line_height(px(18.)).px_2()
 }
 
-/// One sentence: when, who, and the words with what was found.
-fn line(app: &MicApp, index: usize, dir: PathBuf, hit: &Hit, cx: &mut Context<MicApp>) -> AnyElement {
-    let sentence = hit.sentence.clone();
-    let open = app.finding.opened.as_ref().is_some_and(|(at, start)| *at == dir && *start == sentence.start)
-        && app.selected_recording.as_ref() == Some(&dir);
+/// Who said it, and the words with what was found.
+pub fn words(hit: &Hit) -> StyledText {
+    let sentence = &hit.sentence;
     let who = sentence.who.map(|who| match who {
         Who::You => ("You ", theme::amber()),
         Who::Them => ("Them ", theme::big_bottom()),
@@ -196,13 +205,21 @@ fn line(app: &MicApp, index: usize, dir: PathBuf, hit: &Hit, cx: &mut Context<Mi
         strikethrough: Some(StrikethroughStyle { thickness: px(1.5), color: Some(theme::red()) }),
         ..Default::default()
     };
-    let marked = HighlightStyle { background_color: Some(theme::cream()), color: Some(theme::ink()), ..Default::default() };
+    let marked = HighlightStyle { color: Some(theme::amber()), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
     let mut marks = vec![];
     if !lead.is_empty() {
         marks.push((0..lead.len(), bold));
     }
     marks.extend(sentence.cut.iter().filter_map(moved).map(|part| (part, crossed)));
     marks.extend(hit.marks.iter().filter_map(moved).map(|part| (part, marked)));
+    StyledText::new(format!("{lead}{text}")).with_highlights(layered(&marks))
+}
+
+/// One sentence: when, who, and the words.
+fn line(app: &MicApp, index: usize, dir: PathBuf, hit: &Hit, cx: &mut Context<MicApp>) -> AnyElement {
+    let sentence = hit.sentence.clone();
+    let open = app.finding.opened.as_ref().is_some_and(|(at, start)| *at == dir && *start == sentence.start)
+        && app.selected_recording.as_ref() == Some(&dir);
     div()
         .id(("found", index))
         .debug_selector(move || format!("found-{index}"))
@@ -228,7 +245,7 @@ fn line(app: &MicApp, index: usize, dir: PathBuf, hit: &Hit, cx: &mut Context<Mi
                 .min_w_0()
                 .line_clamp(2)
                 .text_ellipsis()
-                .child(StyledText::new(format!("{lead}{text}")).with_highlights(layered(&marks))),
+                .child(words(hit)),
         )
         .on_click(cx.listener(move |app, _, window, cx| app.open_said(dir.clone(), &sentence, window, cx)))
         .into_any_element()
