@@ -271,10 +271,10 @@ pub fn paint_change(area: Bounds<Pixels>, history: &History, change: &Change, wi
         ribbon(&points, points.iter().map(|p| point(p.x, place(0.0))).collect::<Vec<_>>().into_iter(), change.colour.opacity(0.42), window);
         stroke(&points, 2.0, change.colour, window);
         if change.marks {
-            let cut = |i: usize| -(change.of)(readings[i]);
-            for i in 1..readings.len() - 1 {
-                if cut(i) > 1.5 && cut(i) > cut(i - 1) && cut(i) >= cut(i + 1) {
-                    let dot = Bounds::centered_at(points[i], size(px(9.), px(9.)));
+            for (three, at) in readings.windows(3).zip(&points[1..]) {
+                let [before, cut, after] = [0, 1, 2].map(|i| -(change.of)(three[i]));
+                if cut > 1.5 && cut > before && cut >= after {
+                    let dot = Bounds::centered_at(*at, size(px(9.), px(9.)));
                     window.paint_quad(fill(dot, theme::text()).corner_radii(px(4.5)));
                 }
             }

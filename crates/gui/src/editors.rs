@@ -272,13 +272,15 @@ fn square(window: &Window) -> f32 {
 /// The height of a picture in a small window, so that a whole step fits in one.
 const LOW: f32 = 128.0;
 
+type Pick = Box<dyn Fn(&mut MicApp, &mut Context<MicApp>)>;
+
 /// One set of dials to start from.
 pub struct Choice {
     pub id: String,
     pub name: &'static str,
     pub words: &'static str,
     pub chosen: bool,
-    pub pick: Box<dyn Fn(&mut MicApp, &mut Context<MicApp>)>,
+    pub pick: Pick,
 }
 
 /// How the settings to start from stand.
@@ -311,7 +313,7 @@ pub fn choose(choices: Vec<Choice>, shape: Starts, cx: &mut Context<MicApp>) -> 
             .tooltip(tip(words))
     }));
     let head = title("Start from", 18.).flex_none();
-    let said = if dark { note(said.unwrap_or("Several effects at once.")) } else { about(said.unwrap_or("In use now: your own settings")) };
+    let said = if dark { note(said.unwrap_or("Several effects at once.")) } else { about(said.unwrap_or("Now: your own settings")) };
     let said = said.flex_1().min_w_0().truncate();
     match shape {
         Starts::Row | Starts::Bare => row,

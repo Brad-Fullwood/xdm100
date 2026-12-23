@@ -215,8 +215,11 @@ fn minute(app: &MicApp, there: bool) -> Stateful<Div> {
         .child(div().flex().justify_between().mt(px(3.)).child(words("The last minute")).child(words("30 seconds ago")).child(words("Now")))
 }
 
+/// Its page, picture and name, whether it is open, and what goes on there now: a colour and for how long.
+type Place = (Page, &'static str, &'static str, bool, Option<(Hsla, f64)>);
+
 /// Places, not pages: Recordings and Voice are both looked at in the Library.
-fn places(app: &MicApp) -> [(Page, &'static str, &'static str, bool, Option<(Hsla, f64)>); 7] {
+fn places(app: &MicApp) -> [Place; 7] {
     let on = |pages: &[Page]| pages.contains(&app.page);
     let recorder = &app.state.recorder;
     let recording = recorder.recording.then(|| (theme::red(), recorder.elapsed_secs));

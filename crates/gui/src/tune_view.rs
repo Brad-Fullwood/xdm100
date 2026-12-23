@@ -238,7 +238,7 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, cx: &mut Con
             .gap_3()
             .children(pair.iter().map(|f| card(app, f)))
     };
-    let across = if small { 1 } else if wide { 3 } else { 2 };
+    let across = if small { 1 } else if wide { 4 } else { 2 };
     let next = div()
         .flex()
         .flex_none()
