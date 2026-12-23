@@ -845,6 +845,7 @@ impl Service {
                 }
             }
             Request::CallNotes(on) => self.call(Do::Notes(on)),
+            Request::CallMark => self.call(Do::Mark),
             Request::ListCalls => return self.call(Do::List),
             Request::ClearCalls => self.call(Do::Clear),
             Request::ForgetCall(started) => self.call(Do::Forget(started)),

@@ -14,6 +14,7 @@ use gpui::{
 };
 use xdm100_core::{
     ipc::Request,
+    marks,
     mixer::{Mix, Tracks},
     recording::{ExportFormat, ExportPreset, RecordingEntry},
 };
@@ -450,12 +451,12 @@ pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, cx: &mut Contex
     let mut row = div().flex().flex_wrap().items_center().gap_2().child(play.min_h(px(36.)).px(px(16.))).child(title(time, 21.).mx_2());
     for (i, marker) in entry.markers.iter().enumerate() {
         let at = marker.time_secs;
-        let label = if marker.label.is_empty() { "Marker" } else { &marker.label };
+        let marks::Named { label, from } = marks::name(marker, i, app.reading.transcript.as_ref());
         row = row.child(
             button(format!("marker-{i}"), Some("flag"), format!("{label} {}", duration(at)), Look::Quiet, cx, move |app, _, _| {
-                app.play_from(at)
+                app.play_from(from)
             })
-            .tooltip(tip("Play from here")),
+            .tooltip(tip(if from < at { "Play the words before this mark" } else { "Play from here" })),
         );
     }
     div()

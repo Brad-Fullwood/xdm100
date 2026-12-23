@@ -30,6 +30,7 @@ use xdm100_core::{
 };
 
 mod followup;
+mod marks;
 mod said;
 
 struct Sent {

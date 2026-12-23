@@ -6,6 +6,7 @@ pub mod device;
 pub mod followup;
 pub mod gain;
 pub mod ipc;
+pub mod marks;
 pub mod mixer;
 pub mod protocol;
 pub mod recording;

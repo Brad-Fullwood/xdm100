@@ -110,6 +110,8 @@ pub enum Request {
     SetCalls(CallSettings),
     /// Keep the sound of this call and make notes of it when it ends, or stop and throw it away.
     CallNotes(bool),
+    /// Mark this moment in the notes of the call.
+    CallMark,
     /// Answered with an [`Event::Call`] and an [`Event::PastCalls`].
     ListCalls,
     /// Forget all past calls. Their recordings stay.

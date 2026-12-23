@@ -312,10 +312,10 @@ pub struct MicApp {
     pub(crate) compare_played: Option<f32>,
     /// The sound from before the set-up, to compare the new one with.
     pub(crate) before_tune: Option<Whole>,
-    active_input: Option<InputField>,
+    pub(crate) active_input: Option<InputField>,
     /// The whole text of that field is marked, and the next key replaces it.
     all_marked: bool,
-    input_focus: FocusHandle,
+    pub(crate) input_focus: FocusHandle,
     /// Has the keyboard while no button and no field has it, so that keys reach the page.
     pub(crate) ground: FocusHandle,
     pub(crate) problem: Option<String>,
@@ -1524,6 +1524,7 @@ fn update_all<K: Ord>(shown: &mut BTreeMap<K, [Peak; 2]>, read: BTreeMap<K, [f32
 impl Render for MicApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.move_needles();
+        self.keep_keys(window, cx);
         // Readings come 20 times a second, which is smooth enough for a window in the background.
         if self.connected && window.is_window_active() && self.frame.is_none() {
             self.frame = Some(cx.spawn(async |this, cx| {
@@ -1585,7 +1586,7 @@ impl Render for MicApp {
             }))
             .track_focus(&self.ground)
             .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
-                if app.compare_key(event, window, cx) {
+                if app.compare_key(event, window, cx) || app.mark_key(event, window) {
                     cx.stop_propagation();
                 }
             }))

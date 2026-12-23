@@ -45,6 +45,7 @@ const USAGE: &str = "usage: xdm100d <command>
   record list
   calls                             list the call going on and past calls, and who talked how much
   call notes on|off                 keep the sound of this call as a recording, or throw it away
+  call mark                         mark this moment in the notes of the call, to find it later
   export <src.wav> <out> <spotify|apple|youtube|soundcloud|twitch|broadcast> [wav24|wav16|flac|mp3]
   dictate on|off|toggle             type what you say into the window you are in
   transcribe <recording folder>     make a transcript of a recording
@@ -125,6 +126,7 @@ fn main() -> Result<()> {
         }
         ["calls"] => print_calls(),
         ["call", "notes", on @ ("on" | "off")] => call_notes(*on == "on"),
+        ["call", "mark"] => call_mark(),
         ["record", "list"] => {
             let list = recording::list_recordings()?;
             println!("{}", serde_json::to_string_pretty(&list)?);
@@ -349,6 +351,31 @@ fn call_notes(on: bool) -> Result<()> {
             // The call is also told once a second, so the first ones can be from before.
             Event::Call(Some(_)) if others == 3 => bail!("it did not work, see the error in xdm100d status"),
             Event::Call(Some(_)) => others += 1,
+            _ => {}
+        }
+    }
+}
+
+fn call_mark() -> Result<()> {
+    let mut client = connect()?;
+    client.send(&Request::ListCalls)?;
+    let mut before = None;
+    let mut others = 0;
+    loop {
+        match (client.wait()?, before) {
+            (Event::Call(None), _) => bail!("there is no call, so nothing was marked"),
+            (Event::Call(Some(call)), None) => {
+                ensure!(call.notes, "nothing was marked, because no notes are being taken. Start them with: xdm100d call notes on");
+                before = Some(call.marks);
+                client.send(&Request::CallMark)?;
+            }
+            (Event::Call(Some(call)), Some(before)) if call.marks > before => {
+                println!("Marked. {} in this call.", if call.marks == 1 { "1 mark".into() } else { format!("{} marks", call.marks) });
+                return Ok(());
+            }
+            // As in call_notes, the first ones can be from before.
+            (Event::Call(Some(_)), Some(_)) if others == 3 => bail!("it did not work, see the error in xdm100d status"),
+            (Event::Call(Some(_)), Some(_)) => others += 1,
             _ => {}
         }
     }
