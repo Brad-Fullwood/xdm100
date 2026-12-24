@@ -246,7 +246,7 @@ fn ready_cards(app: &MicApp, shape: Cards, cx: &mut Context<MicApp>) -> Div {
         Cards::Columns => div().grid().grid_cols(2).gap(px(8.)).children(all_ready.map(|(i, one)| ready_pad(id, i, one, true, cx))),
         Cards::Tiles => {
             let mut tiles = all_ready.map(|(i, one)| ready_tile(id, i, one, cx));
-            let rows = [(); 4].map(|()| page::filled(div().flex().gap(px(10.))).max_h(px(230.)).children(tiles.by_ref().take(2)));
+            let rows = [(); 4].map(|()| page::filled(div().flex().gap(px(10.))).max_h(px(300.)).children(tiles.by_ref().take(2)));
             page::filled(div().flex().flex_col().gap(px(10.))).children(rows)
         }
     };
