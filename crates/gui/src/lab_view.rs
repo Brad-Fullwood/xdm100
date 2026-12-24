@@ -6,7 +6,7 @@ use crate::{
         Control, Look, blocked, button, choices, dial, duration, icon, lamp, menu, note, on_plate,
         panel, plate, tip, title,
     },
-    lab::{Land, Origin, heard_by_all, presets},
+    lab::{Land, Origin, presets},
     page::{self, Width},
     recordings_view,
     studio_view::Module,
@@ -22,7 +22,7 @@ use xdm100_core::{
     mixer::Tracks,
     studio::{EQ_FREQ, SPECTRUM, spectrum_freq},
     study::{ENOUGH, PART, Study, Through},
-    words::Model,
+    words::{Model, Who},
 };
 
 const TALL: f32 = 470.0;
@@ -40,16 +40,10 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let study = app.lab.study.as_deref().filter(|s| s.error.is_none() && !app.lab.live);
     let records = app.state.recorder.recording;
     let width = Width::of(window);
-    let beside = page::grand(window);
+    // The same order at every size: what it looks like, the dials in one row, and what was measured.
     let under = study.map(|study| {
-        let (sounds, readings) = (sounds(app, beside, cx), readings(app, study, beside && crate::header::huge(window), cx));
-        if beside {
-            // Beside each other, so that the landscape gets the height.
-            let row = div().flex().gap(px(16.));
-            row.child(sounds.flex_none().w(gpui::relative(0.4))).child(readings.flex_1().min_w_0())
-        } else {
-            page::stack().gap(px(16.)).child(sounds).child(readings)
-        }
+        let sounds = sounds(app, width == Width::Small, cx);
+        page::stack().gap(px(16.)).child(sounds).child(readings(app, study, crate::header::huge(window), cx))
     });
     let lab = page::stack()
         .gap(px(16.))
@@ -69,9 +63,12 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
 
 /// On a low window the landscape takes at most this part of it, so that Play and the dials under it stay in sight.
 const SHARE: f32 = 0.42;
+/// Less on a laptop with a recording, so that the first measurements are in sight too.
+const SHARE_LOW: f32 = 0.27;
 
 fn stage_height(live: bool, window: f32) -> f32 {
-    (if live { TALL_LIVE } else { TALL }).min((window * SHARE).max(230.))
+    let share = if live || window > 1300. { SHARE } else { SHARE_LOW };
+    (if live { TALL_LIVE } else { TALL }).min((window * share).max(230.))
 }
 
 /// The landscape with its switches on top. It takes the height the rest of the page leaves.
@@ -107,22 +104,30 @@ fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .items_center()
         .gap_3()
         .child(choices("lab-source", sources, &lab.live, theme::cream(), cx, |app, live, cx| app.go_live(live, cx)))
-        .when(!lab.live && !names.is_empty(), |s| {
+        // The list of recordings stands beside the page in every window but a small one.
+        .when(!lab.live && !names.is_empty() && Width::of(window) == Width::Small, |s| {
             let shown = app.recording().map_or("Choose a recording".into(), |r| r.name.clone());
             s.child(menu(app, "lab-recording", shown, names, cx, |app, i, cx| {
                 let dir = app.recordings.get(i).map(|r| r.dir.clone());
                 app.select_recording(dir, cx);
             }))
+        })
+        // A call has a track for each side. Its words, its sound and what is measured are always of one of them.
+        .when_some(lab.speaker.filter(|_| !lab.live), |s, speaker| {
+            let sides = [(Who::You, "You".into()), (Who::Them, "Them".into())];
+            s.child(choices("lab-speaker", sides, &speaker, theme::cream(), cx, |app, who, cx| app.study_speaker(who, cx)))
         });
     let which = div()
         .flex()
         .gap(px(3.))
         .p(px(3.))
         .rounded_lg()
-        .bg(theme::chassis())
+        .bg(theme::well())
         .child(side("lab-before", if lab.live { "The mic" } else { "As recorded" }, !lab.processed, before(), false, cx))
         .child(side("lab-after", "With studio sound", lab.processed, after(), true, cx));
-    page::filled(div())
+    // Over the picture and not in it, where they would cover the pitch.
+    let bar = div().flex().flex_wrap().flex_none().items_center().justify_between().gap_3().child(left).child(which);
+    let picture = page::filled(div())
         .relative()
         .h(px(stage_height(live && !app.state.recorder.recording, f32::from(window.viewport_size().height))))
         .rounded_lg()
@@ -160,23 +165,11 @@ fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 })
                 .child(picture.size_full()),
         )
-        .child(
-            div()
-                .absolute()
-                .top(px(14.))
-                .left(px(14.))
-                .right(px(14.))
-                .flex()
-                .items_start()
-                .justify_between()
-                .gap_3()
-                .child(left)
-                .child(which),
-        )
         .children(hover.map(|at| {
-            div().absolute().top(px(62.)).left(px(18.)).max_w(px(400.)).child(place(app, at))
+            div().absolute().top(px(14.)).left(px(18.)).max_w(px(400.)).child(place(app, at))
         }))
-        .when(!there, |s| s.child(empty(app, cx)))
+        .when(!there, |s| s.child(empty(app, cx)));
+    page::filled(div()).flex().flex_col().gap_3().child(bar).child(picture)
 }
 
 /// One of the two sounds, large enough to hit without looking.
@@ -332,6 +325,8 @@ fn words(app: &MicApp) -> Vec<(SharedString, f32, f32)> {
     transcript
         .said
         .iter()
+        // Words of the side that is heard, and all of them where the recording has one track.
+        .filter(|said| study.speaker.is_none() || said.who == study.speaker)
         .flat_map(|said| &said.words)
         .filter(|w| w.end > study.from && w.start < end)
         .map(|w| {
@@ -405,7 +400,6 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from
         window.paint_quad(fill(line, theme::text().opacity(0.22)));
         paint_text(name.into(), 14.5, theme::dim(), [clear, y - 9.0], window, cx);
     }
-    let mut rows = [f32::MIN; 2];
     if live {
         // How loud a height is, over the corner at the back. On the other side than the pitches, so that nobody reads
         // the two as one scale.
@@ -436,6 +430,11 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from
         }
         return;
     }
+    {
+        let [x, y] = on(0.0, 0.0, crate::landscape::MELODY);
+        let text = SharedString::from("Pitch");
+        paint_text(text.clone(), 14.5, theme::dim(), [(x - text_width(&text, 14.5, window) - 10.0).max(left + 10.0), y - 9.0], window, cx);
+    }
     if words.is_empty() {
         for second in (0..=secs as usize).step_by(2) {
             let [x, y] = on(second as f32 / secs as f32, 1.0, 0.0);
@@ -446,17 +445,24 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from
         return;
     }
     let edge = f32::from(land.area.right()) - 8.0;
+    let dots = text_width(&"…".into(), 16.0, window);
+    let (mut taken, mut left_out) = (f32::MIN, false);
     for (text, start, end) in words {
         let lit = land.lit(*start, *end);
         let points = 16.0;
         let wide = text_width(text, points, window);
         let [x, y] = on((start + end) / 2.0 / secs as f32, 1.0, 0.0);
         let x = (x - wide / 2.0).max(left + 8.0).min(edge - wide);
-        // Two lines, so that short words have room. One that fits in neither waits until it is heard.
-        let Some(row) = (0..2).find(|row| rows[*row] + 7.0 < x) else { continue };
-        rows[row] = x + wide;
-        let colour = theme::mix(theme::dim(), gpui::white(), lit);
-        paint_text(text.clone(), points, colour, [x, y + 4.0 + row as f32 * 18.0], window, cx);
+        // One line, in the order they were said. Dots stand for the ones without room.
+        if taken + if left_out { dots + 10.0 } else { 6.0 } > x {
+            if !left_out && taken + 3.0 + dots < edge {
+                paint_text("…".into(), points, theme::dim(), [taken + 3.0, y + 4.0], window, cx);
+            }
+            left_out = true;
+            continue;
+        }
+        (taken, left_out) = (x + wide, false);
+        paint_text(text.clone(), points, theme::mix(theme::dim(), gpui::white(), lit), [x, y + 4.0], window, cx);
     }
 }
 
@@ -562,7 +568,7 @@ fn strip(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> impl IntoElem
 }
 
 /// The studio sound that is tried on the recording.
-fn sounds(app: &MicApp, beside: bool, cx: &mut Context<MicApp>) -> Div {
+fn sounds(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     let lab = &app.lab;
     let study = lab.study.as_deref();
     let fitted = study.and_then(|s| s.fitted.clone());
@@ -571,15 +577,15 @@ fn sounds(app: &MicApp, beside: bool, cx: &mut Context<MicApp>) -> Div {
     let same = lab.studio == app.studio;
     let module = |module: Module| {
         let amount = module.read(&lab.studio);
-        (Control::Try(module), if amount.on { amount.amount } else { 0.0 })
+        (Control::Try(module), if lab.studio.on && amount.on { amount.amount } else { 0.0 })
     };
-    let band = |i: usize| (Control::TryBand(i), if lab.studio.eq.on { lab.studio.eq.bands[i].gain } else { 0.0 });
+    let band = |i: usize| (Control::TryBand(i), if lab.studio.on && lab.studio.eq.on { lab.studio.eq.bands[i].gain } else { 0.0 });
     let dials = [module(Module::Clean), module(Module::Deess), band(0), band(1), band(2), band(3), band(4), module(Module::Steady)]
-        .map(|(control, value)| dial(control, Some(value), if beside { 96. } else { 58. }, skin, cx));
+        .map(|(control, value)| dial(control, Some(value), 58., skin, cx));
     let chosen = |on: bool| if on { Look::InkChosen } else { Look::Ink };
     let mut row = div().flex().flex_wrap().items_center().gap_2().child(
         button("try-mine", None, "What everyone hears now", chosen(lab.origin == Origin::Mine), cx, |app, _, cx| {
-            app.try_sound(heard_by_all(&app.studio), Origin::Mine, cx)
+            app.try_sound(app.studio.clone(), Origin::Mine, cx)
         }),
     );
     row = match fitted {
@@ -625,13 +631,13 @@ fn sounds(app: &MicApp, beside: bool, cx: &mut Context<MicApp>) -> Div {
                 }),
         )
         .child(row)
-        .child(if beside {
-            // Two rows of four, spread over the height of the readings beside them.
+        .child(if small {
+            // Four by two, so that none stands alone.
             let mut dials = dials.into_iter();
             let rows = [(); 2].map(|()| div().flex().children(dials.by_ref().take(4).map(|d| div().flex_1().flex().justify_center().child(d))));
-            page::filled(div()).flex().flex_col().justify_around().gap_4().children(rows)
+            div().flex().flex_col().gap_3().children(rows)
         } else {
-            div().flex().flex_wrap().justify_between().gap_2().children(dials)
+            div().flex().justify_between().gap_2().max_w(px(1500.)).children(dials)
         })
 }
 
@@ -716,7 +722,10 @@ fn list(study: &Study) -> Vec<Reading> {
         };
         list.push(Reading {
             name: "Noise",
-            says: format!("{kind} Your voice is {raw:.0} dB louder than the noise, and {clean:.0} dB with studio sound."),
+            says: format!(
+                "{kind} Your voice is {raw:.0} dB louder than the noise, and {clean:.0} dB with studio sound.{}",
+                if clean < raw - 0.5 { " Turn up Noise removal: the other steps lift the noise too." } else { "" }
+            ),
             marks: vec![(along(raw, 5.0, 75.0), before()), (along(clean, 5.0, 75.0), after())],
             range: None,
             ends: ["Noisy", "Silent"],
@@ -756,9 +765,18 @@ fn list(study: &Study) -> Vec<Reading> {
     list
 }
 
+/// The same words about the other side of a call.
+fn of_them(says: &str) -> String {
+    says.replace("You stay", "They stay").replace("Your ", "Their ").replace("your ", "their ").replace("behind you", "behind them")
+}
+
 fn readings(app: &MicApp, study: &Study, huge: bool, cx: &mut Context<MicApp>) -> Div {
     let there = app.connected && app.state.mic.is_some();
-    let list = list(study);
+    let theirs = study.speaker == Some(Who::Them);
+    let mut list = list(study);
+    if theirs {
+        list.iter_mut().for_each(|reading| reading.says = of_them(&reading.says));
+    }
     let heard = study.portrait.speech;
     let mut notes = vec![];
     if heard < ENOUGH {
@@ -780,7 +798,7 @@ fn readings(app: &MicApp, study: &Study, huge: bool, cx: &mut Context<MicApp>) -
         .flex_wrap()
         .items_center()
         .gap_3()
-        .child(title("What this says about your voice", 26.).flex_1())
+        .child(title(if theirs { "What this says about their voice" } else { "What this says about your voice" }, 26.).flex_1())
         .when(transcribes, |s| s.child(write_words(app, study, cx)))
         .child(sample(there, cx));
     let odd = list.len() % 2 == 1;
@@ -803,7 +821,7 @@ fn readings(app: &MicApp, study: &Study, huge: bool, cx: &mut Context<MicApp>) -
                 // Keeps the last one as wide as the others.
                 .when(odd, |s| s.child(div().flex_1().min_w(px(least)))),
         )
-        .when(!study.change.tone.is_empty(), |s| s.child(tone(study)))
+        .when(!study.change.tone.is_empty(), |s| s.child(tone(study, theirs)))
 }
 
 fn write_words(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> Div {
@@ -865,7 +883,7 @@ fn line(reading: Reading, least: f32) -> Div {
 }
 
 /// How the voice differs from what is usual, from low to high notes.
-fn tone(study: &Study) -> Div {
+fn tone(study: &Study, theirs: bool) -> Div {
     let tone = study.change.tone.clone();
     let average = |from: f32, to: f32, which: usize| {
         let part: Vec<f32> = tone.iter().filter(|(f, _)| (from..=to).contains(f)).map(|(_, v)| v[which]).collect();
@@ -890,6 +908,7 @@ fn tone(study: &Study) -> Div {
         [one] => format!("Your voice has {one} than usual."),
         [first @ .., last] => format!("Your voice has {} and {last} than usual.", first.join(", ")),
     };
+    let says = if theirs { of_them(&says) } else { says };
     let early = !study.portrait.is_enough();
     let graph = canvas(|_, _, _| (), move |area, (), window, cx| {
         let wide = f32::from(area.size.width);

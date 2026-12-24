@@ -12,13 +12,15 @@ const DEEP: f32 = 1.25;
 const HIGH: f32 = 0.46;
 /// From the middle of the land to the eye, over the ground.
 const AWAY: f32 = 3.5;
-/// The pitch line floats over the back edge.
-/// Room under the front edge, in pixels, for two lines of words.
-const WORDS: f32 = 48.0;
+/// Room under the front edge, in pixels, for a line of words.
+const WORDS: f32 = 30.0;
 /// Room over a strip for its title.
 const TITLE: f32 = 40.0;
+/// The pitch line floats over the back edge.
 const LINE_LOW: f32 = 0.52;
 const LINE_TALL: f32 = 0.20;
+/// The middle of the pitch line, as a height for [`Camera::point`].
+pub const MELODY: f32 = (LINE_LOW + LINE_TALL * 0.5) / HIGH;
 
 /// Speech falls by about 5 dB an octave, so an S would be a molehill beside a vowel.
 fn lift(point: usize) -> f32 {
@@ -131,7 +133,7 @@ impl Camera {
         let (sin, cos) = eye.turn.sin_cos();
         let mut camera = Self { sin, cos, up: 1.75 + eye.rise, zoom: [1.0; 2], middle: [0.0; 2] };
         // As large as fits, with the melody over the back edge.
-        let back = if eye.stretch > 1.0 { HIGH } else { LINE_LOW + LINE_TALL };
+        let back = if eye.stretch > 1.0 { HIGH } else { LINE_LOW + LINE_TALL * 1.2 };
         let corners = [(-HALF, -1.0, 0.0), (HALF, -1.0, 0.0), (-HALF, 1.0, 0.0), (HALF, 1.0, 0.0), (-HALF, 1.0, back), (HALF, 1.0, back)]
             .map(|(x, z, height)| camera.place(x, z * DEEP / 2.0, height));
         let words = if eye.stretch > 1.0 { 28.0 } else { WORDS };

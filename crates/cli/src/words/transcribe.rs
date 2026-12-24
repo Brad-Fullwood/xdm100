@@ -9,7 +9,7 @@ use std::{
 };
 use xdm100_core::{
     ipc::Event,
-    recording::{RecordingEntry, checked_recording_dir},
+    recording::{RecordingEntry, call_tracks, checked_recording_dir},
     transcript::paragraphs,
     words::{Said, Transcript, Who, Word},
 };
@@ -47,9 +47,8 @@ fn transcribe(shared: &Shared, dir: &Path) -> Result<()> {
     let folder = checked_recording_dir(dir)?;
     let entry: RecordingEntry =
         serde_json::from_slice(&std::fs::read(folder.join("recording.json"))?)?;
-    let both = [(Some(Who::You), folder.join("you.wav")), (Some(Who::Them), folder.join("them.wav"))];
-    let tracks = if both.iter().all(|(_, file)| file.exists()) {
-        both.to_vec()
+    let tracks = if let Some([you, them]) = call_tracks(&folder) {
+        vec![(Some(Who::You), you), (Some(Who::Them), them)]
     } else {
         vec![(None, entry.mix_file)]
     };

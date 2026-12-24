@@ -41,21 +41,21 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         );
         let share = (!app.state.recorder.recording || app.beside_take).then(|| share(app, entry, false, cx).flex_none());
         let after = followup_view::card(app, entry, window, cx);
-        let about = about(entry, cx);
-        let about = if after.is_some() { about.flex_none() } else { filled(about) };
-        let side = share.into_iter().chain([about]).chain(after);
+        let side = after.into_iter().chain(share).chain([about(entry, cx).flex_none()]);
         return page::columns().child(library_column(app, window, cx)).child(
             page::column("library-main", None)
                 .child(wave.flex_none())
-                .child(page::beside(text, if crate::header::huge(window) { 460. } else { 360. }, side)),
+                .child(page::beside(text, if crate::header::huge(window) { 520. } else { 396. }, side)),
         );
     }
+    let compact = width == Width::Small || (width == Width::Middle && !page::tall(window));
     let main = match entry {
         // A recording that was opened meanwhile is shown: the card beside it still counts and stops the new one.
         _ if making => now(app, window, cx),
         Some(entry) => panel()
             .gap_4()
             .child(head(app, Some(entry), window, cx))
+            .when(compact && app.reading.export_open, |s| s.child(share(app, entry, true, cx).p_0().flex_none()))
             .child(listen(app, entry, wave_height(app, width, window), cx))
             .child(transcript_view::render(app, entry, window, cx).id("what-was-said").anchor_scroll(Some(app.finding.text.clone()))),
         None => panel()
@@ -67,9 +67,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .child(note("Press the red button, say something, and press it again. It shows up here.")),
     };
     // A copy of what is still being recorded cannot be made.
-    let share = entry.filter(|_| !app.state.recorder.recording || app.beside_take).map(|entry| share(app, entry, width == Width::Middle, cx));
+    let share = entry.filter(|_| !making && !compact).map(|entry| share(app, entry, width == Width::Middle, cx));
     match width {
-        Width::Small => page::stack().child(recorder(app, cx)).child(main).children(share).child(shelf(app, true, window, cx)),
+        Width::Small => page::stack().child(recorder(app, true, cx)).child(main).child(shelf(app, true, window, cx)),
         Width::Middle => page::columns()
             .child(library_column(app, window, cx))
             .child(page::column("library-main", None).child(filled(main)).children(share.map(Styled::flex_none))),
@@ -77,14 +77,14 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .child(library_column(app, window, cx))
             .child(page::column("library-main", None).child(filled(main)))
             .children(share.zip(entry).map(|(share, entry)| {
-                page::column("library-share", Some(330.)).child(share.flex_none()).child(filled(about(entry, cx)))
+                page::column("library-share", Some(330.)).child(share.flex_none()).child(about(entry, cx).flex_none())
             })),
     }
 }
 
 /// How high the wave is. Without a transcript nothing else fills the page, so the wave takes the room.
 fn wave_height(app: &MicApp, width: Width, window: &Window) -> f32 {
-    let usual = if width == Width::Small { 100. } else { 150. };
+    let usual = if width == Width::Small || crate::header::low(window) { 78. } else { 132. };
     if !app.reading.is_bare() || width == Width::Small {
         return usual;
     }
@@ -95,11 +95,11 @@ fn wave_height(app: &MicApp, width: Width, window: &Window) -> f32 {
 /// Recording and all recordings, beside what is open.
 pub fn library_column(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Stateful<Div> {
     page::column("library-list", Some(340.))
-        .child(recorder(app, cx).flex_none())
-        .child(filled(shelf(app, false, window, cx)))
+        .child(recorder(app, false, cx).flex_none())
+        .child(shelf(app, false, window, cx).flex_none())
 }
 
-fn recorder(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+fn recorder(app: &MicApp, compact: bool, cx: &mut Context<MicApp>) -> Div {
     let state = &app.state.recorder;
     let on = state.recording;
     let kinds = [(Tracks::Stereo, "One file".into()), (Tracks::Multi, "Each channel too".into())];
@@ -117,7 +117,7 @@ fn recorder(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         .aria_label(if on { "Stop recording" } else { "Start recording" })
         .tab_index(0)
         .flex_none()
-        .size(px(68.))
+        .size(px(if compact { 44. } else { 68. }))
         .rounded_full()
         .flex()
         .items_center()
@@ -137,7 +137,7 @@ fn recorder(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         }))
         .relative()
         // Dark glass that lights up while it records.
-        .child(lamp(on, theme::red(), 52.))
+        .child(lamp(on, theme::red(), if compact { 32. } else { 52. }))
         .child(
             div().absolute().inset_0().flex().items_center().justify_center().child(if on {
                 div().size(px(18.)).rounded_sm().bg(theme::well())
@@ -152,23 +152,24 @@ fn recorder(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     } else {
         ("Record".into(), "Your mic. Turn on the mixer to add music or a call.")
     };
-    panel()
-        .child(
-            div().flex().items_center().gap_4().child(big).child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(title(head, 26.).when(on, |s| s.text_color(theme::red())))
-                    .child(note(words).text_size(px(13.5)).line_height(px(18.))),
-            ),
-        )
-        .child(led_row(level[0], level[1]))
-        .when(!on, |s| {
-            s.child(choices("tracks", kinds, &app.tracks, theme::compressor(), cx, |app, to, cx| {
-                app.tracks = to;
-                cx.notify();
-            }))
-        })
+    let type_of_take = (!on).then(|| choices("tracks", kinds, &app.tracks, theme::compressor(), cx, |app, to, cx| {
+        app.tracks = to;
+        cx.notify();
+    }));
+    let controls = div().flex().items_center().gap_3().child(big).child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .child(title(head, if compact { 21. } else { 26. }).when(on, |s| s.text_color(theme::red())))
+            .child(note(words).text_size(px(13.5)).line_height(px(18.))),
+    );
+    let meter = led_row(level[0], level[1]);
+    let card = if compact {
+        panel().gap_2().py_2().child(div().flex().items_center().gap_3().child(controls.flex_1().min_w_0()).children(type_of_take)).child(meter)
+    } else {
+        panel().child(controls).child(meter).children(type_of_take)
+    };
+    card
         .when(app.muted(), |s| s.child(muted_warning("You are muted, so your voice is not recorded.", cx)))
         .when(!app.connected, |s| {
             s.child("The mic is not connected, so your voice is not recorded.")
@@ -381,6 +382,14 @@ pub fn head(app: &MicApp, entry: Option<&RecordingEntry>, window: &Window, cx: &
             .items_center()
             .gap_2()
             .child(view)
+            .when(app.page == Page::Recordings && (crate::header::narrow(window) || (Width::of(window) == Width::Middle && !page::tall(window))), |s| {
+                let (label, look) = if app.reading.export_open { ("Close export", Look::Quiet) } else { ("Save a copy", Look::Lit(theme::compressor())) };
+                s.child(button("show-export", Some("upload"), label, look, cx, |app, _, cx| {
+                    app.reading.export_open = !app.reading.export_open;
+                    app.menu = None;
+                    cx.notify();
+                }))
+            })
             .child(
                 button("show-folder", Some("folder-open"), "", Look::Quiet, cx, move |_, _, cx| cx.reveal_path(&folder))
                     .tooltip(tip("Show the files")),
@@ -467,6 +476,7 @@ pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, cx: &mut Contex
                 .relative()
                 .child(canvas(move |bounds, _, _| seen.set(bounds), |_, (), _, _| {}).absolute().inset_0())
                 .child(waveform(entry.peaks.clone(), played, theme::compressor(), markers, cuts))
+                .when(played.is_none(), |s| s.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(theme::text())))
                 .into_any_element()
         });
     let by = step(length);
@@ -577,28 +587,52 @@ fn about(entry: &RecordingEntry, cx: &mut Context<MicApp>) -> Div {
         })
 }
 
+/// Speech at a comfortable level for sharing, using the service's existing custom export.
+const SPEECH: ExportPreset = ExportPreset::Custom { target_lufs: -16., true_peak_db: -1. };
+
+impl MicApp {
+    pub(crate) fn export_target(&self) -> ExportPreset {
+        if !self.reading.export_chosen && self.recording().is_some_and(|entry| is_call(self, entry)) {
+            SPEECH
+        } else {
+            self.export_preset
+        }
+    }
+}
+
 /// Save a copy at the loudness a service expects. `strip` puts everything beside each other.
 fn share(app: &MicApp, entry: &RecordingEntry, strip: bool, cx: &mut Context<MicApp>) -> Div {
-    let (loudness, peak) = app.export_preset.loudness();
+    let from_call = is_call(app, entry);
+    let colleague = from_call && !app.reading.export_chosen;
+    let (loudness, peak) = app.export_target().loudness();
     let custom = ExportPreset::Custom {
         target_lufs: loudness,
         true_peak_db: peak,
     };
-    let is_custom = matches!(app.export_preset, ExportPreset::Custom { .. });
+    let is_custom = !colleague && matches!(app.export_preset, ExportPreset::Custom { .. });
     let presets: Vec<ExportPreset> = ExportPreset::BUILTIN.into_iter().chain([custom]).collect();
     let formats = [ExportFormat::Mp3 { kbps: 320 }, ExportFormat::Flac, ExportFormat::Wav16, ExportFormat::Wav24];
-    let for_items = presets.iter().map(|p| (service(*p).into(), *p == app.export_preset)).collect();
+    let mut for_items: Vec<_> = presets.iter().map(|p| (service(*p).into(), !colleague && *p == app.export_preset)).collect();
+    if from_call {
+        for_items.push(("A colleague".into(), colleague));
+    }
     let as_items = formats.iter().map(|f| (file_kind(*f).into(), *f == app.export_format)).collect();
     let skin = on_rack(theme::compressor());
     let field = |name: &'static str| div().flex().flex_col().gap_1().child(div().text_size(px(13.5)).text_color(theme::dim()).child(name));
     let length = duration(crate::transcript_view::left_over(app.reading.cuts(), entry.duration_secs));
-    let goes = field("Where it goes")
-        .child(menu(app, "export-for", service(app.export_preset), for_items, cx, move |app, i, cx| {
-            app.export_preset = presets[i];
+    let target = if colleague { "A colleague" } else { service(app.export_preset) };
+    let goes = field("Prepare for")
+        .child(menu(app, "export-for", target, for_items, cx, move |app, i, cx| {
+            app.reading.export_chosen = i < presets.len();
+            if let Some(preset) = presets.get(i) {
+                app.export_preset = *preset;
+            }
             cx.notify();
         }))
         .child(
-            note(if ExportPreset::BUILTIN.contains(&app.export_preset) {
+            note(if colleague {
+                format!("Speech at {loudness:.0} LUFS. Saves locally.")
+            } else if ExportPreset::BUILTIN.contains(&app.export_preset) {
                 format!("Set to {loudness:.0} LUFS, the loudness it wants.")
             } else {
                 format!("Set to {loudness:.0} LUFS, the loudness you chose.")
@@ -625,10 +659,11 @@ fn share(app: &MicApp, entry: &RecordingEntry, strip: bool, cx: &mut Context<Mic
             div()
                 .flex()
                 .items_start()
-                .gap_5()
-                .child(goes.flex_1().min_w_0())
+                .flex_wrap()
+                .gap_4()
+                .child(goes.flex_1().min_w(px(150.)))
                 .children(dials)
-                .child(kind.flex_1().min_w_0())
+                .child(kind.flex_1().min_w(px(210.)))
                 .child(long.flex_none().min_w(px(90.))),
         )
     } else {
@@ -640,8 +675,7 @@ fn share(app: &MicApp, entry: &RecordingEntry, strip: bool, cx: &mut Context<Mic
         } else {
             button("export", Some("upload"), "Save a copy", Look::Lit(theme::compressor()), cx, |app, _, cx| app.export(cx))
                 .min_h(px(38.))
-                // As wide as the menus over it.
-                .when(!strip, |s| s.max_w(px(320.)))
+                .map(|s| if strip { s.self_end().px_5() } else { s.max_w(px(320.)) })
                 .into_any_element()
         })
         .children(app.export_result.as_ref().map(transcript_view::result_line))

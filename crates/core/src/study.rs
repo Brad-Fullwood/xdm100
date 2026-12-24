@@ -1,5 +1,6 @@
 //! What a recording tells about a voice, and how it sounds through other settings.
 use crate::studio::{SPECTRUM, Studio};
+use crate::words::Who;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -15,6 +16,9 @@ pub const ENOUGH: f32 = 12.0;
 pub struct StudyRequest {
     /// The folder of the recording.
     pub dir: PathBuf,
+    /// For a call, use the local microphone unless the listener chooses the other side.
+    #[serde(default)]
+    pub speaker: Option<Who>,
     /// Where the part starts, in seconds. `None` for the part with the most speech.
     pub from: Option<f64>,
     /// The studio sound to try on it.
@@ -25,6 +29,8 @@ pub struct StudyRequest {
 #[serde(default)]
 pub struct Study {
     pub dir: PathBuf,
+    /// The isolated side of a call. None for a recording with a single source or a mix.
+    pub speaker: Option<Who>,
     /// The part that is shown and played, in seconds.
     pub from: f64,
     pub secs: f64,

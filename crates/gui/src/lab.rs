@@ -20,6 +20,7 @@ use xdm100_core::{
     settings::Preset,
     studio::{SPECTRUM, Studio, StudioMeters},
     study::{ROWS, Study, StudyRequest, Taste, Through},
+    words::Who,
 };
 
 /// Where the sound being tried comes from.
@@ -46,6 +47,8 @@ pub struct Lab {
     waits: bool,
     /// The recording that was asked for.
     pub dir: Option<PathBuf>,
+    /// The side we are waiting for, or none while discovering what the recording contains.
+    pub speaker: Option<Who>,
     pub study: Option<Box<Study>>,
     /// The service is working on an answer.
     pub waiting: bool,
@@ -70,6 +73,7 @@ impl Lab {
             live: false,
             waits: false,
             dir: None,
+            speaker: None,
             study: None,
             waiting: false,
             again: false,
@@ -410,7 +414,7 @@ impl MicApp {
             return;
         }
         if self.lab.origin == Origin::Mine {
-            self.lab.studio = heard_by_all(&self.studio);
+            self.lab.studio = self.studio.clone();
         }
         // Without a recording, the voice as it is now is worth more than an empty page.
         let nothing = self.selected_recording.is_none() && self.state.mic.is_some();
@@ -424,12 +428,17 @@ impl MicApp {
         }
         let dir = self.selected_recording.clone();
         if dir != self.lab.dir {
+            if self.lab.playing {
+                self.lab.playing = false;
+                self.send(Request::Taste(None));
+            }
             self.lab.study = None;
+            self.lab.speaker = None;
             self.lab.dir = dir;
             // Not the sound worked out for somebody else.
             if self.lab.origin == Origin::Fitted {
                 self.lab.origin = Origin::Mine;
-                self.lab.studio = heard_by_all(&self.studio);
+                self.lab.studio = self.studio.clone();
             }
             self.study(None);
         } else if self.lab.study.is_none() {
@@ -441,13 +450,35 @@ impl MicApp {
     fn study(&mut self, from: Option<f64>) {
         let Some(dir) = self.lab.dir.clone() else { return };
         (self.lab.waiting, self.lab.again) = (true, false);
-        self.send(Request::Study(StudyRequest { dir, from, studio: self.lab.studio.clone() }));
+        self.send(Request::Study(StudyRequest { dir, speaker: self.lab.speaker, from, studio: self.lab.studio.clone() }));
+    }
+
+    pub(crate) fn study_speaker(&mut self, speaker: Who, cx: &mut Context<Self>) {
+        if self.lab.speaker == Some(speaker) || self.lab.live {
+            return;
+        }
+        if self.lab.playing {
+            self.play_taste(false, cx);
+        }
+        self.lab.study = None;
+        self.lab.hover = None;
+        self.lab.speaker = Some(speaker);
+        if self.lab.origin == Origin::Fitted {
+            self.lab.origin = Origin::Mine;
+            self.lab.studio = self.studio.clone();
+        }
+        // Find speech on this side. The other person's busiest stretch may be silence here.
+        self.study(None);
+        cx.notify();
     }
 
     pub(crate) fn receive_study(&mut self, study: Study) {
-        if Some(&study.dir) != self.lab.dir.as_ref() {
+        if Some(&study.dir) != self.lab.dir.as_ref()
+            || (self.lab.speaker.is_some() && self.lab.speaker != study.speaker)
+        {
             return;
         }
+        self.lab.speaker = study.speaker;
         self.lab.waiting = false;
         let place = |s: &Study| (s.dir.clone(), s.from, s.rows());
         let new = self.lab.study.as_ref().map(|s| place(s)) != Some(place(&study));
@@ -526,7 +557,7 @@ impl MicApp {
 
     /// Try a sound. It is for the page only, until it is taken into use.
     pub(crate) fn try_sound(&mut self, studio: Studio, origin: Origin, cx: &mut Context<Self>) {
-        self.lab.studio = heard_by_all(&studio);
+        self.lab.studio = studio;
         self.lab.origin = origin;
         // There is nothing to hear of it as recorded.
         if !self.lab.processed {
@@ -544,6 +575,13 @@ impl MicApp {
 
     pub(crate) fn turn_try(&mut self, control: Control, value: f64, cx: &mut Context<Self>) {
         let mut studio = self.lab.studio.clone();
+        if !studio.on {
+            studio.on = true;
+            studio.clean.on = false;
+            studio.deess.on = false;
+            studio.steady.on = false;
+            studio.eq.on = false;
+        }
         match control {
             Control::Try(module) => {
                 let amount = module.of(&mut studio);
@@ -555,6 +593,7 @@ impl MicApp {
                     studio.eq.on = true;
                 }
                 studio.eq.bands[i].gain = value;
+                studio.eq.bands[i].on = true;
             }
             _ => return,
         }
@@ -616,15 +655,6 @@ impl MicApp {
         }
         cx.notify();
     }
-}
-
-/// The user's studio sound, switched on so that there is something to compare.
-pub fn heard_by_all(studio: &Studio) -> Studio {
-    let mut studio = Studio { on: true, ..studio.clone() };
-    if !studio.is_active() {
-        studio.clean.on = true;
-    }
-    studio
 }
 
 /// Presets with a studio sound of their own.

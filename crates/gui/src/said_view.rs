@@ -35,13 +35,16 @@ pub struct Finding {
     opened: Option<(PathBuf, f64)>,
     /// The page in a small window, where the text is far above the list, and the place of the text in it.
     pub page: ScrollHandle,
+    /// Return to the opened call even when the history is far below it.
+    pub calls: ScrollHandle,
+    pub call_history: ScrollHandle,
     pub text: ScrollAnchor,
 }
 
 impl Finding {
     pub fn new() -> Self {
         let page = ScrollHandle::new();
-        Self { asked: None, found: None, pause: None, opened: None, text: ScrollAnchor::for_handle(page.clone()), page }
+        Self { asked: None, found: None, pause: None, opened: None, text: ScrollAnchor::for_handle(page.clone()), page, calls: ScrollHandle::new(), call_history: ScrollHandle::new() }
     }
 }
 

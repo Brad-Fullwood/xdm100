@@ -173,6 +173,8 @@ pub enum InputField {
     /// The panel of Ctrl+K.
     Find,
     Term,
+    /// Only the dictated passages kept in this session.
+    Passages,
     /// Words of a dictated passage.
     Mend,
     /// The number of a dial.
@@ -291,6 +293,7 @@ pub struct MicApp {
     pub(crate) past_calls: Vec<PastCall>,
     /// The past call that is open, by when it started.
     pub(crate) selected_call: Option<u64>,
+    pub(crate) call_settings_open: bool,
     pub(crate) all_calls: bool,
     call_app: String,
     pub(crate) page: Page,
@@ -332,6 +335,8 @@ pub struct MicApp {
     term: String,
     /// The dictated passage in which words are being put right.
     pub(crate) mending: Option<crate::dictation_view::Mending>,
+    pub(crate) dictation: dictation_view::Session,
+    pub(crate) show_keys: bool,
     /// The steps of a firmware update are shown although nothing is new.
     pub(crate) update_tool: bool,
     pub(crate) facts: firmware_view::Facts,
@@ -464,6 +469,7 @@ impl MicApp {
             call: None,
             past_calls: Vec::new(),
             selected_call: None,
+            call_settings_open: false,
             all_calls: false,
             call_app: String::new(),
             page: Page::Mic,
@@ -494,6 +500,8 @@ impl MicApp {
             reading: Reading::new(),
             term: String::new(),
             mending: None,
+            dictation: Default::default(),
+            show_keys: false,
             update_tool: false,
             facts: Default::default(),
             log_saved: None,
@@ -613,6 +621,7 @@ impl MicApp {
                 if state.recorder.recording && !self.state.recorder.recording {
                     self.beside_take = false;
                 }
+                self.dictation.keep(&state.words);
                 self.state = state;
                 self.find_base();
                 // Whoever is in a call keeps hearing the old sound until the new one is wanted.
@@ -1283,6 +1292,7 @@ impl MicApp {
     pub(crate) fn export(&mut self, cx: &mut Context<Self>) {
         let Some(source) = self.recording().map(|r| r.mix_file.clone()) else { return };
         let cuts = self.reading.cuts().to_vec();
+        let preset = self.export_target();
         self.ask_where(self.export_format.extension(), cx, move |app, answer| match answer {
             Ok(output) => {
                 app.exporting = true;
@@ -1290,7 +1300,7 @@ impl MicApp {
                 app.send(Request::ExportRecording {
                     source,
                     output,
-                    preset: app.export_preset,
+                    preset,
                     format: app.export_format,
                     cuts,
                 });
@@ -1408,6 +1418,8 @@ impl MicApp {
             Control::MixLevel(mix) => self.edit_mixer(cx, |m| {
                 m.outputs.entry(mix).or_default().level = value;
             }),
+            Control::PadStart(id) => self.trim_pad(id, false, value, cx),
+            Control::PadStop(id) => self.trim_pad(id, true, value, cx),
             Control::PadGain => self.edit_sample(cx, |s| s.gain = value),
             Control::PadFadeIn => self.edit_sample(cx, |s| s.fade_in = value),
             Control::PadFadeOut => self.edit_sample(cx, |s| s.fade_out = value),
@@ -1494,6 +1506,7 @@ impl MicApp {
             InputField::Library => self.library_search.clone(),
             InputField::Find => self.find_typed(),
             InputField::Term => self.term.clone(),
+            InputField::Passages => self.dictation.query.clone(),
             InputField::Mend => self.mending.as_ref().map(|m| m.to.clone()).unwrap_or_default(),
             InputField::Value => self.typed.as_ref().map(|t| t.text.clone()).unwrap_or_default(),
         }
@@ -1521,6 +1534,7 @@ impl MicApp {
             }
             InputField::Find => self.find_type(value, cx),
             InputField::Term => self.term = value,
+            InputField::Passages => self.dictation.query = value,
             InputField::Mend => {
                 if let Some(mending) = &mut self.mending {
                     mending.to = value;
@@ -1615,7 +1629,7 @@ impl MicApp {
                 }
             }
             InputField::Search => self.reading.next_hit(false),
-            InputField::Library => self.active_input = None,
+            InputField::Library | InputField::Passages => self.active_input = None,
             // The panel takes Enter itself.
             InputField::Find => {}
             InputField::Mend => self.mend(false, cx),
@@ -1634,7 +1648,7 @@ impl MicApp {
 
     fn handle_input_key(&mut self, field: InputField, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let max_len: usize = match field {
-            InputField::RecordingName | InputField::Search | InputField::Library | InputField::Find | InputField::Term | InputField::Mend => 80,
+            InputField::RecordingName | InputField::Search | InputField::Library | InputField::Find | InputField::Term | InputField::Mend | InputField::Passages => 80,
             _ => 30,
         };
         let mut val = self.field_value(field);
@@ -1666,7 +1680,7 @@ impl MicApp {
                 if field == InputField::Mend {
                     self.mending = None;
                 }
-                if matches!(field, InputField::Search | InputField::Library) {
+                if matches!(field, InputField::Search | InputField::Library | InputField::Passages) {
                     self.set_field_value(field, String::new(), cx);
                 }
             }
@@ -1803,6 +1817,7 @@ impl Render for MicApp {
             // Columns scroll by themselves.
             .when(!columns, |s| s.overflow_y_scroll())
             .when(!columns && self.page == Page::Recordings, |s| s.track_scroll(&self.finding.page))
+            .when(!columns && self.page == Page::Calls, |s| s.track_scroll(&self.finding.calls))
             .child(
                 div()
                     .flex()

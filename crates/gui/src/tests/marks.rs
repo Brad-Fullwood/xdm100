@@ -34,6 +34,7 @@ fn a_moment_is_marked_with_the_button_or_a_key_while_notes_run(cx: &mut TestAppC
     cx.simulate_keystrokes("shift-m");
     assert_eq!(requests(&sent), []);
     // In a text field M is a letter.
+    click(cx, "call-settings");
     click(cx, "call-app-name");
     cx.simulate_input(&"m".repeat(40));
     assert_eq!(requests(&sent), [], "also when the field is full");

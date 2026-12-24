@@ -14,9 +14,10 @@ use std::{
     sync::Arc,
 };
 use xdm100_core::{
-    recording::RecordingEntry,
+    recording::{RecordingEntry, call_tracks},
     studio::{SPECTRUM, Studio},
     study::{Change, LOOKED_AT, PART, Portrait, ROWS, Study, StudyRequest},
+    words::Who,
 };
 
 const RATE: usize = SAMPLE_RATE as usize;
@@ -44,6 +45,7 @@ pub struct Student {
 struct Open {
     dir: PathBuf,
     file: PathBuf,
+    speaker: Option<Who>,
     untouched: bool,
     total: f64,
     /// Level of each slot of the whole recording.
@@ -82,13 +84,19 @@ fn slots(sound: &[f32]) -> Vec<f32> {
 }
 
 /// The purest sound of the voice in this recording, and whether it is untouched.
-fn voice_file(entry: &RecordingEntry) -> (PathBuf, bool) {
+fn voice_file(entry: &RecordingEntry, request: &StudyRequest) -> Result<(PathBuf, bool, Option<Who>)> {
+    if let Some([you, them]) = call_tracks(&request.dir) {
+        let side = request.speaker.unwrap_or(Who::You);
+        let file = if side == Who::Them { them } else { you };
+        return Ok((file, false, Some(side)));
+    }
+    ensure!(request.speaker.is_none(), "The two sides of this call are no longer available separately.");
     if let Some(file) = entry.voice_file.as_ref().filter(|f| f.exists()) {
-        return (file.clone(), true);
+        return Ok((file.clone(), true, None));
     }
     let track = |name: &str| entry.track_files.iter().find(|f| f.file_stem().is_some_and(|s| s == name));
     let file = track("xdm100").or_else(|| track("you")).unwrap_or(&entry.mix_file);
-    (file.clone(), false)
+    Ok((file.clone(), false, None))
 }
 
 fn read(file: &Path, from: f64, secs: f64) -> Result<Vec<f32>> {
@@ -125,9 +133,7 @@ fn busiest(levels: &[f32], start: f32, secs: f64) -> f64 {
 }
 
 impl Open {
-    fn new(dir: &Path) -> Result<Self> {
-        let entry = load(dir)?;
-        let (file, untouched) = voice_file(&entry);
+    fn new(dir: &Path, file: PathBuf, untouched: bool, speaker: Option<Who>) -> Result<Self> {
         let mut wav = WavFrames::open(&file).context("This recording has no sound file any more")?;
         ensure!(wav.spec().sample_rate == RATE as u32, "Only recordings at 48 kHz can be looked at.");
         let total = wav.len() as f64 / f64::from(SAMPLE_RATE);
@@ -144,7 +150,7 @@ impl Open {
         let speech = Speech::of(&levels);
         let sound = read(&file, busiest(&levels, speech.start, LOOKED_AT), LOOKED_AT)?;
         let (portrait, fitted) = portrait(&sound);
-        Ok(Self { dir: dir.into(), file, untouched, total, levels, speech, portrait, fitted })
+        Ok(Self { dir: dir.into(), file, speaker, untouched, total, levels, speech, portrait, fitted })
     }
 }
 
@@ -269,19 +275,18 @@ impl Student {
             Err(e) => {
                 let error = Some(format!("{e:#}"));
                 let (dir, studio) = (request.dir.clone(), request.studio.clone());
-                (Study { dir, studio, error, ..Study::default() }, None)
+                (Study { dir, speaker: request.speaker, studio, error, ..Study::default() }, None)
             }
         }
     }
 
     fn try_learn(&mut self, request: &StudyRequest) -> Result<(Study, Part)> {
         // Its sound file changes once, when it is levelled after recording.
-        let known = self.open.take().filter(|open| {
-            open.dir == request.dir && load(&open.dir).is_ok_and(|entry| voice_file(&entry).0 == open.file)
-        });
+        let (file, untouched, speaker) = voice_file(&load(&request.dir)?, request)?;
+        let known = self.open.take().filter(|open| open.dir == request.dir && open.file == file && open.speaker == speaker);
         let open = self.open.insert(match known {
             Some(open) => open,
-            None => Open::new(&request.dir)?,
+            None => Open::new(&request.dir, file, untouched, speaker)?,
         });
         let secs = PART.min(open.total);
         let from = request.from.unwrap_or_else(|| busiest(&open.levels, open.speech.start, secs));
@@ -293,6 +298,7 @@ impl Student {
         let rows = sound.len() * ROWS / RATE;
         let study = Study {
             dir: open.dir.clone(),
+            speaker: open.speaker,
             untouched: open.untouched,
             from,
             secs,
@@ -365,7 +371,7 @@ mod tests {
     }
 
     fn ask(dir: &Path, studio: Studio) -> StudyRequest {
-        StudyRequest { dir: dir.into(), from: None, studio }
+        StudyRequest { dir: dir.into(), speaker: None, from: None, studio }
     }
 
     #[test]

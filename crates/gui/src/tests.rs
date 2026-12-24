@@ -31,6 +31,7 @@ use xdm100_core::{
 };
 
 mod buttons;
+mod dictate_settings;
 mod find;
 mod followup;
 mod marks;
@@ -1630,6 +1631,7 @@ fn study(from: f64, studio: Studio) -> Study {
     let hill = |i: usize| if (100..400).contains(&(i / SPECTRUM)) { 180 } else { 60 };
     Study {
         dir: "/recordings/one".into(),
+        speaker: None,
         from,
         secs: 12.0,
         untouched: true,

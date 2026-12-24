@@ -239,7 +239,7 @@ fn the_calls_stand_side_by_side_in_a_tall_window(cx: &mut TestAppContext) {
         cx.simulate_resize(size(px(width), px(height)));
         cx.run_until_parked();
         assert_eq!(on_screen(cx, "call-column-1"), there, "at {width} by {height}");
-        assert!(on_screen(cx, "call-music"), "at {width} by {height}");
+        assert!(on_screen(cx, "call-settings"), "at {width} by {height}");
     }
     cx.simulate_resize(size(px(3052.), px(1648.)));
     click(cx, "call-column-1");

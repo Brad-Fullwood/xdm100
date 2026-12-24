@@ -95,6 +95,9 @@ pub struct Reading {
     pub shown: Shown,
     /// Where the lists beside the text are scrolled to.
     pub(crate) back: ScrollHandle,
+    /// A named service or custom mix explicitly chosen for this recording, even if it is the default for music.
+    pub(crate) export_chosen: bool,
+    pub(crate) export_open: bool,
     rows: Vec<Row>,
     /// How high the whole text would be, about.
     height: f32,
@@ -143,6 +146,8 @@ impl Reading {
             follow_up: FollowUp::default(),
             shown: Shown::Everything,
             back: ScrollHandle::new(),
+            export_chosen: false,
+            export_open: false,
             rows: vec![],
             height: 0.,
             place: ListOffset::default(),
@@ -661,7 +666,10 @@ fn pane(
                     app.save_transcript(format, cx);
                 })),
         );
-    let scrolls = reading.list.max_offset_for_scrollbar().y > px(0.);
+    let limit = reading.list.max_offset_for_scrollbar().y;
+    let scrolls = limit > px(0.);
+    let more = limit + reading.list.scroll_px_offset_for_scrollbar().y > px(3.);
+    let shade = gpui::linear_gradient(180., gpui::linear_color_stop(theme::well().opacity(0.), 0.), gpui::linear_color_stop(theme::well(), 1.));
     // Room for a short text only. The same for a few sentences of it, or the choices above would move when pressed.
     let small = Width::of(window) == Width::Small;
     let height = reading.height;
@@ -680,7 +688,8 @@ fn pane(
         .relative()
         .child(div().absolute().inset(px(12.)).child(
             list(reading.list.clone(), cx.processor(|app, i, window, cx| row(app, i, window, cx).into_any_element())).size_full(),
-        ));
+        ))
+        .when(more, |s| s.child(div().absolute().bottom_0().left_0().right_0().h(px(40.)).bg(shade)));
     tools(app, transcript, length, cx)
         .into_iter()
         .fold(div().flex().flex_col().gap_3().child(top).children(followup_view::row(app, entry, window, cx)).child(text), |s, row| s.child(row))
@@ -855,12 +864,12 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
     // A large monitor is too wide for one column of text, so a call stands there as a chat does: you on the right.
     let huge = header::huge(window);
     let chat = huge && who.is_some();
-    // In the middle, and no wider than the eye goes from one side to the other.
-    let mut line = div().flex().w_full().pb_3().when(chat, |s| s.max_w(px(1400.)));
+    // Keep short replies in reading order even when a call spans a whole monitor.
+    let mut line = div().flex().w_full().pb(px(if chat { 6. } else { 12. }));
     let mut said = div();
     if let Some((name, colour)) = who.filter(|_| chat) {
         line = line.when(yours, Styled::justify_end);
-        said = said.max_w(relative(0.64)).px_4().py_2().rounded_lg().bg(theme::mix(theme::well(), colour, 0.13)).child(
+        said = said.max_w(relative(0.70)).px_3().py_1().rounded_lg().bg(theme::mix(theme::well(), colour, 0.13)).child(
             div()
                 .flex()
                 .gap_2()
@@ -877,7 +886,7 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
             }));
         said = said.flex_1().min_w_0().max_w(px(if huge { 1200. } else { 860. }));
     }
-    let line = line.child(
+    line.child(
             said
                 .id(("said", index))
                 .debug_selector(move || format!("said-{index}"))
@@ -914,8 +923,7 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
                     }
                 }))
                 .child(text),
-    );
-    if chat { div().flex().w_full().justify_center().child(line) } else { line }
+    )
 }
 
 impl MicApp {

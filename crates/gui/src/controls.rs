@@ -46,6 +46,9 @@ pub enum Control {
     Fader(usize),
     MixLevel(Mix),
     PadGain,
+    /// Include the pad number so a pending edit cannot trim a different sound.
+    PadStart(u8),
+    PadStop(u8),
     PadFadeIn,
     PadFadeOut,
     PadMixFadeIn,
@@ -96,6 +99,9 @@ impl Control {
                 label: "Overall level",
                 ..FADER
             },
+            // The actual file length and the other end are checked by move_edge.
+            Self::PadStart(_) => linear("Start", "s", 0.0, 86_400.0, 0.0),
+            Self::PadStop(_) => linear("End", "s", 0.0, 86_400.0, 0.0),
             Self::PadGain => linear("Volume", "dB", -36.0, 12.0, 0.0),
             Self::PadFadeIn | Self::PadMixFadeIn => linear("Fade in", "s", 0.0, 10.0, 0.0),
             Self::PadFadeOut | Self::PadMixFadeOut => linear("Fade out", "s", 0.0, 10.0, 0.0),
@@ -150,6 +156,8 @@ impl Control {
             Self::Trim(_) => "Makes this mic louder or quieter before its fader.",
             Self::Fader(_) => "How loud this is in the mix shown above. 0 dB leaves it as it is.",
             Self::MixLevel(_) => "Turns this whole mix up or down.",
+            Self::PadStart(_) => "Where to start playing, in seconds.",
+            Self::PadStop(_) => "Where to stop playing, in seconds.",
             Self::PadGain => "How loud the sound plays.",
             Self::PadFadeIn => "Brings the sound in gradually.",
             Self::PadFadeOut => "Fades the sound away when it stops.",
@@ -178,6 +186,7 @@ pub fn format(spec: &Spec, value: f64) -> String {
         "" => format!("{value:.1}"),
         ":1" => format!("{value:.1}:1"),
         "%" => format!("{value:.0}%"),
+        "s" if spec.max > 60.0 => format!("{value:.2} s"),
         "s" => format!("{value:.1} s"),
         "st" => format!("{value:+.1}"),
         "ms" if value < 10.0 => format!("{value:.1} ms"),

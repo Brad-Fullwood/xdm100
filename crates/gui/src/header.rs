@@ -527,14 +527,7 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
             ("phone", head, detail, Some(theme::amber()))
         }
         (Some(call), _) => {
-            let (long, short) = match (call.you_talking && !muted && there, call.them_talking) {
-                (true, true) => ("both talking", "Both talk"),
-                (true, false) => ("you are talking", "You talk"),
-                (false, true) if there => ("they are talking", "They talk"),
-                _ if muted => ("they hear nothing", "Muted"),
-                _ if !there => ("they hear nothing", "No mic"),
-                _ => ("nobody is talking", "Nobody talks"),
-            };
+            let (long, short) = crate::calls_view::speaking(call, muted, there);
             let time = duration(call.secs);
             let (head, detail) =
                 if small { (time, short.to_owned()) } else { (format!("{} call", call.app), format!("{time}, {long}")) };
@@ -581,6 +574,9 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
         .tooltip(tip(if call.is_some() { "Open the call" } else { "Who hears you, and what each app gets" }))
         .on_click(cx.listener(move |app, _, _, cx| {
             app.step = Step::Out;
+            if to == Page::Calls {
+                app.choose_call(None, cx);
+            }
             app.open_page(to, cx);
         }))
         .child(div().flex_none().when(elsewhere, |s| s.debug_selector(|| "who-elsewhere".into())).child(icon(glyph, 20., ink)))

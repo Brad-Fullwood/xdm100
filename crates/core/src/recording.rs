@@ -163,6 +163,13 @@ pub fn recordings_dir() -> Result<PathBuf> {
     Ok(data_dir()?.join("recordings"))
 }
 
+/// Call notes store one file per side. Older recordings can have both files without
+/// listing either in the metadata. Transcription and Voice must agree on the pair.
+pub fn call_tracks(dir: &Path) -> Option<[PathBuf; 2]> {
+    let tracks = [dir.join("you.wav"), dir.join("them.wav")];
+    tracks.iter().all(|path| path.is_file()).then_some(tracks)
+}
+
 pub fn data_dir() -> Result<PathBuf> {
     let base = match env::var_os("XDG_DATA_HOME") {
         Some(dir) => PathBuf::from(dir),
