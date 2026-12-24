@@ -314,7 +314,11 @@ impl Recorder {
         // looked at.
         let counted = session.frames_written as f64 / SAMPLE_RATE as f64;
         session.entry.duration_secs = if failed.is_some() { 0.0 } else { counted };
-        save_recording_meta(&session.entry)?;
+        let saved = save_recording_meta(&session.entry);
+        // On a full disk this fails too, and the reason below says more.
+        if failed.is_none() {
+            saved?;
+        }
         let entry = session.entry.clone();
         thread::spawn(move || {
             if analyse_recording(session.entry, auto_level).is_ok() {
