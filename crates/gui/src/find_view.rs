@@ -20,12 +20,17 @@ use xdm100_core::{
 };
 
 /// With an empty box: what fits now, and no more than can be taken in at a glance.
-const FEW: usize = 8;
+const FEW: usize = 10;
 /// How high a row of one line is, and the edge around all of them.
 const ROW: f32 = 40.0;
 const EDGE: f32 = 6.0;
+/// The name over a part of the list, and the keys under it. A low window has neither.
+const PART: f32 = 28.0;
+const KEYS: f32 = 34.0;
 /// The sounds among those.
-const SOUNDS: usize = 4;
+const SOUNDS: usize = 6;
+/// With fewer rows than this the pages follow.
+const BARE: usize = 5;
 /// Recordings are found by a word of their name, and the Library lists them all.
 const RECORDINGS: usize = 12;
 
@@ -62,14 +67,21 @@ impl Act {
     }
 }
 
-/// The highest the list gets. With the box over it that is 0.6 of the window.
-fn list_height(window: &Window) -> f32 {
-    f32::from(window.viewport_size().height) * 0.6 - 56.0
+/// Whether the window has the height for more than the box and the rows.
+fn high(window: &Window) -> bool {
+    f32::from(window.viewport_size().height) >= 700.0
 }
 
-/// How many rows are shown at once with an empty box, so that a low window cuts none in half.
+/// The highest the list gets. With the box over it and the keys under it that is 0.66 of the window, or 0.6 of a low one.
+fn list_height(window: &Window) -> f32 {
+    let tall = f32::from(window.viewport_size().height);
+    if high(window) { tall * 0.66 - 56.0 - KEYS } else { tall * 0.6 - 56.0 }
+}
+
+/// How many rows are shown at once with an empty box, so that none is cut in half.
 fn few(window: &Window) -> usize {
-    FEW.min(((list_height(window) - 2.0 * EDGE) / ROW) as usize)
+    let parts = if high(window) { 3.0 * PART } else { 0.0 };
+    FEW.min(((list_height(window) - 2.0 * EDGE - parts) / ROW) as usize)
 }
 
 struct Row {
@@ -86,12 +98,14 @@ struct Row {
     also: &'static str,
     /// Shown in place of the name.
     hit: Option<Hit>,
+    /// The name of the part of the list that starts with this row.
+    part: Option<&'static str>,
 }
 
 impl Row {
     fn new(act: Act, glyph: &'static str, name: impl Into<String>, kind: &'static str, also: &'static str) -> Self {
         let (name, colour) = (name.into(), theme::text());
-        Self { act, glyph, colour, lead: "", name, detail: String::new(), kind, key: String::new(), also, hit: None }
+        Self { act, glyph, colour, lead: "", name, detail: String::new(), kind, key: String::new(), also, hit: None, part: None }
     }
 
     fn lead(self, lead: &'static str) -> Self {
@@ -443,16 +457,22 @@ fn steps(app: &MicApp) -> Vec<Row> {
 /// With an empty box.
 fn at_once(app: &MicApp, few: usize) -> Vec<Row> {
     let [first, later] = deeds(app);
-    let sounds = sounds(app, false).into_iter().take(SOUNDS);
-    let mut rows = first;
-    if app.call.is_some() {
-        rows.extend(sounds.chain(later));
-    } else {
-        rows.extend(later.into_iter().chain(sounds));
+    let mut sounds = sounds(app, false);
+    sounds.truncate(SOUNDS);
+    let (now, sounds, later) = (("Now", first), ("Change your sound", sounds), ("Start", later));
+    let mut parts = if app.call.is_some() { vec![now, sounds, later] } else { vec![now, later, sounds] };
+    if parts.iter().map(|(_, rows)| rows.len()).sum::<usize>() < BARE {
+        parts.push(("Go to", pages(app)));
     }
-    rows.extend(pages(app));
-    rows.truncate(few);
-    rows
+    let mut all = vec![];
+    for (part, mut rows) in parts {
+        if let Some(row) = rows.first_mut() {
+            row.part = Some(part);
+        }
+        all.extend(rows);
+    }
+    all.truncate(few);
+    all
 }
 
 /// With words in the box.
@@ -513,9 +533,10 @@ pub fn layer(app: &mut MicApp, window: &mut Window, cx: &mut Context<MicApp>) ->
     if app.active_input != Some(InputField::Find) || !app.input_focus.is_focused(window) {
         app.type_into(InputField::Find, window, cx);
     }
-    let high = f32::from(window.viewport_size().height);
-    let small = header::narrow(window);
+    let tall = f32::from(window.viewport_size().height);
+    let (small, high) = (header::narrow(window), high(window));
     let find = app.find.as_ref()?;
+    let typed = !split(&find.typed).is_empty();
     let armed = !find.unarmed();
     let looks = said_view::enough(&find.typed) && find.found.is_none() && app.connected && !app.recordings.is_empty();
     let more = find.found.as_ref().is_some_and(|found| found.others > 0 || found.places.iter().any(|place| place.more > 0));
@@ -523,13 +544,21 @@ pub fn layer(app: &mut MicApp, window: &mut Window, cx: &mut Context<MicApp>) ->
     let quiet = |words: &'static str| note(words).flex_none().px_3().py(px(8.));
     let list = div()
         .id("find-list")
+        .debug_selector(|| "find-list".into())
         .flex()
         .flex_col()
         .p(px(EDGE))
         .max_h(px(list_height(window)))
         .overflow_y_scroll()
         .track_scroll(&find.list)
-        .children(rows.into_iter().enumerate().map(|(i, row)| line(i, row, armed && i == at, cx)))
+        .children(rows.into_iter().enumerate().map(|(i, row)| {
+            // In one piece with the row under it, so that the list still scrolls to a row by its place.
+            let part = row.part.filter(|_| high).map(|part| {
+                let words = div().flex().flex_none().items_end().h(px(PART)).px_3().pb(px(3.)).child(part);
+                words.debug_selector(move || format!("find-part-{part}")).text_size(px(13.)).text_color(theme::dim())
+            });
+            div().flex().flex_col().flex_none().w_full().children(part).child(line(i, row, armed && i == at, typed, cx))
+        }))
         .children(nothing.map(|words| quiet(words).debug_selector(|| "find-nothing".into())))
         .when(more, |s| s.child(quiet("There is more. Type more words to see fewer.")));
     let empty = find.typed.is_empty();
@@ -586,7 +615,8 @@ pub fn layer(app: &mut MicApp, window: &mut Window, cx: &mut Context<MicApp>) ->
                     s.child(div().absolute().left(px(58.)).right(px(18.)).truncate().text_size(px(17.)).text_color(theme::dim()).child(words))
                 }),
         )
-        .child(list);
+        .child(list)
+        .when(high, |s| s.child(keys()));
     Some(
         div()
             .absolute()
@@ -596,13 +626,49 @@ pub fn layer(app: &mut MicApp, window: &mut Window, cx: &mut Context<MicApp>) ->
             .justify_center()
             .items_start()
             .px(px(if small { 24. } else { 40. }))
-            .pt(px((high * 0.13).round()))
+            .pt(px((tall * 0.13).round()))
             .bg(theme::well().opacity(0.66))
             .child(panel),
     )
 }
 
-fn line(i: usize, row: Row, on: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+/// A key as it is printed on the keyboard.
+fn cap(key: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .px(px(6.))
+        .rounded_sm()
+        .border_1()
+        .border_color(theme::dim().opacity(0.4))
+        .text_size(px(12.5))
+        .line_height(px(17.))
+        .text_color(theme::dim())
+        .child(key.into())
+}
+
+/// What the keys do, under the list.
+fn keys() -> Div {
+    let key = |keys: &'static [&'static str], does: &'static str| {
+        div().flex().items_center().gap(px(5.)).children(keys.iter().map(|key| cap(*key))).child(does)
+    };
+    div()
+        .debug_selector(|| "find-keys".into())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(18.))
+        .h(px(KEYS))
+        .px(px(18.))
+        .border_t_1()
+        .border_color(theme::line())
+        .text_size(px(13.))
+        .text_color(theme::dim())
+        .child(key(&["\u{2191}", "\u{2193}"], "choose"))
+        .child(key(&["Enter"], "do it"))
+        .child(key(&["Esc"], "close"))
+}
+
+fn line(i: usize, row: Row, on: bool, typed: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let Row { act, glyph, colour, lead, name, detail, kind, key, hit, .. } = row;
     let (hovered, pressed) = (act.clone(), act.clone());
     let quiet = |words: String| div().text_size(px(13.5)).line_height(px(18.)).text_color(theme::dim()).child(words);
@@ -652,21 +718,9 @@ fn line(i: usize, row: Row, on: bool, cx: &mut Context<MicApp>) -> Stateful<Div>
         .on_click(cx.listener(move |app, _, window, cx| app.act(pressed.clone(), window, cx)))
         .child(icon(glyph, 19., colour))
         .child(body.flex_1().min_w_0())
-        .when(!key.is_empty(), |s| {
-            s.child(
-                div()
-                    .flex_none()
-                    .px(px(6.))
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(theme::dim().opacity(0.4))
-                    .text_size(px(12.5))
-                    .line_height(px(17.))
-                    .text_color(theme::dim())
-                    .child(key),
-            )
-        })
-        .child(quiet(kind.to_owned()).flex_none())
+        .when(!key.is_empty(), |s| s.child(cap(key)))
+        // The names over an empty box's parts say it already.
+        .when(typed, |s| s.child(quiet(kind.to_owned()).flex_none()))
 }
 
 /// Where the entry stands over Settings. The rail is a finished column that takes no other entry, so this one lies over
@@ -700,7 +754,7 @@ pub fn entry(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Option<
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(if small { 1. } else { 4. }))
+            .gap(px(if small { 1. } else { 2. }))
             .h(px(tall))
             .rounded_md()
             .cursor_pointer()
@@ -722,7 +776,8 @@ pub fn entry(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Option<
                     .text_size(px(if small { 13.5 } else { 16. }))
                     .line_height(px(if small { 15. } else { 18. }))
                     .child("Find"),
-            ),
+            )
+            .when(!small, |s| s.child(div().text_size(px(12.)).line_height(px(13.)).text_color(theme::dim()).child("Ctrl+K"))),
     )
 }
 

@@ -111,7 +111,9 @@ fn the_empty_box_shows_what_fits_now(cx: &mut TestAppContext) {
     tell(&app, cx, a_call(false));
     click(cx, "find-open");
     assert!(is_open(&app, cx));
-    assert!(on_screen(cx, "find-7") && !on_screen(cx, "find-8"));
+    let parts = ["Now", "Change your sound", "Start"].map(|part| cx.debug_bounds(Box::leak(format!("find-part-{part}").into_boxed_str())).unwrap().top());
+    assert!(parts[0] < parts[1] && parts[1] < parts[2], "in a call the sounds come before what could be started: {parts:?}");
+    assert!(on_screen(cx, "find-keys") && !on_screen(cx, "find-10"));
     // Mute, notes, and then the sounds.
     cx.simulate_keystrokes("down down down enter");
     assert_eq!(app.read_with(cx, |app, _| app.base.clone()).as_deref(), Some("Late night"));
@@ -295,12 +297,15 @@ fn it_fits_at_every_size(cx: &mut TestAppContext) {
         cx.run_until_parked();
         let panel = cx.debug_bounds("find-panel").unwrap();
         assert!(panel.left() > px(0.) && panel.right() < px(width) && panel.size.width <= px(640.), "{panel:?}");
-        assert!(panel.size.height <= px(height * 0.62) && panel.bottom() < px(height), "{panel:?}");
+        assert!(panel.size.height <= px(height * 0.67) && panel.bottom() < px(height), "{panel:?}");
         // The last row can be reached with the keys.
         cx.simulate_keystrokes("up");
         cx.run_until_parked();
-        let last = cx.debug_bounds(if height < 600. { "find-5" } else { "find-7" }).unwrap();
-        assert!(height >= 600. || !on_screen(cx, "find-6"), "no row is cut in half");
+        let rows = (0..12).take_while(|i| on_screen(cx, Box::leak(format!("find-{i}").into_boxed_str()))).count();
+        assert!(rows >= if height < 600. { 6 } else { 7 }, "{rows} rows at {width} x {height}");
+        let list = cx.debug_bounds("find-list").unwrap();
+        let [first, last] = [0, rows - 1].map(|i| cx.debug_bounds(Box::leak(format!("find-{i}").into_boxed_str())).unwrap());
+        assert!(first.top() >= list.top() && last.bottom() <= list.bottom(), "a row is cut at {width} x {height}: {first:?} {last:?} {list:?}");
         assert!(last.bottom() <= panel.bottom(), "{last:?} in {panel:?}");
         cx.simulate_keystrokes("escape");
     }

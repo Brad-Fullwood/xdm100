@@ -149,23 +149,23 @@ const HIGHEST: f32 = 190.0;
 pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Div {
     let width = Width::of(window);
     let small = width == Width::Small;
+    // A low window has the banks beside the title, in place of the words there, and everything a little closer.
+    let low = width == Width::Middle && header::low(window);
     // Every kind of pad has its own settings under the pads.
     let shown = app.pads.get(&app.selected_pad).map(|p| Kind::of(&p.action) as u8);
     let less = app.pads_fit.less((shown, app.confirm.is_some()), window);
     let room = f32::from(window.viewport_size().height) - AROUND - less;
     // A sound is easy to cut in a picture of this height. The pads get the rest, in two rows.
-    let picture = if small { 110. } else { (room * 0.3).clamp(84., 230.) };
+    let picture = if small { 110. } else { (room * 0.3).clamp(if low { 70. } else { 84. }, 230.) };
     let huge = header::huge(window);
-    let high = if small { 96. } else { ((room - picture) / 2.0).clamp(76., if huge { 220. } else { HIGHEST }) };
-    // A low window has the banks beside the title, in place of the words there.
-    let low = width == Width::Middle && header::low(window);
+    let high = if small { 96. } else { ((room - picture) / 2.0).clamp(if low { 72. } else { 76. }, if huge { 220. } else { HIGHEST }) };
     let cards = width == Width::Large || (width == Width::Middle && tall(window));
     let mut top = vec![head(app, width, low.then(|| banks(app, false, cx)), cards, cx)];
     if !low {
         top.push(banks(app, small, cx));
     }
     let main = [grid(app, high, PADS_PER_BANK / 2, true, cx), editor(app, picture, width, cards, window, cx)];
-    let page = || page::column("pads-page", None).track_scroll(&app.pads_fit.scroll);
+    let page = || page::column("pads-page", None).when(low, |s| s.gap(px(10.))).track_scroll(&app.pads_fit.scroll);
     match width {
         Width::Small => {
             let mut top = top.into_iter();

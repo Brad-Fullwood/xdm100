@@ -196,6 +196,8 @@ struct Fit {
     lane: f32,
     /// Rows of four, with the mix's own fader under them.
     small: bool,
+    /// One line for what a channel is for, so that the programs fit under the faders.
+    low: bool,
 }
 
 pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Div {
@@ -206,6 +208,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let (wide, high) = (f32::from(view.width), f32::from(view.height));
     let width = Width::of(window);
     let small = width == Width::Small;
+    let low = header::low(window) && !small;
     // The pads belong to the same show, and a high window has the room for them.
     let tall = high > 1300. && !small;
     let master = match wide {
@@ -228,12 +231,12 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let around = AROUND + lane + if tall { 90.0 + pad * (8 / row) as f32 } else { 0.0 } - if form == Form::Ample { 180. } else { 0. };
     let shown = (app.state.apps.len(), app.state.listeners.len(), app.mixer.channels.len(), not_on_call_mix(app).is_some());
     let less = app.mixer_fit.less((app.active_mix, shown), window);
-    let fader = if small { 150. } else { (high - around - less).clamp(150., if form == Form::Ample { 420. } else { 480. }) };
+    let fader = if small { 150. } else { (high - around - less).clamp(if low { 116. } else { 150. }, if form == Form::Ample { 420. } else { 480. }) };
     let longer = if app.active_mix == Mix::Stream && form != Form::Ample { LINK_LINE } else { 0. };
     // As high as the keys of a wide channel with its last minute under them.
     let fader = if form == Form::Ample { fader.max(400.) } else { fader };
-    let fit = Fit { fader: fader + longer, form, scale: small || each >= SCALED, master, lane, small };
-    let console = div().flex().flex_col().gap(px(10.)).child(destinations(app, cx)).child(console(app, fit, cx));
+    let fit = Fit { fader: fader + longer, form, scale: small || each >= SCALED, master, lane, small, low };
+    let console = div().flex().flex_col().gap(px(10.)).child(destinations(app, low, cx)).child(console(app, fit, cx));
     let programs = programs(app, small, cx);
     if small {
         return page::stack().child(head(app, true, cx)).child(console).child(programs);
@@ -242,6 +245,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
         page::column("mixer-page", None)
             .flex_1()
             .min_h_0()
+            .when(low, |s| s.gap(px(10.)))
             .track_scroll(&app.mixer_fit.scroll)
             .child(head(app, false, cx).flex_none())
             .child(console.flex_none())
@@ -327,7 +331,7 @@ fn off(cx: &mut Context<MicApp>) -> Div {
 }
 
 /// The mixes to choose from.
-fn destinations(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+fn destinations(app: &MicApp, low: bool, cx: &mut Context<MicApp>) -> Div {
     let next = EXTRA.into_iter().find(|m| !app.mixer.output(*m).enabled);
     let more = next.filter(|_| app.mixer.output(Mix::Headphones1).enabled).map(|next| {
         button("add-headphones", Some("plus"), "", Look::Quiet, cx, move |app, _, cx| {
@@ -337,11 +341,11 @@ fn destinations(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         .h_auto()
         .tooltip(tip("Another pair of headphones on another device, such as a guest's, with a mix of its own."))
     });
-    let mixes = shown_mixes(&app.mixer).into_iter().map(|mix| destination(app, mix, cx).into_any_element());
+    let mixes = shown_mixes(&app.mixer).into_iter().map(|mix| destination(app, mix, low, cx).into_any_element());
     div().flex().flex_wrap().gap_2().children(mixes.collect::<Vec<AnyElement>>()).children(more)
 }
 
-fn destination(app: &MicApp, mix: Mix, cx: &mut Context<MicApp>) -> impl IntoElement {
+fn destination(app: &MicApp, mix: Mix, low: bool, cx: &mut Context<MicApp>) -> impl IntoElement {
     let (glyph, colour, what) = mix_look(mix);
     let chosen = app.active_mix == mix;
     let output = app.mixer.output(mix);
@@ -372,7 +376,7 @@ fn destination(app: &MicApp, mix: Mix, cx: &mut Context<MicApp>) -> impl IntoEle
         .flex_col()
         .gap(px(6.))
         .px_3()
-        .py(px(9.))
+        .py(px(if low { 6. } else { 9. }))
         .rounded_lg()
         .border_2()
         .border_color(gpui::transparent_black())
@@ -644,7 +648,7 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
         )
     } else {
         body.items_center()
-            .child(caption.h(px(34.)).text_center())
+            .child(if fit.low { caption.truncate() } else { caption.h(px(34.)) }.text_center())
             .child(faders)
             .child(numbers)
             .child(keys.w_full())

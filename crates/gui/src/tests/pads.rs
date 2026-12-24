@@ -162,8 +162,8 @@ fn the_pads_and_the_mixer_give_up_height_until_nothing_is_cut(cx: &mut TestAppCo
         app.update(cx, |app, cx| app.open_page(page, cx));
         for (width, height) in [(1280., 800.), (1280., 860.), (1518., 1648.), (1896., 1000.), (3052., 1648.)] {
             cx.simulate_resize(size(px(width), px(height)));
-            // Each frame measures the one before it.
-            for _ in 0..12 {
+            // Each frame measures the one before it, and gives up what that one had too much.
+            for _ in 0..40 {
                 app.update(cx, |_, cx| cx.notify());
                 cx.run_until_parked();
             }

@@ -152,7 +152,6 @@ fn the_library_is_narrowed_by_kind_and_by_name(cx: &mut TestAppContext) {
         secs: 60.0,
         talk: talk(),
         recording: Some("/recordings/Meeting".into()),
-        ..PastCall::default()
     };
     tell(&app, cx, Event::PastCalls(vec![call]));
     // The rows of the list, whatever else is on the page.
@@ -191,7 +190,7 @@ fn a_recording_is_renamed_kept_and_copied_another_way(cx: &mut TestAppContext) {
     click(cx, "export-as-2");
     app.read_with(cx, |app, _| {
         assert!(app.export_preset != now);
-        assert_eq!(app.export_format, ExportFormat::ALL[2]);
+        assert_eq!(app.export_format, ExportFormat::Wav16);
     });
     click(cx, "try-sound");
     app.read_with(cx, |app, _| assert!(app.page == Page::Voice));
@@ -264,6 +263,8 @@ fn settings_open_the_update_tool_and_ask_before_the_model_goes(cx: &mut TestAppC
 #[gpui::test]
 fn the_top_leads_to_the_mic_and_its_listeners(cx: &mut TestAppContext) {
     let (app, _, cx) = open(cx, OLD, Page::Pads);
+    cx.simulate_resize(size(px(1896.), px(3600.)));
+    cx.run_until_parked();
     click(cx, "device");
     app.read_with(cx, |app, _| assert!(app.page == Page::Firmware));
     click(cx, "who");
@@ -281,7 +282,7 @@ fn the_top_leads_to_the_mic_and_its_listeners(cx: &mut TestAppContext) {
 fn the_mic_check_plays_the_other_ways(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, OLD, Page::Mic);
     let mut state = app.read_with(cx, |app, _| app.state.clone());
-    state.check = Some(CheckState { phase: CheckPhase::Playing, peaks: vec![90; 40], ..CheckState::default() });
+    state.check = Some(CheckState { phase: CheckPhase::Playing, peaks: vec![90; 40], level_db: Some(-20), ..CheckState::default() });
     tell(&app, cx, Event::State(state));
     click(cx, "check-wave");
     click(cx, "mic-check-again");
@@ -384,6 +385,12 @@ fn a_column_of_the_trend_opens_its_call(cx: &mut TestAppContext) {
 fn the_voice_page_goes_live_shows_words_and_tries_saved_sounds(cx: &mut TestAppContext) {
     let (app, sent, cx) = voice_page(cx);
     words_state(&app, cx, |w| w.model = Model::Ready);
+    app.update(cx, |app, cx| {
+        let quiet = Studio { clean: Amount { on: true, amount: 60.0 }, ..Studio::default() };
+        app.presets.values_mut().next().unwrap().studio = Some(quiet);
+        cx.notify();
+    });
+    cx.run_until_parked();
     requests(&sent);
     click(cx, "lab-words");
     assert!(requests(&sent).contains(&Request::Transcribe("/recordings/one".into())));
@@ -403,6 +410,7 @@ fn the_voice_page_goes_live_shows_words_and_tries_saved_sounds(cx: &mut TestAppC
 #[gpui::test]
 fn a_take_ends_with_its_own_button_and_plays_by_its_own(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    click(cx, "compare-sounds");
     with_compare(&app, cx, CompareState { recording: Some(3.0), ..CompareState::default() });
     click(cx, "take-stop");
     assert!(requests(&sent).contains(&Request::Take(false)));
