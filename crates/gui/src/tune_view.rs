@@ -2,12 +2,13 @@
 use crate::{
     app::{Confirm, InputField, MicApp},
     chart::{Frame, Row, key},
-    controls::{Look, about, button, choices, icon, lamp, plate, tip, title},
+    controls::{Look, about, button, choices, icon, lamp, note, panel, plate, tip, title},
     editors::level_marks,
+    hero,
     history::{self, View},
     theme,
 };
-use gpui::{AnyElement, Context, Div, FontWeight, Role, SharedString, canvas, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, FontWeight, Hsla, PathBuilder, Role, SharedString, Window, canvas, div, point, prelude::*, px};
 use xdm100_core::{
     ipc::Request,
     studio::{Finding, Grade, Tune, TuneReport, TuneStep},
@@ -29,7 +30,7 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
                 .child(says("Stay quiet for a moment", "It hears your room first: fans, the computer, the street.", small))
                 .children(overheard(app))
                 .child(lights("Listening to the room", part, format!("{:.0} s left", left.ceil())))
-                .child(levels(app, "The room, live", true, small))
+                .child(listening(app, "The room, live", true, small, window))
         }
         Tune::Speak { heard } if *heard < 1.0 => sheet(1, small, wide, cx)
             .child(says("Read this aloud", "Sit where you sit on calls, and talk as loudly as you do there.", small))
@@ -50,7 +51,7 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
                 0.0 => "Waiting for your voice".into(),
                 part => format!("{part:.0}% of what it needs"),
             }))
-            .child(levels(app, "Your voice, live", false, small)),
+            .child(listening(app, "Your voice, live", false, small, window)),
         Tune::Speak { .. } => sheet(2, small, wide, cx)
             .child(says("Working out your sound", "This takes a second.", small))
             .child(lights("Working out your sound", 1.0, "Nearly done".into()))
@@ -88,6 +89,91 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
             )
             .child(levels(app, "What the mic hears now", false, small)),
     }
+}
+
+/// What the mic hears, with where to sit beside it, while that still can be changed.
+fn listening(app: &MicApp, name: &'static str, room: bool, small: bool, window: &Window) -> Div {
+    let heard = levels(app, name, room, small);
+    if small {
+        return div().flex().flex_col().flex_none().gap_3().child(heard).child(where_to_speak(true, window));
+    }
+    let zoned = crate::page::tall(window);
+    div()
+        .flex()
+        .flex_1()
+        .gap_4()
+        .child(heard.flex_1().min_w_0())
+        .child(where_to_speak(zoned, window).flex_none().w(px(if zoned { 640. } else { 400. })))
+}
+
+/// How far from the mic to speak, drawn to scale. The distances and the end to speak into are from RØDE's own guide.
+fn where_to_speak(zoned: bool, window: &Window) -> Div {
+    /// Centimetres from one side of the picture to the other.
+    const SHOWN: f32 = 34.0;
+    let mic = 150.;
+    let zones = [(5.0, theme::amber()), (15.0, theme::live()), (30.0, theme::phones())];
+    let picture = canvas(|_, _, _| (), move |area, (), window, _| {
+        let scale = f32::from(area.size.width) / SHOWN;
+        let from = point(area.right(), area.center().y);
+        let at = |cm: f32, turn: f32| point(from.x - px(cm * scale * turn.cos()), from.y + px(cm * scale * turn.sin()));
+        // As wide as the height allows for the farthest one, so that no arc is cut.
+        let open = (f32::from(area.size.height) * 0.48 / (30.0 * scale)).clamp(0.1, 0.9).asin();
+        let arc = |cm: f32| (0..=40).map(move |i| at(cm, open * (i as f32 / 20.0 - 1.0)));
+        let mut inner = 0.0;
+        for (outer, colour) in zones {
+            let mut zone = PathBuilder::fill();
+            zone.move_to(at(inner, -open));
+            arc(outer).for_each(|p| zone.line_to(p));
+            arc(inner).collect::<Vec<_>>().into_iter().rev().for_each(|p| zone.line_to(p));
+            zone.close();
+            if let Ok(zone) = zone.build() {
+                window.paint_path(zone, colour.opacity(if outer == 15.0 { 0.42 } else { 0.16 }));
+            }
+            let edge: Vec<_> = arc(outer).collect();
+            crate::history::stroke(&edge, if outer == 15.0 { 3.0 } else { 1.5 }, colour.opacity(0.9), window);
+            inner = outer;
+        }
+    });
+    let mark = |cm: f32, words: &'static str| {
+        div()
+            .absolute()
+            // On the middle line, just inside its arc.
+            .top(gpui::relative(0.5))
+            .mt(px(-12.))
+            .right(gpui::relative(cm / SHOWN))
+            .mr(px(-68.))
+            .w(px(60.))
+            .text_size(px(13.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(words)
+    };
+    let zone = |colour: Hsla, name: &'static str, story: &'static str| {
+        div()
+            .flex_1()
+            .min_w(px(110.))
+            .child(div().flex().items_center().gap_2().child(lamp(true, colour, 12.)).child(title(name, 18.)))
+            .child(note(story).text_size(px(14.)).line_height(px(19.)))
+    };
+    let zones = [
+        zone(theme::phones(), "Further away", "Thinner, and the room and the keys come up."),
+        zone(theme::live(), "A hand's width", "Clear, full and even. The best place."),
+        zone(theme::amber(), "Closer", "Deep and warm, but P and B pop."),
+    ];
+    let intro = "Into the end of the mic, not its side. It hears least from behind, so that is the place for the keyboard.";
+    let picture = div()
+        .relative()
+        .h(px(150.))
+        .rounded_md()
+        .bg(theme::well())
+        .overflow_hidden()
+        // The front of the mic is a third down its picture, where the arcs begin.
+        .child(hero::portrait(mic, Some(theme::live()), window).absolute().right(px(10.)).top(gpui::relative(0.5)).mt(px(-0.31 * mic * hero::TALL)))
+        .child(div().absolute().top_0().bottom_0().left(px(12.)).right(px(mic + 6.)).child(picture.absolute().size_full()).child(mark(5., "5 cm").mt(px(-52.)).mr(px(-30.))).child(mark(15., "15 cm")).child(mark(30., "30 cm")));
+    panel()
+        .child(title("Where to speak", 22.))
+        .child(note(intro).max_w_full())
+        .child(picture)
+        .when(zoned, |s| s.child(div().flex().gap_3().children(zones)))
 }
 
 fn step(step: TuneStep) -> impl Fn(&mut MicApp, &mut gpui::Window, &mut Context<MicApp>) + 'static {
