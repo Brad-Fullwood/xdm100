@@ -70,7 +70,7 @@ impl StudioChain {
     pub fn live() -> Self {
         Self {
             input: Vec::with_capacity(BLOCK * 2),
-            output: [0.0; BLOCK].into(),
+            output: roomy(&[0.0; BLOCK], BLOCK * 4),
             past: [([0.0; BLOCK], 0.0); PAST],
             oldest: 0,
             ear: DenoiseState::new(),
@@ -279,6 +279,14 @@ impl Steady {
     }
 }
 
+/// A queue with this in it and room for more. One made from an array is exactly full, so the first sample that is
+/// added before one is taken makes it ask for memory, and that would happen in PipeWire's real-time thread.
+fn roomy(filled: &[f32], room: usize) -> VecDeque<f32> {
+    let mut queue = VecDeque::with_capacity(room.max(filled.len()));
+    queue.extend(filled);
+    queue
+}
+
 /// Frames the limiter looks ahead, 2 ms.
 const AHEAD: usize = 96;
 const CEILING: f32 = 0.85;
@@ -294,7 +302,7 @@ struct Limiter {
 
 impl Default for Limiter {
     fn default() -> Self {
-        Self { ahead: [0.0; AHEAD].into(), want: 1.0, hold: 0, gain: 1.0 }
+        Self { ahead: roomy(&[0.0; AHEAD], AHEAD * 2), want: 1.0, hold: 0, gain: 1.0 }
     }
 }
 
@@ -379,7 +387,7 @@ struct Spectrum {
 
 impl Default for Spectrum {
     fn default() -> Self {
-        Self { look: Look::default(), heard: vec![0.0; FFT].into(), levels: vec![QUIET_DB; SPECTRUM], blocks: 0 }
+        Self { look: Look::default(), heard: roomy(&vec![0.0; FFT], FFT * 2), levels: vec![QUIET_DB; SPECTRUM], blocks: 0 }
     }
 }
 

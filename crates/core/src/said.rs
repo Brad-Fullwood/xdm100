@@ -163,6 +163,19 @@ fn begins(text: &str, word: &str) -> bool {
     word.chars().all(|c| said.next() == Some(c))
 }
 
+/// The fewest letters that are looked for inside a word.
+const WITHIN: usize = 4;
+
+/// What stands between spaces, without the punctuation after it.
+fn pieces(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    text.split(char::is_whitespace).map(move |piece| {
+        // `split` gives parts of `text`, so their place in it is known. `str::substr_range` would say it and is not
+        // stable yet.
+        let at = piece.as_ptr() as usize - text.as_ptr() as usize;
+        at..at + piece.trim_end_matches(|c: char| !c.is_alphanumeric()).len()
+    })
+}
+
 /// Where the wanted words are, each marked to its end. `None` unless all of them are there.
 fn marks(text: &str, wanted: &[String]) -> Option<Vec<Range<usize>>> {
     let starts = starts(text);
@@ -173,6 +186,11 @@ fn marks(text: &str, wanted: &[String]) -> Option<Vec<Range<usize>>> {
             let rest = text[at..].split(char::is_whitespace).next().unwrap_or_default();
             at..at + rest.trim_end_matches(|c: char| !c.is_alphanumeric()).len()
         }));
+        // No word begins with it. A longer one may be the second half of a word written as one, as "house" is of
+        // "warehouse". Short ones are not looked for there: "art" is in "start" and in "party".
+        if all.len() == before && word.chars().count() >= WITHIN {
+            all.extend(pieces(text).filter(|piece| letters(&text[piece.clone()]).contains(word.as_str())));
+        }
         if all.len() == before {
             return None;
         }
@@ -218,6 +236,9 @@ mod tests {
         assert_eq!(marked("The access-point and MobileNAV.", "nav point"), Some(vec!["point".into(), "NAV".into()]));
         assert_eq!(marked("I don’t e-mail 'them'.", "don't email them"), Some(vec!["don’t".into(), "e-mail".into(), "them".into()]));
         assert_eq!(marked("I don't.", "t"), None);
+        assert_eq!(marked("The warehouse trial, twice.", "house"), Some(vec!["warehouse".into()]), "the second half of a long word");
+        assert_eq!(marked("A warehouse, a house.", "house"), Some(vec!["house".into()]), "a word that begins with it comes first");
+        assert_eq!(marked("We start the party.", "art"), None, "three letters are too few to look for inside words");
         assert_eq!(marked("Straße in İzmir, ÉTÉ", "strasse"), None);
         assert_eq!(marked("Straße in İzmir, ÉTÉ", "été straße"), Some(vec!["Straße".into(), "ÉTÉ".into()]));
     }

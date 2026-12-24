@@ -229,6 +229,24 @@ pub enum Assist {
     Done(String),
 }
 
+/// A `recording.json` that a crash or a hand damaged can say anything. The pages draw scales and waves from these
+/// numbers, and a length of 1e300 seconds made them ask for memory without end.
+fn sane(mut entry: RecordingEntry) -> RecordingEntry {
+    /// A week. No recording is longer, and every scale can be drawn for it.
+    const LONGEST: f64 = 7.0 * 24.0 * 3600.0;
+    let within = |secs: f64, most: f64| if secs.is_finite() { secs.clamp(0.0, most) } else { 0.0 };
+    entry.duration_secs = within(entry.duration_secs, LONGEST);
+    for marker in &mut entry.markers {
+        marker.time_secs = within(marker.time_secs, entry.duration_secs);
+    }
+    for peak in &mut entry.peaks {
+        *peak = if peak.is_finite() { peak.clamp(0.0, 1.0) } else { 0.0 };
+    }
+    entry.loudness = entry.loudness.filter(|l| l.is_finite());
+    entry.levelled_db = entry.levelled_db.filter(|l| l.is_finite());
+    entry
+}
+
 pub struct MicApp {
     pub(crate) workers: Workers,
     pub(crate) connected: bool,
@@ -290,6 +308,8 @@ pub struct MicApp {
     pub(crate) pad_sounds: BTreeMap<PathBuf, PadSound>,
     pub(crate) recordings: Vec<RecordingEntry>,
     pub(crate) selected_recording: Option<PathBuf>,
+    /// Another recording was opened while one is being made, so the Library shows that and not the one being made.
+    pub(crate) beside_take: bool,
     pub(crate) library_search: String,
     pub(crate) library_kind: recordings_view::Kind,
     /// What the search box finds in the words of all recordings.
@@ -454,6 +474,7 @@ impl MicApp {
             pad_sounds: BTreeMap::new(),
             recordings: Vec::new(),
             selected_recording: None,
+            beside_take: false,
             library_search: String::new(),
             library_kind: recordings_view::Kind::All,
             finding: Finding::new(),
@@ -580,6 +601,10 @@ impl MicApp {
                 }
                 let done = |tune: &Option<Tune>| matches!(tune, Some(Tune::Done(_)));
                 let ready = done(&state.tune) && !done(&self.state.tune);
+                // A recording that starts is shown, whatever was open.
+                if state.recorder.recording && !self.state.recorder.recording {
+                    self.beside_take = false;
+                }
                 self.state = state;
                 self.find_base();
                 // Whoever is in a call keeps hearing the old sound until the new one is wanted.
@@ -630,6 +655,7 @@ impl MicApp {
                 update_all(&mut self.mix_meters, meters.mixes);
             }
             Update::Service(Event::Recordings(list)) => {
+                let list: Vec<RecordingEntry> = list.into_iter().map(sane).collect();
                 let newest = |list: &[RecordingEntry]| list.first().map(|r| r.dir.clone());
                 let chosen = self.selected_recording.as_ref();
                 // A recording that just finished is the one to look at.
@@ -637,6 +663,8 @@ impl MicApp {
                     || !list.iter().any(|r| Some(&r.dir) == chosen)
                 {
                     self.select_recording(newest(&list), cx);
+                    // Nobody chose that one.
+                    self.beside_take = false;
                 }
                 self.recordings = list;
                 self.look_at_voice();
@@ -829,6 +857,11 @@ impl MicApp {
         names
     }
 
+    /// The call going on hears another microphone, so nothing of the XDM-100 reaches it.
+    pub(crate) fn call_elsewhere(&self) -> bool {
+        self.call.as_ref().is_some_and(|call| call.other_mic.is_some())
+    }
+
     pub(crate) fn muted(&self) -> bool {
         self.state.mic.as_ref().is_some_and(|m| m.muted)
     }
@@ -1006,6 +1039,7 @@ impl MicApp {
     }
 
     pub(crate) fn select_recording(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.beside_take = dir.is_some() && self.state.recorder.recording;
         self.selected_recording = dir;
         self.export_result = None;
         self.renaming = None;

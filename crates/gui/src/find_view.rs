@@ -51,9 +51,10 @@ impl Act {
     /// they fit the words.
     fn group(&self) -> u8 {
         match self {
-            Self::Sound(_) => 1,
-            Self::Compare | Self::Page(_) => 2,
-            Self::SetUp | Self::Step(_) => 3,
+            // What only opens something comes before what changes the voice in a call that is going on.
+            Self::Compare | Self::Page(_) => 1,
+            Self::SetUp | Self::Step(_) => 2,
+            Self::Sound(_) => 3,
             Self::Recording(_) => 4,
             Self::Said(..) => 5,
             _ => 0,
@@ -131,6 +132,13 @@ pub struct Finder {
     before: (Option<InputField>, Option<FocusHandle>),
 }
 
+impl Finder {
+    /// Nothing typed and no row chosen: no row is lit, and Enter does nothing.
+    fn unarmed(&self) -> bool {
+        self.chosen.is_none() && split(&self.typed).is_empty()
+    }
+}
+
 impl MicApp {
     /// Ctrl+K, and again.
     pub(crate) fn flip_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -199,6 +207,9 @@ impl MicApp {
             "escape" => self.leave_find(window, cx),
             "up" => self.find_move(-1, cx),
             "down" => self.find_move(1, cx),
+            // With nothing typed and nothing chosen Enter does nothing: the first row mutes the mic or stops a
+            // recording, and Ctrl+K and Enter are easy to press by mistake in a call.
+            "enter" if self.find.as_ref().is_some_and(Finder::unarmed) => {}
             "enter" if !event.is_held => {
                 if let Some((rows, at)) = self.find_rows()
                     && let Some(row) = rows.into_iter().nth(at)
@@ -214,7 +225,9 @@ impl MicApp {
 
     fn find_move(&mut self, by: isize, cx: &mut Context<Self>) {
         let Some((mut rows, at)) = self.find_rows().filter(|(rows, _)| !rows.is_empty()) else { return };
-        let to = (at as isize + by).rem_euclid(rows.len() as isize) as usize;
+        // The first press of an arrow chooses the first row, or the last.
+        let from = if self.find.as_ref().is_some_and(Finder::unarmed) { if by > 0 { -1 } else { 0 } } else { at as isize };
+        let to = (from + by).rem_euclid(rows.len() as isize) as usize;
         if let Some(find) = &mut self.find {
             find.chosen = Some(rows.swap_remove(to).act);
             find.list.scroll_to_item(to);
@@ -456,11 +469,14 @@ fn fitting(app: &MicApp, find: &Finder) -> Vec<Row> {
     rows.sort_by_key(|(place, _)| *place);
     let mut rows: Vec<Row> = rows.into_iter().map(|(_, row)| row).collect();
     let named = |name: &str| fits(&find.typed, name, "open recording");
-    rows.extend(app.recordings.iter().filter(|entry| named(&entry.name).is_some()).take(RECORDINGS).map(|entry| {
+    let recordings = app.recordings.iter().filter(|entry| named(&entry.name).is_some()).take(RECORDINGS).map(|entry| {
         Row::new(Act::Recording(entry.dir.clone()), "audio-lines", entry.name.clone(), "Recording", "")
             .lead("Open")
             .detail(when::short_date(entry.created_unix))
-    }));
+    });
+    // Before the sounds: Enter on a word that names both must open something, not change the voice in a call.
+    let sounds = rows.iter().position(|row| matches!(row.act, Act::Sound(_))).unwrap_or(rows.len());
+    rows.splice(sounds..sounds, recordings);
     for place in find.found.iter().flat_map(|found| &found.places) {
         // It may just have been deleted.
         let Some(entry) = app.recordings.iter().find(|entry| entry.dir == place.dir) else { continue };
@@ -500,6 +516,7 @@ pub fn layer(app: &mut MicApp, window: &mut Window, cx: &mut Context<MicApp>) ->
     let high = f32::from(window.viewport_size().height);
     let small = header::narrow(window);
     let find = app.find.as_ref()?;
+    let armed = !find.unarmed();
     let looks = said_view::enough(&find.typed) && find.found.is_none() && app.connected && !app.recordings.is_empty();
     let more = find.found.as_ref().is_some_and(|found| found.others > 0 || found.places.iter().any(|place| place.more > 0));
     let nothing = rows.is_empty().then_some(if looks { "Looking in what was said" } else { "Nothing fits. Try fewer letters, or another word." });
@@ -512,7 +529,7 @@ pub fn layer(app: &mut MicApp, window: &mut Window, cx: &mut Context<MicApp>) ->
         .max_h(px(list_height(window)))
         .overflow_y_scroll()
         .track_scroll(&find.list)
-        .children(rows.into_iter().enumerate().map(|(i, row)| line(i, row, i == at, cx)))
+        .children(rows.into_iter().enumerate().map(|(i, row)| line(i, row, armed && i == at, cx)))
         .children(nothing.map(|words| quiet(words).debug_selector(|| "find-nothing".into())))
         .when(more, |s| s.child(quiet("There is more. Type more words to see fewer.")));
     let empty = find.typed.is_empty();

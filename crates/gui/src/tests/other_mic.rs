@@ -39,4 +39,8 @@ fn a_muted_xdm100_does_not_mute_a_call_on_another_mic(cx: &mut TestAppContext) {
     assert!(on_screen(cx, "unmute-call"));
     tell(&app, cx, on(Some("Built-in microphone")));
     assert!(!on_screen(cx, "unmute-call"), "they hear you, so it must not say that they do not");
+    assert!(!on_screen(cx, "call-now-muted"), "nor the card in the list");
+    assert!(on_screen(cx, "who-elsewhere"), "the strip says that the call is on another mic");
+    tell(&app, cx, on(None));
+    assert!(on_screen(cx, "call-now-muted") && !on_screen(cx, "who-elsewhere"));
 }

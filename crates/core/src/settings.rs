@@ -212,9 +212,17 @@ fn folder() -> Result<PathBuf> {
 /// `None` when there is no such file.
 pub fn read<T: for<'a> Deserialize<'a>>(path: &Path) -> Result<Option<T>> {
     match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(
-            serde_json::from_str(&text).with_context(|| format!("read {}", path.display()))?,
-        )),
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(value) => Ok(Some(value)),
+            // A file that a full disk or a crash damaged must not keep the service from starting: the microphone
+            // would then have no sound at all. It is set aside, not deleted, and the defaults are used.
+            Err(e) => {
+                let aside = path.with_extension("damaged");
+                eprintln!("{} cannot be read ({e}). It is kept as {} and left out.", path.display(), aside.display());
+                fs::rename(path, &aside).with_context(|| format!("set {} aside", path.display()))?;
+                Ok(None)
+            }
+        },
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
@@ -326,6 +334,20 @@ pub fn save_words(words: &WordsSettings) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_file_is_set_aside_and_read_as_none() {
+        let dir = std::env::temp_dir().join(format!("xdm100-settings-damaged-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        for damaged in ["", "{\"sound\": {"] {
+            fs::write(&path, damaged).unwrap();
+            assert!(read::<Settings>(&path).unwrap().is_none());
+            assert_eq!(fs::read_to_string(dir.join("settings.damaged")).unwrap(), damaged);
+            assert!(!path.exists());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     const OLD: Firmware = Firmware(0x0100);
     const NEW: Firmware = Firmware(0x0110);

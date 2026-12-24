@@ -41,7 +41,8 @@ enum RecMsg {
 struct ActiveSession {
     entry: RecordingEntry,
     tx: SyncSender<RecMsg>,
-    worker: JoinHandle<()>,
+    /// Ends with the first thing that could not be written, such as a full disk.
+    worker: JoinHandle<Option<String>>,
     frames_written: u64,
 }
 
@@ -52,25 +53,32 @@ impl ActiveSession {
         let frames_written = u64::from(mix.duration());
         let (tx, rx) = sync_channel::<RecMsg>(256);
         let worker = thread::spawn(move || {
+            let mut failed: Option<String> = None;
+            let mut note = |done: hound::Result<()>| {
+                if let Err(e) = done {
+                    failed.get_or_insert_with(|| e.to_string());
+                }
+            };
             let write_frames = |w: &mut Wav, frames: &[[f32; 2]]| {
                 let spec = w.spec();
                 let full = ((1i64 << (spec.bits_per_sample - 1)) - 1) as f32;
                 for frame in frames {
                     for s in &frame[..usize::from(spec.channels)] {
-                        let _ = w.write_sample((s.clamp(-1.0, 1.0) * full) as i32);
+                        w.write_sample((s.clamp(-1.0, 1.0) * full) as i32)?;
                     }
                 }
+                Ok(())
             };
             let mut unsaved = 0;
             while let Ok(msg) = rx.recv() {
                 match msg {
                     RecMsg::Mix(frames) => {
-                        write_frames(&mut mix, &frames);
+                        note(write_frames(&mut mix, &frames));
                         unsaved += frames.len();
                     }
                     RecMsg::Track(key, frames) => {
                         if let Some(w) = tracks.get_mut(&key) {
-                            write_frames(w, &frames);
+                            note(write_frames(w, &frames));
                         }
                     }
                     RecMsg::Stop => break,
@@ -78,16 +86,24 @@ impl ActiveSession {
                 // A crash loses no more than the last second.
                 if unsaved >= SAMPLE_RATE as usize {
                     unsaved = 0;
-                    let _ = mix.flush();
-                    tracks.values_mut().for_each(|w| drop(w.flush()));
+                    note(mix.flush());
+                    tracks.values_mut().for_each(|w| note(w.flush()));
                 }
             }
-            let _ = mix.finalize();
+            note(mix.finalize());
             for (_, w) in tracks {
-                let _ = w.finalize();
+                note(w.finalize());
             }
+            failed
         });
         Self { entry, tx, worker, frames_written }
+    }
+}
+
+/// It may have been renamed since it started.
+fn keep_name(entry: &mut RecordingEntry) {
+    if let Ok(saved) = load(&entry.dir) {
+        entry.name = saved.name;
     }
 }
 
@@ -228,6 +244,11 @@ impl Recorder {
                 label.trim().to_owned()
             };
             session.entry.markers.push(Marker { time_secs, label });
+            // At once, so that a service that stops in the middle keeps it.
+            keep_name(&mut session.entry);
+            if let Err(e) = save_recording_meta(&session.entry) {
+                eprintln!("save a marker: {e:#}");
+            }
         }
     }
 
@@ -237,10 +258,7 @@ impl Recorder {
         let session = self.active.as_mut().context("Nothing is being recorded")?;
         let time_secs = session.frames_written as f64 / SAMPLE_RATE as f64;
         session.entry.markers.push(Marker { time_secs, label: String::new() });
-        // It may have been renamed since it started.
-        if let Ok(saved) = load(&session.entry.dir) {
-            session.entry.name = saved.name;
-        }
+        keep_name(&mut session.entry);
         save_recording_meta(&session.entry).context("The mark is not saved yet")
     }
 
@@ -285,15 +303,30 @@ impl Recorder {
             return Ok(None);
         };
         let _ = session.tx.send(RecMsg::Stop);
-        let _ = session.worker.join();
-        session.entry.duration_secs = session.frames_written as f64 / SAMPLE_RATE as f64;
-        save_recording_meta(&session.entry)?;
+        let failed = session.worker.join().ok().flatten();
+        // Deleted while it was made: saving the entry would put an empty folder back.
+        if !session.entry.dir.join("recording.json").exists() {
+            return Ok(None);
+        }
+        keep_name(&mut session.entry);
+        // With sound missing the length is not what was counted: left at 0, it is taken from the file when that is
+        // looked at.
+        let counted = session.frames_written as f64 / SAMPLE_RATE as f64;
+        session.entry.duration_secs = if failed.is_some() { 0.0 } else { counted };
+        let saved = save_recording_meta(&session.entry);
+        // On a full disk this fails too, and the reason below says more.
+        if failed.is_none() {
+            saved?;
+        }
         let entry = session.entry.clone();
         thread::spawn(move || {
             if analyse_recording(session.entry, auto_level).is_ok() {
                 ANALYSIS_GENERATION.fetch_add(1, Ordering::SeqCst);
             }
         });
+        if let Some(why) = failed {
+            anyhow::bail!("Not all of this recording could be saved: {why}. Is the disk full? What was saved is in the Library.");
+        }
         Ok(Some(entry))
     }
 
@@ -438,6 +471,7 @@ pub fn default_recording_name(unix_secs: u64) -> String {
 
 /// Loudness and peaks of a mix, plus the gain applied when it was levelled.
 struct Analysis {
+    secs: f64,
     levelled_db: Option<f64>,
     loudness: f64,
     peaks: Vec<f32>,
@@ -462,6 +496,7 @@ fn each_piece(wav: &mut WavFrames, mut work: impl FnMut(usize, &mut [[f32; 2]]) 
 fn analyse_mix(mix: &Path, auto_level: bool) -> Result<Analysis> {
     let mut wav = WavFrames::open(mix)?;
     let (spec, len) = (wav.spec(), wav.len());
+    let secs = len as f64 / f64::from(spec.sample_rate.max(1));
     let (mut loudness, mut peaks) = (Loudness::new(spec.sample_rate), Peaks::new(len));
     each_piece(&mut wav, |start, frames| {
         loudness.add(frames);
@@ -470,7 +505,7 @@ fn analyse_mix(mix: &Path, auto_level: bool) -> Result<Analysis> {
     })?;
     let measured = loudness.lufs();
     if !auto_level || measured <= -55.0 {
-        return Ok(Analysis { levelled_db: None, loudness: measured, peaks: peaks.0 });
+        return Ok(Analysis { secs, levelled_db: None, loudness: measured, peaks: peaks.0 });
     }
 
     let gain_db = gain_towards(measured, -16.0, (-12.0, 30.0));
@@ -491,7 +526,7 @@ fn analyse_mix(mix: &Path, auto_level: bool) -> Result<Analysis> {
     })?;
     out.finalize()?;
     std::fs::rename(&levelled, mix)?;
-    Ok(Analysis { levelled_db: Some(gain_db), loudness: loudness.lufs(), peaks: peaks.0 })
+    Ok(Analysis { secs, levelled_db: Some(gain_db), loudness: loudness.lufs(), peaks: peaks.0 })
 }
 
 /// Up to [`PEAKS`] maxima of |sample| over evenly sized spans of a file of `.1` frames.
@@ -519,6 +554,11 @@ fn analyse_recording(mut entry: RecordingEntry, auto_level: bool) -> Result<()> 
     let saved = std::fs::read_to_string(entry.dir.join("recording.json"))
         .context("the recording was deleted")?;
     entry = serde_json::from_str(&saved)?;
+    // The length is only written when a recording stops. One that a dying service cut off has its sound, so it
+    // gets the length of that.
+    if entry.duration_secs <= 0.0 {
+        entry.duration_secs = analysis.secs;
+    }
     entry.levelled_db = analysis.levelled_db;
     entry.loudness = Some(analysis.loudness);
     entry.peaks = analysis.peaks;
@@ -531,7 +571,7 @@ fn analyse_recording(mut entry: RecordingEntry, auto_level: bool) -> Result<()> 
 pub fn backfill_analysis(entries: &[RecordingEntry]) {
     let missing: Vec<RecordingEntry> = entries
         .iter()
-        .filter(|e| e.loudness.is_none() && e.mix_file.exists())
+        .filter(|e| e.loudness.is_none() && !being_written(&e.mix_file))
         .cloned()
         .collect();
     if missing.is_empty() || BACKFILL_RUNNING.swap(true, Ordering::SeqCst) {
@@ -545,6 +585,12 @@ pub fn backfill_analysis(entries: &[RecordingEntry]) {
         }
         BACKFILL_RUNNING.store(false, Ordering::SeqCst);
     });
+}
+
+/// Missing, or written to in the last few seconds: a recording that is being made saves its sound every second.
+fn being_written(file: &Path) -> bool {
+    let changed = std::fs::metadata(file).and_then(|m| m.modified());
+    changed.map_or(true, |at| at.elapsed().is_ok_and(|ago| ago < std::time::Duration::from_secs(5)))
 }
 
 #[cfg(test)]
@@ -700,6 +746,123 @@ mod tests {
         let mut again = Recorder::new();
         again.resume(dir).unwrap();
         assert_eq!(again.marks().0, 2);
+    }
+
+    /// A recording that is being made in `dir`, whose sound file is there already.
+    fn proof_entry(wav: &Temp, name: &str) -> RecordingEntry {
+        let dir = wav.0.parent().unwrap().to_owned();
+        let entry = RecordingEntry {
+            id: "rec-1".into(), name: name.into(), dir, mix_file: wav.0.clone(), track_files: vec![], created_unix: 1,
+            duration_secs: 0.0, tracks: Tracks::Stereo, sample_rate: 48_000, markers: vec![], voice_file: None,
+            loudness: None, levelled_db: None, peaks: vec![],
+        };
+        save_recording_meta(&entry).unwrap();
+        entry
+    }
+
+    #[test]
+    fn a_recording_that_was_cut_off_gets_its_length_back() {
+        let wav = Temp::new("proof-cut", &tone(0.1, 3));
+        let entry = proof_entry(&wav, "Cut off");
+        // What the service does with it when it lists the recordings after a restart.
+        analyse_recording(entry.clone(), false).unwrap();
+        let saved = load(&entry.dir).unwrap();
+        assert!(saved.loudness.is_some(), "it was looked at");
+        assert!((saved.duration_secs - 3.0).abs() < 0.01, "3 s of sound are listed as {} s", saved.duration_secs);
+    }
+
+    #[test]
+    fn a_name_given_while_it_records_stays() {
+        let wav = Temp::new("proof-name", &tone(0.1, 1));
+        let entry = proof_entry(&wav, "First name");
+        let mut rec = Recorder::new();
+        rec.resume(&entry.dir).unwrap();
+        save_recording_meta(&RecordingEntry { name: "Stock count".into(), ..entry.clone() }).unwrap();
+        rec.stop(false).unwrap();
+        assert_eq!(load(&entry.dir).unwrap().name, "Stock count");
+    }
+
+    #[test]
+    fn a_named_mark_outlives_a_service_that_stops() {
+        let wav = Temp::new("proof-mark", &tone(0.1, 1));
+        let entry = proof_entry(&wav, "Cut off");
+        let mut rec = Recorder::new();
+        rec.resume(&entry.dir).unwrap();
+        rec.add_marker("Important".into());
+        drop(rec);
+        assert_eq!(load(&entry.dir).unwrap().markers.len(), 1, "the mark is only in memory until the recording stops");
+    }
+
+    #[test]
+    fn a_recording_deleted_while_it_is_made_does_not_come_back() {
+        let wav = Temp::new("proof-deleted", &tone(0.1, 1));
+        let entry = proof_entry(&wav, "Gone");
+        let mut rec = Recorder::new();
+        rec.resume(&entry.dir).unwrap();
+        std::fs::remove_dir_all(&entry.dir).unwrap();
+        assert!(rec.stop(false).unwrap().is_none());
+        assert!(!entry.dir.exists(), "an empty folder with a recording.json was put back");
+    }
+
+    // A debug build of hound panics twice at the limit, which ends all tests. To see what the released
+    // program does: cargo test --config 'profile.dev.package.hound.overflow-checks=false' ... -- --ignored over_4_gb
+    #[test]
+    #[ignore = "aborts the test program in a debug build"]
+    fn a_recording_over_4_gb_keeps_its_sound() {
+        let wav = Temp::new("proof-4gb", &tone(0.1, 2));
+        let entry = proof_entry(&wav, "Four hours");
+        // Four hours and eight minutes that take no room on the disk: half a second under the limit.
+        let data = (u32::MAX - 100 - 144_000) / 6 * 6;
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&wav.0).unwrap();
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut head = [0; 100];
+        file.read_exact(&mut head).unwrap();
+        let at = head.windows(4).position(|w| w == b"data").unwrap() as u64 + 4;
+        file.seek(SeekFrom::Start(at)).unwrap();
+        file.write_all(&data.to_le_bytes()).unwrap();
+        file.set_len(at + 4 + u64::from(data)).unwrap();
+        let before = WavFrames::open(&wav.0).unwrap().len() as f64 / 48_000.0;
+        let mut rec = Recorder::new();
+        rec.resume(&entry.dir).unwrap();
+        for _ in 0..3 {
+            rec.push_mix(&tone(0.1, 1));
+        }
+        let made = rec.stop(true).unwrap().unwrap();
+        for _ in 0..200 {
+            if load(&entry.dir).unwrap().loudness.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let size = std::fs::metadata(&wav.0).unwrap().len();
+        let left = WavFrames::open(&wav.0).map(|w| w.len() as f64 / 48_000.0).map_err(|e| format!("{e:#}"));
+        assert!(
+            left.as_ref().is_ok_and(|left| *left >= before),
+            "had {before:.0} s, listed as {:.0} s, the file of {size} bytes now opens as {left:?}", made.duration_secs
+        );
+    }
+
+    // Run it with XDM_SMALL_DISK set to a folder on a disk of 2 MB, for example inside
+    // `bwrap --dev-bind / / --size 2097152 --tmpfs /tmp/xdm-small`.
+    #[test]
+    #[ignore = "needs a small disk"]
+    fn a_full_disk_is_told() {
+        let dir = PathBuf::from(std::env::var_os("XDM_SMALL_DISK").unwrap()).join("rec-1");
+        let wav = Temp(dir.join("mix.wav"));
+        write_wav_stereo(&wav.0, &tone(0.1, 1), 48_000, 24).unwrap();
+        let entry = proof_entry(&wav, "Full");
+        let mut rec = Recorder::new();
+        rec.resume(&entry.dir).unwrap();
+        for _ in 0..20 {
+            rec.push_mix(&tone(0.1, 1));
+            thread::sleep(Duration::from_millis(50));
+        }
+        let elapsed = rec.state().elapsed_secs;
+        let stopped = rec.stop(false).map(|e| e.map(|e| e.duration_secs)).map_err(|e| format!("{e:#}"));
+        let there = WavFrames::open(&wav.0).map(|w| w.len() as f64 / 48_000.0).map_err(|e| format!("{e:#}"));
+        println!("it says {elapsed} s, stop says {stopped:?}, in the file {there:?}, json {:?}", load(&entry.dir).map(|e| e.duration_secs).map_err(|e| e.to_string()));
+        assert!(stopped.as_ref().is_err_and(|why| why.contains("disk")), "sound is missing and nothing says so: {stopped:?}");
+        assert!(there.is_ok_and(|there| there >= 1.0), "what was saved before the disk was full can be opened");
     }
 
     #[test]

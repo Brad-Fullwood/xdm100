@@ -123,6 +123,18 @@ fn a_found_sentence_opens_and_plays_where_it_was_said(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_found_sentence_is_not_played_into_a_call(cx: &mut TestAppContext) {
+    let (app, sent, cx) = library(cx);
+    search(&app, &sent, cx);
+    tell(&app, cx, Event::Call(Some(Call { app: "Teams".into(), secs: 100.0, talk: talk(), ..Call::default() })));
+    requests(&sent);
+    click(cx, "found-2");
+    app.read_with(cx, |app, _| assert_eq!(app.selected_recording, dirs(&["one"]).pop()));
+    let all = requests(&sent);
+    assert!(!all.iter().any(|r| matches!(r, Request::PlayRecording(Some(_)))), "the others in the call would hear it: {all:?}");
+}
+
+#[gpui::test]
 fn a_sentence_that_was_left_out_is_shown_and_not_played(cx: &mut TestAppContext) {
     let (app, sent, cx) = library(cx);
     let cut = || Transcript { cuts: vec![[9.0, 11.45]], ..transcript() };
