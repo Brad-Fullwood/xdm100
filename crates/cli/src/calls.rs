@@ -57,6 +57,8 @@ pub enum Do {
     Settings(CallSettings),
     Muted(Muted),
     Notes(bool),
+    /// Stop the notes and keep them.
+    KeepNotes,
     Mark,
     List,
     Clear,
@@ -109,6 +111,8 @@ struct Saved {
     usual: [Option<f32>; 2],
     paused: Vec<String>,
     notes: Option<PathBuf>,
+    /// Notes that were stopped and kept, and how long they are. Not in `notes`, which a restart goes on recording.
+    kept: Option<(PathBuf, f64)>,
     /// The user knows that it uses another microphone.
     told_other_mic: bool,
 }
@@ -169,6 +173,11 @@ impl Live {
 
     fn event(&self) -> Event {
         let [you, them] = self.now;
+        let started = self.saved.started_unix;
+        let (notes_from, mark_secs) = self.recorder.as_ref().and_then(Recorder::marked).map_or((None, vec![]), |(from, marks)| {
+            let from = from.saturating_sub(started) as f64;
+            (Some(from), marks.into_iter().map(|at| from + at).collect())
+        });
         let (marks, last_mark_unix) = self.recorder.as_ref().map_or((0, None), Recorder::marks);
         Event::Call(Some(Call {
             app: title(&self.saved.app),
@@ -184,6 +193,9 @@ impl Live {
             notes: self.recorder.is_some(),
             marks,
             last_mark_unix,
+            mark_secs,
+            notes_from,
+            kept_secs: self.saved.kept.as_ref().map(|(_, secs)| *secs),
             other_mic: self.other.name(),
         }))
     }
@@ -385,6 +397,12 @@ impl Calls {
                 }
                 self.tell_call();
             }
+            Do::KeepNotes => {
+                if let Err(e) = self.keep_notes() {
+                    self.tell(News::Error(format!("{e:#}")));
+                }
+                self.tell_call();
+            }
             Do::Mark => {
                 if let Err(e) = self.mark() {
                     self.tell(News::Error(format!("{e:#}")));
@@ -511,6 +529,8 @@ impl Calls {
             }
             None => None,
         };
+        // Notes that were started again after a part was kept: the call opens the later ones.
+        let recording = recording.or_else(|| live.saved.kept.take().map(|(dir, _)| dir));
         let secs = live.saved.log.secs();
         if secs >= SHORTEST {
             let past = PastCall {
@@ -550,6 +570,22 @@ impl Calls {
         self.save();
         self.tell(News::Recording(dir));
         Ok(())
+    }
+
+    /// The call goes on without them. They are linked to it when it ends.
+    fn keep_notes(&mut self) -> Result<()> {
+        let live = self.live.as_mut().filter(|l| l.recorder.is_some()).context("There are no notes to stop.")?;
+        let Some(mut recorder) = live.recorder.take() else { return Ok(()) };
+        let dir = live.saved.notes.take();
+        let stopped = recorder.stop(true);
+        live.saved.kept = match &stopped {
+            Ok(entry) => entry.as_ref().map(|e| (e.dir.clone(), e.duration_secs)).or(live.saved.kept.take()),
+            // What was saved of them is still there.
+            Err(_) => dir.filter(|dir| dir.join("recording.json").exists()).map(|dir| (dir, 0.0)),
+        };
+        self.save();
+        self.tell(News::Recording(None));
+        stopped.map(drop)
     }
 
     /// Eight hours of notes fill a file. The call then keeps the link to the last of them.
@@ -759,6 +795,26 @@ mod tests {
         };
         assert!(is_refused(&said()));
         assert!(is_refused(&said()), "and again");
+    }
+
+    #[test]
+    fn kept_notes_are_not_recorded_on_after_a_restart() {
+        let saved = Saved { kept: Some(("/notes".into(), 60.0)), ..Saved::default() };
+        let text = serde_json::to_string(&saved).unwrap();
+        let back: Saved = serde_json::from_str(&text).unwrap();
+        assert_eq!((back.notes.clone(), back.kept.clone()), (None, Some(("/notes".into(), 60.0))));
+        let Event::Call(Some(call)) = Live::new(back).event() else { panic!("a call") };
+        assert_eq!((call.notes, call.kept_secs), (false, Some(60.0)));
+        // From a service that knew nothing of kept notes.
+        assert_eq!(serde_json::from_str::<Saved>(r#"{"app":"teams"}"#).unwrap().kept, None);
+    }
+
+    #[test]
+    fn keeping_needs_notes() {
+        let ((news, told), (desktop, _asked)) = (channel(), channel());
+        let mut calls = Calls::new(CallSettings::default(), news, desktop);
+        calls.handle(Do::KeepNotes);
+        assert!(matches!(told.try_iter().next(), Some(News::Error(why)) if why.contains("no notes")));
     }
 
     #[test]

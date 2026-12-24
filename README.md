@@ -63,7 +63,7 @@ xdm100d record marker "Topic change"
 xdm100d record stop
 xdm100d record list
 xdm100d calls
-xdm100d call notes on|off
+xdm100d call notes on|keep|off
 xdm100d call mark
 xdm100d export <mix.wav> <out.wav> spotify wav24
 xdm100d transcribe <recording folder>

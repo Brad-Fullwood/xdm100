@@ -196,7 +196,7 @@ impl Reading {
         let whole = || transcript.said.iter().enumerate().map(|(said, s)| Sentence { said, words: 0..s.words.len() }).collect();
         let parts = shown.sentences(&self.follow_up).map_or_else(whole, <[_]>::to_vec);
         self.rows = parts.into_iter().map(|from| Row::new(transcript, from)).collect();
-        if shown == Shown::Promised {
+        if matches!(shown, Shown::Promised | Shown::Offered) {
             self.rows = std::mem::take(&mut self.rows).into_iter().map(|row| row.with_answered(transcript)).collect();
         }
         self.shown = shown;
@@ -707,7 +707,7 @@ fn tools(app: &MicApp, transcript: &Transcript, length: f64, cx: &mut Context<Mi
     let count = chosen.iter().map(|w| w.len()).sum::<usize>();
     let any = |cut: bool| chosen.iter().copied().flatten().any(|w| is_cut(&transcript.cuts, w) == cut);
     let selection = if count == 0 {
-        line().child(note("Click a word to choose it, or drag over several. While it plays, a click jumps to that word."))
+        line().child(note("Click or drag over words to leave them out of the copies you save. While it plays, a click jumps to that word."))
     } else {
         line()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(counted(count, "word chosen", "words chosen")))
@@ -886,6 +886,8 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
             }));
         said = said.flex_1().min_w_0().max_w(px(if huge { 1200. } else { 860. }));
     }
+    // The eye must not cross the whole monitor from one speaker to the other.
+    let line = if chat { line.max_w(px(1000.)).mx_auto() } else { line };
     line.child(
             said
                 .id(("said", index))

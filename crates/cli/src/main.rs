@@ -44,7 +44,7 @@ const USAGE: &str = "usage: xdm100d <command>
   record marker <label>
   record list
   calls                             list the call going on and past calls, and who talked how much
-  call notes on|off                 keep the sound of this call as a recording, or throw it away
+  call notes on|keep|off            record this call, stop and keep what there is, or stop and throw it away
   call mark                         mark this moment in the notes of the call, to find it later
   export <src.wav> <out> <spotify|apple|youtube|soundcloud|twitch|broadcast> [wav24|wav16|flac|mp3]
   dictate on|off|toggle             type what you say into the window you are in
@@ -125,7 +125,9 @@ fn main() -> Result<()> {
             print_state(&ask(Request::RecordMarker(label.join(" ")))?)
         }
         ["calls"] => print_calls(),
-        ["call", "notes", on @ ("on" | "off")] => call_notes(*on == "on"),
+        ["call", "notes", "on"] => call_notes(Request::CallNotes(true), "The sound of this call is kept."),
+        ["call", "notes", "keep"] => call_notes(Request::KeepCallNotes, "The notes are stopped and kept."),
+        ["call", "notes", "off"] => call_notes(Request::CallNotes(false), "The sound is thrown away."),
         ["call", "mark"] => call_mark(),
         ["record", "list"] => {
             let list = recording::list_recordings()?;
@@ -337,14 +339,15 @@ fn print_calls() -> Result<()> {
     }
 }
 
-fn call_notes(on: bool) -> Result<()> {
+fn call_notes(request: Request, done: &str) -> Result<()> {
+    let on = request == Request::CallNotes(true);
     let mut client = connect()?;
-    client.send(&Request::CallNotes(on))?;
+    client.send(&request)?;
     let mut others = 0;
     loop {
         match client.wait()? {
             Event::Call(Some(call)) if call.notes == on => {
-                println!("{}", if on { "The sound of this call is kept." } else { "The sound is thrown away." });
+                println!("{done}");
                 return Ok(());
             }
             Event::Call(None) => bail!("there is no call"),

@@ -187,11 +187,14 @@ impl Work {
                 let since = *stopped.get_or_insert_with(Instant::now);
                 thread::sleep(KEYS_UP.saturating_sub(since.elapsed()));
             }
-            if settings.type_text && typing && let Err(e) = type_text(&phrase) {
-                eprintln!("dictation: {e:#}");
-                typing = false;
-                self.update(|state| state.notice = Some(COPIED.into()));
-                notify(COPIED);
+            if settings.type_text && typing {
+                let typed = type_text(&phrase);
+                typing = typed.is_ok();
+                self.update(|state| state.no_typing = !typing);
+                if let Err(e) = typed {
+                    eprintln!("dictation: {e:#}");
+                    notify(COPIED);
+                }
             }
             if !settings.type_text || !typing {
                 copy(&text)?;

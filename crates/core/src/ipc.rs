@@ -119,6 +119,8 @@ pub enum Request {
     SetCalls(CallSettings),
     /// Keep the sound of this call and make notes of it when it ends, or stop and throw it away.
     CallNotes(bool),
+    /// Stop the notes of this call and keep what there is of them.
+    KeepCallNotes,
     /// Mark this moment in the notes of the call.
     CallMark,
     /// Answered with an [`Event::Call`] and an [`Event::PastCalls`].

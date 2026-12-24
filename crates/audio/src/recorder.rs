@@ -347,6 +347,12 @@ impl Recorder {
         (entry.markers.len(), entry.markers.last().map(|m| entry.created_unix + m.time_secs as u64))
     }
 
+    /// When this recording began, and the seconds in it that are marked.
+    pub fn marked(&self) -> Option<(u64, Vec<f64>)> {
+        let entry = &self.active.as_ref()?.entry;
+        Some((entry.created_unix, entry.markers.iter().map(|m| m.time_secs).collect()))
+    }
+
     /// Non-blocking push from the audio processing cycle.
     pub fn push_mix(&mut self, frames: &[[f32; 2]]) {
         if let Some(session) = &mut self.active {

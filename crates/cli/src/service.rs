@@ -923,6 +923,7 @@ impl Service {
                 }
             }
             Request::CallNotes(on) => self.call(Do::Notes(on)),
+            Request::KeepCallNotes => self.call(Do::KeepNotes),
             Request::CallMark => self.call(Do::Mark),
             Request::ListCalls => return self.call(Do::List),
             Request::ClearCalls => self.call(Do::Clear),

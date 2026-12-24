@@ -194,6 +194,12 @@ pub struct Call {
     /// How many moments of it are marked, and when the last one was.
     pub marks: usize,
     pub last_mark_unix: Option<u64>,
+    /// Where they are, in seconds from the start of the call.
+    pub mark_secs: Vec<f64>,
+    /// When the notes began, in the same seconds.
+    pub notes_from: Option<f64>,
+    /// Notes of this call were stopped and kept: how long they are.
+    pub kept_secs: Option<f64>,
     /// The call has used this microphone for a while although the XDM-100 is there. Empty when it has
     /// no name.
     pub other_mic: Option<String>,

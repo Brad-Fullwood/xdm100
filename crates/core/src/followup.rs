@@ -143,6 +143,8 @@ impl Sentence {
 pub struct FollowUp {
     pub promised: Vec<Sentence>,
     pub asked: Vec<Sentence>,
+    /// What the others said they would do.
+    pub offered: Vec<Sentence>,
     /// The recording knows who spoke. Without that, both lists are of everyone.
     pub call: bool,
 }
@@ -154,6 +156,8 @@ pub fn follow_up(transcript: &Transcript) -> FollowUp {
             let heard = Heard::new(&part.words[words.clone()]);
             if part.who != Some(Who::Them) && heard.promises() {
                 found.promised.push(Sentence { said, words });
+            } else if part.who == Some(Who::Them) && heard.promises() {
+                found.offered.push(Sentence { said, words });
             } else if part.who != Some(Who::You) && heard.asks() {
                 found.asked.push(Sentence { said, words });
             }
@@ -162,12 +166,16 @@ pub fn follow_up(transcript: &Transcript) -> FollowUp {
     found
 }
 
-/// What the other side said just before a promise of yours that is too short to stand alone. Nothing for any other
+/// What the other side said just before a promise that is too short to stand alone. Nothing for any other
 /// sentence, and nothing that copies leave out whole.
 pub fn answered(transcript: &Transcript, promise: &Sentence) -> Option<Sentence> {
     let words = promise.of(transcript);
     let heard = Heard::new(words);
-    if transcript.said.get(promise.said)?.who != Some(Who::You) || heard.words.len() > SHORT_PROMISE || !heard.promises() {
+    let other = match transcript.said.get(promise.said)?.who? {
+        Who::You => Who::Them,
+        Who::Them => Who::You,
+    };
+    if heard.words.len() > SHORT_PROMISE || !heard.promises() {
         return None;
     }
     let at = words.first()?.start;
@@ -176,7 +184,7 @@ pub fn answered(transcript: &Transcript, promise: &Sentence) -> Option<Sentence>
         words.first().is_some_and(|w| w.start < at) && words.last().is_some_and(|w| at - w.end <= ANSWERED_WITHIN)
     };
     let mut last: Option<(f64, Sentence)> = None;
-    for (said, part) in transcript.said.iter().enumerate().filter(|(_, s)| s.who == Some(Who::Them) && near(&s.words)) {
+    for (said, part) in transcript.said.iter().enumerate().filter(|(_, s)| s.who == Some(other) && near(&s.words)) {
         for range in sentences(&part.words) {
             let words = &part.words[range.clone()];
             if near(words)

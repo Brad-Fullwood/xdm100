@@ -232,16 +232,18 @@ fn words_are_chosen_in_the_chat_of_a_large_monitor(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_calls_stand_side_by_side_in_a_tall_window(cx: &mut TestAppContext) {
     let (app, _, cx) = open(cx, OLD, Page::Calls);
-    tell(&app, cx, Event::Call(Some(Call { app: "Teams".into(), secs: 60.0, ..Call::default() })));
     let past = |started_unix| PastCall { app: "Teams".into(), started_unix, secs: 600.0, ..PastCall::default() };
     tell(&app, cx, Event::PastCalls(vec![past(9), past(5)]));
-    for (width, height, there) in [(3052., 1648., true), (2196., 1648., true), (1518., 1648., true), (1896., 1000., false), (760., 1500., false)] {
+    for (width, height, there) in [(3052., 1648., true), (2196., 1648., true), (1518., 1648., true), (1896., 1000., true), (760., 1500., false)] {
         cx.simulate_resize(size(px(width), px(height)));
         cx.run_until_parked();
         assert_eq!(on_screen(cx, "call-column-1"), there, "at {width} by {height}");
-        assert!(on_screen(cx, "call-settings"), "at {width} by {height}");
     }
     cx.simulate_resize(size(px(3052.), px(1648.)));
     click(cx, "call-column-1");
     app.read_with(cx, |app, _| assert_eq!(app.selected_call, Some(5)));
+    // During a call its own chart takes the place of the last ones.
+    tell(&app, cx, Event::Call(Some(Call { app: "Teams".into(), secs: 60.0, ..Call::default() })));
+    cx.run_until_parked();
+    assert!(!on_screen(cx, "call-column-1") && on_screen(cx, "call-settings"));
 }

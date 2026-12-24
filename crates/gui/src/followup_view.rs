@@ -20,6 +20,7 @@ pub enum Shown {
     Everything,
     Promised,
     Asked,
+    Offered,
 }
 
 impl Shown {
@@ -29,6 +30,7 @@ impl Shown {
             Self::Everything => None,
             Self::Promised => Some(&found.promised),
             Self::Asked => Some(&found.asked),
+            Self::Offered => Some(&found.offered),
         }
     }
 
@@ -37,6 +39,7 @@ impl Shown {
             Self::Everything => "said-all",
             Self::Promised => "said-promised",
             Self::Asked => "said-asked",
+            Self::Offered => "said-offered",
         }
     }
 
@@ -48,8 +51,14 @@ impl Shown {
             (Self::Promised, false) => "Promises",
             (Self::Asked, true) => "They asked",
             (Self::Asked, false) => "Questions",
+            (Self::Offered, _) => "They said they would",
         }
     }
+}
+
+/// How wide the column with these lists is beside a text. On a large monitor the text needs no more than its own width.
+pub fn beside_width(window: &Window) -> f32 {
+    if header::huge(window) { 1080. } else { 440. }
 }
 
 /// Both lists at once, beside the whole text. Nothing when the transcript has neither a promise nor a question, or when
@@ -58,10 +67,20 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
     let (reading, large) = (&app.reading, header::huge(window));
     let transcript = reading.transcript.as_ref().filter(|_| page::grand(window))?;
     let found = &reading.follow_up;
-    let kinds = [(Shown::Promised, &found.promised, "back-promised"), (Shown::Asked, &found.asked, "back-asked")];
-    let mut lists = div().flex().flex_col().gap_1();
+    let kinds = [
+        (Shown::Promised, &found.promised, "back-promised"),
+        (Shown::Asked, &found.asked, "back-asked"),
+        (Shown::Offered, &found.offered, "back-offered"),
+    ];
+    // Wide enough for the lists beside each other: what is yours to do on the left, what is theirs on the right.
+    let mut mine = div().flex().flex_col().gap_1();
+    let mut theirs = div().flex().flex_col().gap_1();
     for (kind, sentences, id) in kinds.into_iter().filter(|(_, sentences, _)| !sentences.is_empty()) {
-        let colour = if kind == Shown::Promised { theme::amber() } else { theme::big_bottom() };
+        let colour = match kind {
+            Shown::Promised => theme::amber(),
+            Shown::Offered => theme::live(),
+            _ => theme::big_bottom(),
+        };
         let mut lines = vec![];
         for (i, sentence) in sentences.iter().enumerate() {
             let to = answered(transcript, sentence);
@@ -71,6 +90,7 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
             if text.is_empty() {
                 continue;
             }
+            let said_at = sentence.of(transcript).first().map_or(start, |w| w.start);
             let part = sentence.of(transcript);
             let part = part.first().zip(part.last()).map(|(first, last)| [first.start, last.end]);
             lines.push(
@@ -98,12 +118,12 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
                         app.play_from(start);
                         cx.notify();
                     }))
-                    .child(div().flex_none().w(px(36.)).text_size(px(13.)).text_color(theme::dim()).child(clock(start)))
+                    .child(div().flex_none().w(px(36.)).text_size(px(13.)).text_color(theme::dim()).child(clock(said_at)))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(if large { 16. } else { 15. }))
+                            .text_size(px(if large { 17. } else { 15.5 }))
                             .child(text)
                             .children(to.map(|to| {
                                 div().text_size(px(13.5)).text_color(theme::dim()).child(format!("to: {}", to.kept(transcript)))
@@ -113,18 +133,20 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
         }
         if !lines.is_empty() {
             let head = title(format!("{} ({})", kind.label(found.call), lines.len()), 19.);
-            lists = lists.child(head.text_color(colour).pt_2()).children(lines);
+            let add = |list: Div| list.child(head.text_color(colour).pt_2()).children(lines);
+            if large && kind != Shown::Promised { theirs = add(theirs) } else { mine = add(mine) }
         }
     }
-    if found.promised.is_empty() && found.asked.is_empty() {
+    if found.promised.is_empty() && found.asked.is_empty() && found.offered.is_empty() {
         return None;
     }
+    let lists = div().flex().gap_5().child(mine.flex_1().min_w_0()).when(large, |s| s.child(theirs.flex_1().min_w_0()));
     let (name, on) = (entry.name.clone(), when::date(entry.created_unix));
     let copy = copy_button(app, "back-copy", "Copy", Look::Quiet, cx, move |app| {
         let reading = &app.reading;
         let Some(transcript) = &reading.transcript else { return String::new() };
         let found = &reading.follow_up;
-        [(Shown::Promised, &found.promised), (Shown::Asked, &found.asked)]
+        [(Shown::Promised, &found.promised), (Shown::Asked, &found.asked), (Shown::Offered, &found.offered)]
             .into_iter()
             .filter_map(|(kind, some)| to_lines(transcript, some, &format!("{}, {name}, {on}", kind.label(found.call))))
             .collect::<Vec<_>>()
@@ -157,7 +179,7 @@ pub fn row(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Conte
         return None;
     }
     let found = &reading.follow_up;
-    let options: Vec<(String, Shown, SharedString)> = [Shown::Everything, Shown::Promised, Shown::Asked]
+    let options: Vec<(String, Shown, SharedString)> = [Shown::Everything, Shown::Promised, Shown::Asked, Shown::Offered]
         .into_iter()
         .filter_map(|shown| {
             let label = shown.label(found.call);

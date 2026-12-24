@@ -5,7 +5,7 @@ use crate::{
         Control, Look, blocked, button, choices, dial, duration, icon, lamp, led_row, menu, note, on_rack, panel, tip,
         title,
     },
-    followup_view,
+    calls_view, followup_view,
     page::{self, Width, filled},
     said_view, theme, transcript_view, when,
 };
@@ -18,6 +18,7 @@ use xdm100_core::{
     marks,
     mixer::{Mix, Tracks},
     recording::{ExportFormat, ExportPreset, RecordingEntry},
+    words::{Said, Who},
 };
 
 /// Which recordings the list shows.
@@ -45,7 +46,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         return page::columns().child(library_column(app, window, cx)).child(
             page::column("library-main", None)
                 .child(wave.flex_none())
-                .child(page::beside(text, if crate::header::huge(window) { 520. } else { 396. }, side)),
+                .child(page::beside(text, followup_view::beside_width(window), side)),
         );
     }
     let compact = width == Width::Small || (width == Width::Middle && !page::tall(window));
@@ -210,7 +211,7 @@ fn now(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         )
         .child(filled(div()).min_h(px(150.)).max_h(px(420.)).p_3().rounded_md().bg(theme::well()).child(
             // Against full scale, so that a quiet voice looks quiet.
-            waveform_to(1.0, levels, None, theme::compressor(), vec![], vec![]),
+            waveform_to(1.0, levels, None, theme::compressor(), vec![], vec![], vec![]),
         ))
         .child(
             div()
@@ -270,15 +271,40 @@ fn describe_loudness(entry: &RecordingEntry) -> Option<String> {
     })
 }
 
+fn loudest(peaks: &[f32]) -> f32 {
+    peaks.iter().copied().fold(0.0f32, f32::max).max(0.02)
+}
+
+/// Who speaks when in the open recording, in the colours of the call.
+fn voices(app: &MicApp, length: f64) -> Vec<([f32; 2], Hsla)> {
+    let Some(transcript) = &app.reading.transcript else { return vec![] };
+    let part = |said: &Said| {
+        let (from, to) = (said.words.first()?.start, said.words.last()?.end);
+        let colour = if said.who? == Who::You { calls_view::you() } else { calls_view::them() };
+        Some(([(from / length) as f32, (to / length) as f32], colour))
+    };
+    let mut parts: Vec<_> = transcript.said.iter().filter_map(part).collect();
+    parts.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+    parts
+}
+
 /// The shape of the sound. `played` is how far through it is, from 0 to 1.
 pub fn waveform(peaks: Vec<f32>, played: Option<f32>, colour: Hsla, markers: Vec<f32>, cuts: Vec<[f32; 2]>) -> impl IntoElement {
     // Drawn relative to its own loudest part, so a quiet recording is still visible.
-    let top = peaks.iter().copied().fold(0.0f32, f32::max).max(0.02);
-    waveform_to(top, peaks, played, colour, markers, cuts)
+    let top = loudest(&peaks);
+    waveform_to(top, peaks, played, colour, markers, cuts, vec![])
 }
 
-/// The same, with `top` as the peak that fills the height.
-fn waveform_to(top: f32, peaks: Vec<f32>, played: Option<f32>, colour: Hsla, markers: Vec<f32>, cuts: Vec<[f32; 2]>) -> impl IntoElement {
+/// The same, with `top` as the peak that fills the height, and parts in a colour of their own, in order.
+fn waveform_to(
+    top: f32,
+    peaks: Vec<f32>,
+    played: Option<f32>,
+    colour: Hsla,
+    markers: Vec<f32>,
+    cuts: Vec<[f32; 2]>,
+    parts: Vec<([f32; 2], Hsla)>,
+) -> impl IntoElement {
     canvas(|_, _, _| (), move |area, (), window, _| {
         let count = (f32::from(area.size.width) / 4.0) as usize;
         if count == 0 {
@@ -296,6 +322,9 @@ fn waveform_to(top: f32, peaks: Vec<f32>, played: Option<f32>, colour: Hsla, mar
                 size(px(2.6), height),
             );
             let at = (i as f32 + 0.5) / count as f32;
+            // Someone who falls in for a word shows, although the longer turn goes on around it.
+            let part = parts.partition_point(|([from, _], _)| *from <= at);
+            let colour = parts[..part].iter().rev().take(4).find(|([_, to], _)| at < *to).map_or(colour, |(_, own)| *own);
             let cut = cuts.iter().any(|[from, to]| (*from..*to).contains(&at));
             let colour = if cut { colour.opacity(0.16) } else if past || played.is_none() { colour } else { colour.opacity(0.42) };
             window.paint_quad(fill(bar, colour).corner_radii(px(1.3)));
@@ -475,7 +504,7 @@ pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, cx: &mut Contex
                 .size_full()
                 .relative()
                 .child(canvas(move |bounds, _, _| seen.set(bounds), |_, (), _, _| {}).absolute().inset_0())
-                .child(waveform(entry.peaks.clone(), played, theme::compressor(), markers, cuts))
+                .child(waveform_to(loudest(&entry.peaks), entry.peaks.clone(), played, theme::compressor(), markers, cuts, voices(app, length)))
                 .when(played.is_none(), |s| s.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(theme::text())))
                 .into_any_element()
         });

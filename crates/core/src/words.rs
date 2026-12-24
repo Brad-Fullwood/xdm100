@@ -122,6 +122,8 @@ pub struct WordsState {
     pub failed: Option<(PathBuf, String)>,
     /// What the user should know about the last dictation.
     pub notice: Option<String>,
+    /// The desktop refused to let the last dictation be typed, so its words went to the clipboard.
+    pub no_typing: bool,
 }
 
 impl WordsState {
