@@ -6,12 +6,13 @@ use crate::{
         Look, button, duration, icon, menu, note, on_rack, tip, title, toggle,
     },
     followup_view::{self, Shown},
+    header,
     page::{Width, filled},
     theme,
 };
 use gpui::{
     ClipboardItem, Context, Div, FontWeight, HighlightStyle, Hsla, ListAlignment, ListOffset,
-    ListState, MouseButton, MouseMoveEvent, Pixels, Point, SharedString, StrikethroughStyle,
+    ListState, MouseButton, MouseMoveEvent, Pixels, Point, ScrollHandle, SharedString, StrikethroughStyle,
     StyledText, TextLayout, Window, div, list, prelude::*, px, relative,
 };
 use std::{
@@ -92,6 +93,8 @@ pub struct Reading {
     pub transcript: Option<Transcript>,
     pub follow_up: FollowUp,
     pub shown: Shown,
+    /// Where the lists beside the text are scrolled to.
+    pub(crate) back: ScrollHandle,
     rows: Vec<Row>,
     /// How high the whole text would be, about.
     height: f32,
@@ -102,7 +105,7 @@ pub struct Reading {
     pub search: String,
     hits: Vec<(usize, Range<usize>)>,
     hit: usize,
-    chosen: Option<(Place, Place)>,
+    pub(crate) chosen: Option<(Place, Place)>,
     /// The word under a pressed mouse button.
     pressed: Option<Place>,
     undo: Vec<Vec<[f64; 2]>>,
@@ -139,6 +142,7 @@ impl Reading {
             transcript: None,
             follow_up: FollowUp::default(),
             shown: Shown::Everything,
+            back: ScrollHandle::new(),
             rows: vec![],
             height: 0.,
             place: ListOffset::default(),
@@ -675,11 +679,11 @@ fn pane(
         .bg(theme::well())
         .relative()
         .child(div().absolute().inset(px(12.)).child(
-            list(reading.list.clone(), cx.processor(|app, i, _, cx| row(app, i, cx).into_any_element())).size_full(),
+            list(reading.list.clone(), cx.processor(|app, i, window, cx| row(app, i, window, cx).into_any_element())).size_full(),
         ));
     tools(app, transcript, length, cx)
         .into_iter()
-        .fold(div().flex().flex_col().gap_3().child(top).children(followup_view::row(app, entry, cx)).child(text), |s, row| s.child(row))
+        .fold(div().flex().flex_col().gap_3().child(top).children(followup_view::row(app, entry, window, cx)).child(text), |s, row| s.child(row))
         .children(reading.saved.as_ref().map(result_line))
 }
 
@@ -795,7 +799,7 @@ pub(crate) fn layered(marks: &[(Range<usize>, HighlightStyle)]) -> Vec<(Range<us
 }
 
 /// One paragraph: when, who, and the words.
-fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
+fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let reading = &app.reading;
     let (Some(row), Some(words)) = (reading.rows.get(index), reading.words_of(index)) else { return div() };
     let who = reading.transcript.as_ref().and_then(|t| t.said.get(row.from.said)?.who);
@@ -842,28 +846,43 @@ fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
     let marks: Vec<_> = quiet.into_iter().chain(crossed).chain(chosen).chain(hits).chain(now).collect();
     let text = StyledText::new(row.text.clone()).with_highlights(layered(&marks));
     let layout = text.layout().clone();
+    let yours = who == Some(Who::You);
     let who = who.map(|who| match who {
         Who::You => ("You", theme::amber()),
         Who::Them => ("Them", theme::big_bottom()),
     });
-    div()
-        .flex()
-        .w_full()
-        .gap_3()
-        .pb_3()
-        .child(div().flex_none().w(px(58.)).text_size(px(13.)).text_color(theme::dim()).child(clock(words.first().map_or(0., |w| w.start))))
-        .children(who.map(|(name, colour)| {
-            div().flex_none().w(px(44.)).font_weight(FontWeight::SEMIBOLD).text_color(colour).child(name)
-        }))
-        .child(
+    let at = clock(words.first().map_or(0., |w| w.start));
+    // A large monitor is too wide for one column of text, so a call stands there as a chat does: you on the right.
+    let huge = header::huge(window);
+    let chat = huge && who.is_some();
+    // In the middle, and no wider than the eye goes from one side to the other.
+    let mut line = div().flex().w_full().pb_3().when(chat, |s| s.max_w(px(1400.)));
+    let mut said = div();
+    if let Some((name, colour)) = who.filter(|_| chat) {
+        line = line.when(yours, Styled::justify_end);
+        said = said.max_w(relative(0.64)).px_4().py_2().rounded_lg().bg(theme::mix(theme::well(), colour, 0.13)).child(
             div()
+                .flex()
+                .gap_2()
+                .text_size(px(14.))
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(colour).child(name))
+                .child(div().text_color(theme::dim()).child(at)),
+        );
+    } else {
+        line = line
+            .gap_3()
+            .child(div().flex_none().w(px(58.)).text_size(px(13.)).text_color(theme::dim()).child(at))
+            .children(who.map(|(name, colour)| {
+                div().flex_none().w(px(44.)).font_weight(FontWeight::SEMIBOLD).text_color(colour).child(name)
+            }));
+        said = said.flex_1().min_w_0().max_w(px(if huge { 1200. } else { 860. }));
+    }
+    let line = line.child(
+            said
                 .id(("said", index))
                 .debug_selector(move || format!("said-{index}"))
-                .flex_1()
-                .min_w_0()
-                .max_w(px(860.))
-                .text_size(px(16.))
-                .line_height(px(24.))
+                .text_size(px(if huge { 18. } else { 16. }))
+                .line_height(px(if huge { 27. } else { 24. }))
                 .map(|s| if whole { s.cursor_text() } else { s.cursor_pointer() })
                 .on_mouse_down(MouseButton::Left, {
                     let layout = layout.clone();
@@ -895,7 +914,8 @@ fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
                     }
                 }))
                 .child(text),
-        )
+    );
+    if chat { div().flex().w_full().justify_center().child(line) } else { line }
 }
 
 impl MicApp {

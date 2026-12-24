@@ -5,6 +5,7 @@ use crate::{
         Control, Look, blocked, button, choices, dial, duration, icon, lamp, led_row, menu, note, on_rack, panel, tip,
         title,
     },
+    followup_view,
     page::{self, Width, filled},
     said_view, theme, transcript_view, when,
 };
@@ -31,9 +32,27 @@ pub enum Kind {
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let width = Width::of(window);
     let entry = app.recording();
+    let making = app.state.recorder.recording && !(app.beside_take && entry.is_some());
+    if let Some(entry) = entry.filter(|_| page::grand(window) && !making && !app.reading.is_bare()) {
+        // The wave over the whole width, and under it the text with what belongs to it.
+        let wave = panel().gap_4().child(head(app, Some(entry), window, cx)).child(listen(app, entry, 170., cx));
+        let text = panel().child(
+            transcript_view::render(app, entry, window, cx).pt_0().border_0().id("what-was-said").anchor_scroll(Some(app.finding.text.clone())),
+        );
+        let share = (!app.state.recorder.recording || app.beside_take).then(|| share(app, entry, false, cx).flex_none());
+        let after = followup_view::card(app, entry, window, cx);
+        let about = about(entry, cx);
+        let about = if after.is_some() { about.flex_none() } else { filled(about) };
+        let side = share.into_iter().chain([about]).chain(after);
+        return page::columns().child(library_column(app, window, cx)).child(
+            page::column("library-main", None)
+                .child(wave.flex_none())
+                .child(page::beside(text, if crate::header::huge(window) { 460. } else { 360. }, side)),
+        );
+    }
     let main = match entry {
         // A recording that was opened meanwhile is shown: the card beside it still counts and stops the new one.
-        _ if app.state.recorder.recording && !(app.beside_take && entry.is_some()) => now(app, window, cx),
+        _ if making => now(app, window, cx),
         Some(entry) => panel()
             .gap_4()
             .child(head(app, Some(entry), window, cx))
@@ -621,6 +640,8 @@ fn share(app: &MicApp, entry: &RecordingEntry, strip: bool, cx: &mut Context<Mic
         } else {
             button("export", Some("upload"), "Save a copy", Look::Lit(theme::compressor()), cx, |app, _, cx| app.export(cx))
                 .min_h(px(38.))
+                // As wide as the menus over it.
+                .when(!strip, |s| s.max_w(px(320.)))
                 .into_any_element()
         })
         .children(app.export_result.as_ref().map(transcript_view::result_line))

@@ -188,3 +188,60 @@ fn a_short_promise_shows_copies_and_plays_what_it_answers(cx: &mut TestAppContex
     cx.run_until_parked();
     assert_eq!(app.read_with(cx, |app, _| app.reading.place_in_hits().1), 1);
 }
+
+#[gpui::test]
+fn a_large_monitor_lists_both_kinds_beside_the_text(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open_with(cx, call());
+    assert!(!on_screen(cx, "back-promised-0"));
+    for width in [2196., 3052.] {
+        cx.simulate_resize(size(px(width), px(1648.)));
+        cx.run_until_parked();
+        assert!(on_screen(cx, "back-promised-0") && on_screen(cx, "back-asked-1"), "at {width}");
+        assert!(on_screen(cx, "said-2") && !on_screen(cx, "said-promised"), "one place for the same list");
+    }
+    click(cx, "back-copy");
+    let lines = copied(cx);
+    assert!(lines[0].starts_with("You said you would, one, "), "{lines:?}");
+    assert_eq!(lines[1], "0:12 I will ring the baker today.");
+    assert!(lines[3].starts_with("They asked, one, "), "{lines:?}");
+    assert_eq!(lines[4..], ["0:01 Who tells the baker?", "0:20 Can you bring the cake?"]);
+    // The words are chosen in the text, and heard.
+    click(cx, "back-promised-0");
+    assert_eq!(requests(&sent), [Request::PlayRecording(Some("/recordings/one/mix.wav".into()))]);
+    app.read_with(cx, |app, _| assert_eq!(app.reading.chosen, Some(((1, 4), (1, 9)))));
+    // A list that was chosen in a smaller window can be left again.
+    cx.simulate_resize(size(px(1280.), px(3600.)));
+    click(cx, "said-asked");
+    cx.simulate_resize(size(px(3052.), px(1648.)));
+    click(cx, "said-all");
+    assert!(on_screen(cx, "back-asked-0") && !on_screen(cx, "said-all"));
+}
+
+#[gpui::test]
+fn words_are_chosen_in_the_chat_of_a_large_monitor(cx: &mut TestAppContext) {
+    let (app, _, cx) = open_with(cx, call());
+    cx.simulate_resize(size(px(3052.), px(1648.)));
+    cx.run_until_parked();
+    let (them, you) = (cx.debug_bounds("said-0").unwrap(), cx.debug_bounds("said-1").unwrap());
+    assert!(them.left() < you.left() && them.right() < you.right(), "you stand on the right");
+    let last = point(you.right() - px(20.), you.bottom() - px(20.));
+    cx.simulate_click(last, Modifiers::default());
+    app.read_with(cx, |app, _| assert_eq!(app.reading.chosen, Some(((1, 9), (1, 9)))));
+}
+
+#[gpui::test]
+fn the_calls_stand_side_by_side_in_a_tall_window(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Calls);
+    tell(&app, cx, Event::Call(Some(Call { app: "Teams".into(), secs: 60.0, ..Call::default() })));
+    let past = |started_unix| PastCall { app: "Teams".into(), started_unix, secs: 600.0, ..PastCall::default() };
+    tell(&app, cx, Event::PastCalls(vec![past(9), past(5)]));
+    for (width, height, there) in [(3052., 1648., true), (2196., 1648., true), (1518., 1648., true), (1896., 1000., false), (760., 1500., false)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        assert_eq!(on_screen(cx, "call-column-1"), there, "at {width} by {height}");
+        assert!(on_screen(cx, "call-music"), "at {width} by {height}");
+    }
+    cx.simulate_resize(size(px(3052.), px(1648.)));
+    click(cx, "call-column-1");
+    app.read_with(cx, |app, _| assert_eq!(app.selected_call, Some(5)));
+}

@@ -30,6 +30,11 @@ pub fn tall(window: &Window) -> bool {
     f32::from(window.viewport_size().height) > 1300.0
 }
 
+/// Tall, and wide enough for columns under each other as well as beside each other.
+pub fn grand(window: &Window) -> bool {
+    tall(window) && Width::of(window) == Width::Large
+}
+
 /// How much a page was too high for its window the last time it was drawn, so that its faders and pictures give that
 /// height up. The words on a page wrap, which only the layout knows: no sum made before it can be right.
 #[derive(Default)]
@@ -78,6 +83,13 @@ pub fn column(id: &'static str, width: Option<f32>) -> Stateful<Div> {
         Some(width) => s.flex_none().w(px(width)),
         None => s.flex_1().min_w_0(),
     })
+}
+
+/// The lower part of a page that is `grand`: what it is about, with a narrow column beside it.
+pub fn beside(main: Div, width: f32, side: impl IntoIterator<Item = Div>) -> Div {
+    filled(div().flex().gap(px(16.)))
+        .child(main.flex_1().min_w_0())
+        .child(div().flex().flex_col().flex_none().w(px(width)).gap(px(16.)).children(side))
 }
 
 /// As high as the room that is left, and never less than it needs. `flex_1` starts from nothing, which a column that

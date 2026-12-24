@@ -26,6 +26,11 @@ pub fn short_day(unix: u64) -> String {
     local(unix).strftime("%a %-d").to_string()
 }
 
+/// The same in two lines, for a place too narrow for one.
+pub fn day_in_two(unix: u64) -> [String; 2] {
+    [local(unix).strftime("%a").to_string(), local(unix).strftime("%-d").to_string()]
+}
+
 /// "Today", "Yesterday" or "21 Dec", with the year when it is another one.
 pub fn short_date(unix: u64) -> String {
     let (at, now) = (local(unix), Zoned::now());

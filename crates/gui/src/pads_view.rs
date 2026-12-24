@@ -157,7 +157,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let shown = app.pads.get(&app.selected_pad).map(|p| Kind::of(&p.action) as u8);
     let less = app.pads_fit.less((shown, app.confirm.is_some()), window);
     let tall = page::tall(window);
-    let big = tall && width == Width::Large;
+    let big = page::grand(window);
     let banks_below = big && (0..BANKS).any(|bank| bank != app.bank && used(app, bank));
     let room = f32::from(window.viewport_size().height) - AROUND - less - if banks_below { OTHERS } else { 0. };
     // A sound is easy to cut in a picture of this height. The pads get the rest, in two rows.

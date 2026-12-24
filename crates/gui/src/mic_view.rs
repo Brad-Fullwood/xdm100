@@ -205,7 +205,7 @@ fn level_story(app: &MicApp) -> Div {
 
 /// A blocked button on a painted plate, where grey words are hard to read.
 fn on_paint(button: gpui::Stateful<Div>) -> gpui::Stateful<Div> {
-    button.text_color(theme::ink().opacity(0.62)).border_color(theme::ink().opacity(0.35))
+    button.bg(theme::ink()).text_color(theme::cream()).border_color(theme::ink())
 }
 
 /// What the level of the last words in a mic check was like, and what to do about it.
@@ -306,6 +306,9 @@ pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context
     // boxes only.
     // A large monitor has the height for them to be high, with large dials.
     let lines = !small && (!below || huge) && !low;
+    let high = f32::from(window.viewport_size().height);
+    // Three over three with a picture each. Lower than this the pictures are too flat to say anything.
+    let pictures = huge || (lines && wide && high >= 980.0);
     // A laptop between the two has room for neither: two columns, with the words beside the dials.
     let compact = low && !wide && !small;
     let large = if crate::header::huge(window) { 96. } else { 72. };
@@ -322,9 +325,12 @@ pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context
             Pedal::Disguise => (Shape::Strip, 6),
             _ => (Shape::Box(62.), 2),
         };
-        let line = lines && huge;
-        let picture = f32::from(window.viewport_size().height) > 1560.0;
-        pedal_box(&app.mixer.voice, if line { Shape::Tall { picture } } else { shape }, pedal, cx).min_w_0().col_span(columns)
+        let shape = match shape {
+            Shape::Line if huge => Shape::Tall { picture: high > 1560.0, dial: 88. },
+            Shape::Line if pictures => Shape::Tall { picture: true, dial: 60. },
+            _ => shape,
+        };
+        pedal_box(&app.mixer.voice, shape, pedal, cx).min_w_0().col_span(columns)
     });
     let there = app.state.mic.is_some() && !app.muted() && app.state.check.is_none();
     let head = div()
@@ -359,17 +365,17 @@ pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context
         .map(|s| {
             let grid = div().grid().gap(gap).grid_cols(match (lines, wide) {
                 _ if compact => 2,
-                _ if huge => 3,
+                _ if pictures => 3,
                 (true, true) => 2,
                 (true, false) => 1,
                 (false, true) => 12,
                 _ => 6,
             });
-            if lines && wide && !huge {
+            if lines && wide && !pictures {
                 let live = div().flex().flex_col().flex_1().min_h(px(220.)).child(crate::editors::voice(app).flex_1());
                 s.child(grid.flex_none().children(boxes)).child(live)
             } else {
-                s.child(grid.map(|s| if lines && !huge { s.flex_none() } else { s.flex_1() }).children(boxes))
+                s.child(grid.map(|s| if lines && !pictures { s.flex_none() } else { s.flex_1().min_h_0() }).children(boxes))
             }
         })
         .when(huge, |s| s.child(scene_cards(app, cx)))
@@ -529,7 +535,7 @@ enum Shape {
     /// All in one row.
     Line,
     /// Large, with its dials under its words, and with height enough a picture of what it does.
-    Tall { picture: bool },
+    Tall { picture: bool, dial: f32 },
     /// Its name over its words and its dials, side by side.
     Compact,
 }
@@ -541,7 +547,7 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
         Shape::Box(size) => size,
         Shape::Strip | Shape::Line => 40.,
         Shape::Compact => 36.,
-        Shape::Tall { .. } => 88.,
+        Shape::Tall { dial, .. } => dial,
     };
     let on = pedal.is_on(voice);
     let colour = paint_of(pedal);
@@ -554,7 +560,11 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
     for &param in pedal.params() {
         let control = if of_pad { Control::PadVoice(param) } else { Control::Voice(param) };
         // The five of the echo stand as close as their names allow.
-        let wide = if shape == Shape::Compact && pedal == Pedal::Echo { 46. } else { DIAL_WIDTH };
+        let wide = match shape {
+            Shape::Compact if pedal == Pedal::Echo => 46.,
+            Shape::Tall { dial: 60., .. } => 60.,
+            _ => DIAL_WIDTH,
+        };
         dials = dials.child(dial_in(wide, control, param.get(voice), size, on_plate().lit(on), cx));
     }
     let mut kind = match pedal {
@@ -609,19 +619,20 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
     });
     let colour = theme::mix(colour, theme::cream(), 0.22);
     let plate = plate(if on { colour } else { theme::faded(colour) });
-    if let Shape::Tall { picture } = shape {
+    if let Shape::Tall { picture, dial } = shape {
+        let slim = dial < 88.;
         let bare = pedal.params().is_empty();
         return plate
-            .px(px(22.))
-            .py(px(16.))
-            .gap(px(10.))
-            .min_h(px(if bare { 120. } else { 236. }))
+            .px(px(if slim { 16. } else { 22. }))
+            .py(px(if slim { 10. } else { 16. }))
+            .gap(px(if slim { 5. } else { 10. }))
+            .min_h(px(if bare { 120. } else if slim { 200. } else { 236. }))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_4()
-                    .child(title(pedal.label(), 26.).flex_1().min_w_0())
+                    .child(title(pedal.label(), if slim { 22. } else { 26. }).flex_1().min_w_0())
                     .children(kind)
                     .child(switch),
             )
@@ -635,9 +646,9 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
                 let seen = crate::effect_view::picture(voice, pedal, colour, on);
                 if few {
                     // One or two dials under the picture would leave the rest of their row empty.
-                    s.child(div().flex().flex_1().min_h_0().gap(px(22.)).child(seen.min_w_0()).children(dials))
+                    s.child(div().flex().flex_1().min_h_0().gap(px(if slim { 10. } else { 22. })).child(seen.min_w_0()).children(dials.map(|d| if slim { d.gap(px(6.)) } else { d })))
                 } else {
-                    s.child(seen).children(dials.map(|d| d.justify_start().gap(px(30.)).pt(px(8.))))
+                    s.child(seen).children(dials.map(|d| if slim { d.justify_between().gap_0() } else { d.justify_start().gap(px(30.)).pt(px(8.)) }))
                 }
             });
     }

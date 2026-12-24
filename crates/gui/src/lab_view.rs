@@ -40,7 +40,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let study = app.lab.study.as_deref().filter(|s| s.error.is_none() && !app.lab.live);
     let records = app.state.recorder.recording;
     let width = Width::of(window);
-    let beside = width == Width::Large && page::tall(window);
+    let beside = page::grand(window);
     let under = study.map(|study| {
         let (sounds, readings) = (sounds(app, beside, cx), readings(app, study, beside && crate::header::huge(window), cx));
         if beside {

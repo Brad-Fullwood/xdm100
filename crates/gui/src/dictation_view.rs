@@ -34,7 +34,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let empty = words.last_words.trim().is_empty() && words.dictation == Dictation::Off && words.earlier.is_empty();
     match Width::of(window) {
         Width::Small => page::stack()
-            .child(dictate(app, Width::Small, cx))
+            .child(dictate(app, Width::Small, false, cx))
             .child(sheet(app, empty, false, window, cx))
             .child(vocabulary(app, false, window, cx))
             .child(commands(false))
@@ -45,15 +45,22 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             let paper = page::filled(sheet(app, empty, true, window, cx));
             let names = vocabulary(app, shown, window, cx).flex_none();
             let (commands, shortcut) = (commands(shown).flex_none(), shortcut(app, cx).flex_none());
-            // Lines as long as a large monitor are hard to read, so the paper stands between two columns there.
+            // One column that the live voice fills, and the paper as high as the monitor.
+            if page::grand(window) {
+                let start = page::filled(dictate(app, Width::Middle, true, cx));
+                return page::columns()
+                    .child(page::column("dictate-start", Some(if header::huge(window) { 600. } else { 520. })).child(start).child(names).child(commands).child(shortcut))
+                    .child(page::column("dictate-main", None).child(paper));
+            }
+            // Lines as long as a wide monitor are hard to read, so the paper stands between two columns there.
             if header::huge(window) {
                 return page::columns()
-                    .child(page::column("dictate-start", Some(560.)).child(dictate(app, Width::Middle, cx).flex_none()).child(shortcut))
+                    .child(page::column("dictate-start", Some(560.)).child(dictate(app, Width::Middle, false, cx).flex_none()).child(shortcut))
                     .child(page::column("dictate-main", None).child(paper))
                     .child(page::column("dictate-settings", Some(440.)).child(names).child(commands));
             }
             page::columns()
-                .child(page::column("dictate-main", None).child(dictate(app, width, cx).flex_none()).child(paper))
+                .child(page::column("dictate-main", None).child(dictate(app, width, false, cx).flex_none()).child(paper))
                 .child(
                     page::column("dictate-settings", Some(if width == Width::Large { 440. } else { 360. })).child(names).child(shortcut).child(commands),
                 )
@@ -150,8 +157,8 @@ fn what_for() -> Div {
         .child(reason("globe", "25 languages", "English and most other European languages. It hears by itself which one you speak."))
 }
 
-/// Start and stop, what it hears, and where the words go.
-fn dictate(app: &MicApp, width: Width, cx: &mut Context<MicApp>) -> Div {
+/// Start and stop, what it hears, and where the words go. `grows` when the live voice takes the height that is left.
+fn dictate(app: &MicApp, width: Width, grows: bool, cx: &mut Context<MicApp>) -> Div {
     let small = width == Width::Small;
     let words = &app.state.words;
     let on = matches!(words.dictation, Dictation::Starting | Dictation::Listening);
@@ -249,7 +256,8 @@ fn dictate(app: &MicApp, width: Width, cx: &mut Context<MicApp>) -> Div {
             .flex_col()
             .gap_3()
             .child(top.child(state.flex_1().min_w(px(240.))).child(goes))
-            .child(live(app, on, if small { 56. } else { 84. }))
+            .child(live(app, on, if small { 56. } else { 84. }).when(grows, page::filled))
+            .when(grows, page::filled)
     };
     panel()
         .gap_4()
@@ -287,7 +295,14 @@ fn live(app: &MicApp, on: bool, height: f32) -> Div {
                 }))
                 .child(div().text_size(px(13.)).text_color(theme::dim()).child("Now")),
         )
-        .child(div().flex_none().h(px(height)).rounded_md().overflow_hidden().bg(theme::well()).child(picture.size_full()))
+        .child(
+            page::filled(div().relative())
+                .min_h(px(height))
+                .rounded_md()
+                .overflow_hidden()
+                .bg(theme::well())
+                .child(picture.absolute().inset_0().size_full()),
+        )
 }
 
 fn soft() -> gpui::Hsla {
@@ -469,6 +484,7 @@ fn passage(app: &MicApp, i: Option<usize>, said: &Passage, size: f32, roomy: boo
     let tools = div()
         .flex()
         .flex_none()
+        .items_start()
         .gap(px(6.))
         .when(count > 0, |s| {
             s.child(button(copy, Some(if copied { "check" } else { "copy" }), if copied { "Copied" } else { "Copy" }, Look::Ink, cx, move |app, _, cx| {

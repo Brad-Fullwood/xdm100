@@ -1,15 +1,16 @@
-//! The choice above a transcript: everything, or only the sentences to come back to after the call.
+//! The sentences to come back to after a call: a choice above the transcript, or a list beside it on a large monitor.
 use crate::{
     app::MicApp,
-    controls::{Look, choices_by_id},
-    theme,
+    controls::{Look, choices_by_id, panel, title},
+    header, page, theme,
     transcript_view::copy_button,
     when,
 };
-use gpui::{Context, Div, SharedString, div, prelude::*};
+use gpui::{Context, Div, FontWeight, Role, SharedString, Window, div, linear_color_stop, linear_gradient, prelude::*, px};
 use xdm100_core::{
-    followup::{FollowUp, Sentence, to_lines},
+    followup::{FollowUp, Sentence, answered, to_lines},
     recording::RecordingEntry,
+    transcript::clock,
 };
 
 /// What of the transcript is on screen.
@@ -51,9 +52,110 @@ impl Shown {
     }
 }
 
-/// Nothing when the transcript has neither a promise nor a question.
-pub fn row(app: &MicApp, entry: &RecordingEntry, cx: &mut Context<MicApp>) -> Option<Div> {
+/// Both lists at once, beside the whole text. Nothing when the transcript has neither a promise nor a question, or when
+/// the window has no room for it.
+pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Context<MicApp>) -> Option<Div> {
+    let (reading, large) = (&app.reading, header::huge(window));
+    let transcript = reading.transcript.as_ref().filter(|_| page::grand(window))?;
+    let found = &reading.follow_up;
+    let kinds = [(Shown::Promised, &found.promised, "back-promised"), (Shown::Asked, &found.asked, "back-asked")];
+    let mut lists = div().flex().flex_col().gap_1();
+    for (kind, sentences, id) in kinds.into_iter().filter(|(_, sentences, _)| !sentences.is_empty()) {
+        let colour = if kind == Shown::Promised { theme::amber() } else { theme::big_bottom() };
+        let mut lines = vec![];
+        for (i, sentence) in sentences.iter().enumerate() {
+            let to = answered(transcript, sentence);
+            let Some(start) = to.as_ref().unwrap_or(sentence).of(transcript).first().map(|w| w.start) else { continue };
+            // A sentence that copies leave out whole is not something to come back to.
+            let text = sentence.kept(transcript);
+            if text.is_empty() {
+                continue;
+            }
+            let part = sentence.of(transcript);
+            let part = part.first().zip(part.last()).map(|(first, last)| [first.start, last.end]);
+            lines.push(
+                div()
+                    .id((id, i))
+                    .debug_selector(move || format!("{id}-{i}"))
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .flex()
+                    .flex_none()
+                    .gap_3()
+                    .px_2()
+                    .py(px(5.))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::raised()))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .focus_visible(|s| s.border_color(theme::text()))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if let Some(part) = part {
+                            app.reading.go_to(part);
+                        }
+                        // From what a short promise answers, so that it can be understood.
+                        app.play_from(start);
+                        cx.notify();
+                    }))
+                    .child(div().flex_none().w(px(36.)).text_size(px(13.)).text_color(theme::dim()).child(clock(start)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(if large { 16. } else { 15. }))
+                            .child(text)
+                            .children(to.map(|to| {
+                                div().text_size(px(13.5)).text_color(theme::dim()).child(format!("to: {}", to.kept(transcript)))
+                            })),
+                    ),
+            );
+        }
+        if !lines.is_empty() {
+            let head = title(format!("{} ({})", kind.label(found.call), lines.len()), 19.);
+            lists = lists.child(head.text_color(colour).pt_2()).children(lines);
+        }
+    }
+    if found.promised.is_empty() && found.asked.is_empty() {
+        return None;
+    }
+    let (name, on) = (entry.name.clone(), when::date(entry.created_unix));
+    let copy = copy_button(app, "back-copy", "Copy", Look::Quiet, cx, move |app| {
+        let reading = &app.reading;
+        let Some(transcript) = &reading.transcript else { return String::new() };
+        let found = &reading.follow_up;
+        [(Shown::Promised, &found.promised), (Shown::Asked, &found.asked)]
+            .into_iter()
+            .filter_map(|(kind, some)| to_lines(transcript, some, &format!("{}, {name}, {on}", kind.label(found.call))))
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let head = div().flex().flex_none().items_center().justify_between().child(title("To come back to", 22.)).child(copy);
+    // The list scrolls inside the height that the column has left. It fades out where more of it follows.
+    let scroll = &reading.back;
+    let more = scroll.max_offset().y + scroll.offset().y > px(4.);
+    let fade = linear_gradient(180., linear_color_stop(theme::panel().opacity(0.), 0.), linear_color_stop(theme::panel(), 1.));
+    let area = page::filled(div().relative())
+        .min_h(px(200.))
+        .child(
+            div()
+                .id("back-list")
+                .absolute()
+                .inset_0()
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .child(lists.font_weight(FontWeight::NORMAL)),
+        )
+        .when(more, |s| s.child(div().absolute().left_0().right_0().bottom_0().h(px(56.)).bg(fade)));
+    Some(page::filled(panel().child(head).child(area)))
+}
+
+/// Nothing when the transcript has neither a promise nor a question, or when `card` shows them.
+pub fn row(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Context<MicApp>) -> Option<Div> {
     let reading = &app.reading;
+    if page::grand(window) && reading.shown == Shown::Everything {
+        return None;
+    }
     let found = &reading.follow_up;
     let options: Vec<(String, Shown, SharedString)> = [Shown::Everything, Shown::Promised, Shown::Asked]
         .into_iter()

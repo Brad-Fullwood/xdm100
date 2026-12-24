@@ -86,7 +86,7 @@ pub(crate) fn not_on_call_mix(app: &MicApp) -> Option<String> {
 pub(crate) fn give_call_mix(app: &MicApp, id: &'static str, named: bool, cx: &mut Context<MicApp>) -> Option<Stateful<Div>> {
     not_on_call_mix(app)?;
     let (name, ids) = alone(app).into_iter().next()?;
-    let press = button(id, Some("phone"), if named { format!("Switch {name} to the Call mix") } else { format!("Switch {name} to it") }, Look::Lit(theme::amber()), cx, move |app, _, cx| {
+    let press = button(id, Some("phone"), if named { format!("Switch {name} to the Call mix") } else { format!("Use in {name}") }, Look::Lit(theme::amber()), cx, move |app, _, cx| {
         for id in &ids {
             if let Some(l) = app.state.listeners.iter_mut().find(|l| l.id == *id) {
                 l.hears = Hears::Mix(Mix::Chat);

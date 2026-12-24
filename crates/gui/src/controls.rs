@@ -870,8 +870,11 @@ pub fn blocked(id: &'static str, label: &'static str, why: impl Into<SharedStrin
         .rounded_md()
         .border_1()
         .border_color(theme::line())
-        .text_color(theme::dim())
+        .bg(theme::raised())
+        .text_color(theme::text())
         .text_size(px(14.))
+        // Everything that waits looks like itself at half strength.
+        .opacity(0.5)
         .cursor(CursorStyle::OperationNotAllowed)
         .tooltip(tip(why))
         .child(label)

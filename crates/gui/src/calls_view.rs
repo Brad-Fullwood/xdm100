@@ -7,7 +7,7 @@ use crate::{
         Look, button, choices, decibels, duration, icon, lamp, led_row, menu, note, on_rack, panel, plate, tip, title,
         toggle,
     },
-    editors, other_mic_view,
+    editors, followup_view, header, other_mic_view,
     page::{self, Width, filled},
     recordings_view, sound_view, theme, transcript_view, when,
 };
@@ -22,6 +22,7 @@ use std::{
 use xdm100_core::{
     calls::{Call, PastCall, Talk},
     ipc::Request,
+    recording::RecordingEntry,
     settings,
 };
 
@@ -111,23 +112,37 @@ impl MicApp {
 
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let width = Width::of(window);
-    let tall = sound_view::voice_below(window);
-    let main = match shown(app) {
-        Shown::Live(call) if tall => page::stack()
-            .gap(px(16.))
-            .child(live(app, call, width == Width::Small, cx).flex_none().h(px(660.)))
-            .child(filled(editors::voice(app)).min_h(px(320.))),
-        Shown::Live(call) => page::stack().child(filled(live(app, call, width == Width::Small, cx))),
+    let (tall, grand) = (sound_view::voice_below(window), page::grand(window));
+    // What the call is, and what stands under it. A large monitor has the settings beside the second.
+    let (call, below) = match shown(app) {
+        Shown::Live(call) if tall => (
+            live(app, call, width == Width::Small, cx).flex_none().h(px(660.)),
+            Some(filled(editors::voice(app)).min_h(px(320.))),
+        ),
+        Shown::Live(call) => (filled(live(app, call, width == Width::Small, cx)), None),
         Shown::Past(call) => opened(app, call, width, window, cx),
-        Shown::Nothing => page::stack().child(filled(idle(app))),
+        Shown::Nothing => (filled(idle(app)), None),
     };
-    let list = history(app, width == Width::Small, cx);
+    let list = history(app, width == Width::Small, page::tall(window), cx);
     let line = div().flex_none().bg(theme::line());
     let (options, programs) = (options(app, cx), programs(app, window, cx));
     let setup = if width == Width::Middle {
         panel().flex_row().gap_5().child(options.flex_1().min_w_0()).child(line.w(px(1.))).child(programs.flex_1().min_w_0())
     } else {
         panel().gap_5().child(options).child(line.h(px(1.))).child(programs)
+    };
+    let main = match below {
+        Some(below) if grand => {
+            let entry = app.recording().filter(|entry| shows_notes_of(app, entry));
+            let after = entry.and_then(|entry| followup_view::card(app, entry, window, cx));
+            let setup = if after.is_some() { setup.flex_none() } else { filled(setup) };
+            return page::columns().child(page::column("calls-list", Some(330.)).child(filled(list))).child(
+                page::column("calls-main", None)
+                    .child(call)
+                    .child(page::beside(below, if header::huge(window) { 440. } else { 360. }, after.into_iter().chain([setup]))),
+            );
+        }
+        below => page::stack().when(width != Width::Small, |s| s.gap(px(16.))).child(call).children(below),
     };
     match width {
         // The call going on now comes first, and past ones after their list.
@@ -140,6 +155,11 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .child(page::column("calls-main", None).child(filled(main)))
             .child(page::column("calls-setup", Some(350.)).child(filled(setup))),
     }
+}
+
+/// Whether the page has this recording open as the notes of the past call it shows.
+fn shows_notes_of(app: &MicApp, entry: &RecordingEntry) -> bool {
+    matches!(shown(app), Shown::Past(call) if call.recording.as_ref() == Some(&entry.dir))
 }
 
 /// Which programs start a call, in one sentence.
@@ -619,7 +639,7 @@ fn capital(name: &str) -> String {
 }
 
 /// The call going on now, then past ones by day.
-fn history(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
+fn history(app: &MicApp, small: bool, tall: bool, cx: &mut Context<MicApp>) -> Div {
     let open = match shown(app) {
         Shown::Past(call) => Some(call.started_unix),
         _ => None,
@@ -723,6 +743,8 @@ fn history(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
                 cx.notify();
             }))
     });
+    // Under a short list a tall window has the room to compare the calls. Without notes the page does that itself.
+    let compares = tall && !small && (2..=8).contains(&app.past_calls.len()) && (open.is_none() || app.recording().is_some_and(|entry| shows_notes_of(app, entry)));
     let few = if app.all_calls { usize::MAX } else { FEW[usize::from(small)] };
     let mut list = div().flex().flex_col().gap_1();
     let mut day = String::new();
@@ -745,6 +767,21 @@ fn history(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
                 app.all_calls = true;
                 cx.notify();
             })))
+        })
+        .when(compares, |s| {
+            s.child(div().flex_1()).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap_2()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(theme::line())
+                    .child(title("Side by side", 19.))
+                    .child(note("A higher column is a longer call.").text_size(px(13.5)))
+                    .child(div().flex().flex_col().h(px(260.)).child(call_columns(app, 6, false, open, cx))),
+            )
         })
 }
 
@@ -814,16 +851,34 @@ fn row(i: usize, call: &PastCall, open: bool, cx: &mut Context<MicApp>) -> State
 }
 
 /// How the last calls compare: a column for each, as high as the call was long, split by who talked.
-fn trend(app: &MicApp, open: u64, cx: &mut Context<MicApp>) -> Div {
+fn trend(app: &MicApp, open: Option<u64>, cx: &mut Context<MicApp>) -> Div {
     const MOST: usize = 24;
-    let calls = &app.past_calls[..app.past_calls.len().min(MOST)];
+    panel()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .child(title("Your last calls", 21.))
+                .child(note("A higher column is a longer call. Click one to open it.").text_size(px(13.5))),
+        )
+        .child(call_columns(app, MOST, true, open, cx))
+}
+
+/// The columns. With `scale` they stand over the whole width before lines that say how long a call was.
+fn call_columns(app: &MicApp, most: usize, scale: bool, open: Option<u64>, cx: &mut Context<MicApp>) -> Div {
+    // Under the columns: the day in two lines.
+    const FEET: f32 = 40.0;
+    let calls = &app.past_calls[..app.past_calls.len().min(most)];
     let longest = calls.iter().map(|c| c.secs).fold(60.0, f64::max);
-    let mut row = div().flex().flex_1().min_h_0().gap_2();
+    let mut row = div().absolute().inset_0().flex().map(|s| if scale { s.pl(px(64.)).gap_2() } else { s.gap(px(3.)) });
     for (i, call) in calls.iter().enumerate().rev() {
         let id = call.started_unix;
         let mine = call.talk.your_share();
         let part = |share: f64, colour: Hsla| div().w_full().h(relative(share as f32)).bg(colour);
         let share = mine.map_or(String::new(), |s| format!(". You did {:.0}% of the talking", s * 100.0));
+        let feet = if scale { [when::short_day(id), duration(call.secs)] } else { when::day_in_two(id) };
         row = row.child(
             div()
                 .id(("call-column", i))
@@ -834,22 +889,20 @@ fn trend(app: &MicApp, open: u64, cx: &mut Context<MicApp>) -> Div {
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .max_w(px(110.))
-                .gap_1()
-                .p_1()
                 .rounded_md()
                 .cursor_pointer()
-                .when(id == open, |s| s.bg(theme::raised()))
-                .hover(|s| s.bg(theme::raised()))
+                .when(Some(id) == open, |s| s.bg(if scale { theme::text().opacity(0.08) } else { theme::raised() }))
+                .hover(|s| s.bg(theme::text().opacity(0.08)))
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .focus_visible(|s| s.border_color(theme::text()))
                 .tooltip(tip(format!("{}, {}, {}{share}.", call.app, when::day(id), spoken(call.secs))))
                 .on_click(cx.listener(move |app, _, _, cx| app.choose_call(Some(id), cx)))
                 .child(
-                    div().flex_1().min_h_0().flex().flex_col().justify_end().child(
+                    div().flex_1().min_h_0().flex().flex_col().justify_end().items_center().px(px(4.)).child(
                         div()
                             .w_full()
+                            .max_w(px(120.))
                             .h(relative((call.secs / longest).max(0.03) as f32))
                             .rounded_sm()
                             .overflow_hidden()
@@ -861,30 +914,47 @@ fn trend(app: &MicApp, open: u64, cx: &mut Context<MicApp>) -> Div {
                 .child(
                     div()
                         .flex_none()
+                        .h(px(FEET))
+                        .pt_1()
                         .text_center()
                         .text_size(px(13.))
                         .line_height(px(16.))
-                        .text_color(if id == open { theme::text() } else { theme::dim() })
-                        .child(div().truncate().child(when::short_day(id)))
-                        .child(div().truncate().child(duration(call.secs))),
+                        .text_color(if Some(id) == open { theme::text() } else { theme::dim() })
+                        .children(feet.map(|words| div().truncate().child(words))),
                 ),
         );
     }
-    panel()
-        .child(
+    let lines = scale.then(|| {
+        div().absolute().top(px(1.)).bottom(px(FEET + 1.)).left_0().right_0().children(marks(longest).into_iter().map(|(at, name)| {
             div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .child(title("Your last calls", 21.))
-                .child(note("A higher column is a longer call. Click one to open it.").text_size(px(13.5))),
-        )
-        .child(row)
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(relative(at))
+                .h(px(0.))
+                .child(div().absolute().left(px(64.)).right_0().h(px(1.)).bg(theme::line()))
+                .child(div().absolute().left_0().top(px(-8.)).text_size(px(13.)).line_height(px(16.)).text_color(theme::dim()).child(name))
+        }))
+    });
+    div().relative().flex_1().min_h_0().children(lines).child(row)
 }
 
-/// The call picked from the list.
-fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut Context<MicApp>) -> Div {
+/// Where the lines of the scale stand, up to `longest`, and what they say.
+fn marks(longest: f64) -> Vec<(f32, String)> {
+    let steps = [15.0, 60.0, 300.0, 600.0, 900.0, 1800.0, 3600.0, 7200.0];
+    let step = steps.into_iter().find(|s| longest / s < 5.0).unwrap_or(14400.0);
+    let name = |secs: f64| match secs as u64 {
+        s if s < 60 => format!("{s} s"),
+        s if s % 3600 == 0 => format!("{} h", s / 3600),
+        s if s > 3600 => format!("{} h {}", s / 3600, s / 60 % 60),
+        s if s % 60 == 0 => format!("{} min", s / 60),
+        s => format!("{}:{:02}", s / 60, s % 60),
+    };
+    (1..).map(|i| f64::from(i) * step).take_while(|at| *at <= longest).map(|at| ((at / longest) as f32, name(at))).collect()
+}
+
+/// The call picked from the list, and its notes or the calls around it.
+fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut Context<MicApp>) -> (Div, Option<Div>) {
     let fact = |name: &'static str, value: f64| {
         div().flex_1().min_w(px(110.)).child(title(duration(value), 28.)).child(div().text_size(px(14.)).child(name))
     };
@@ -983,15 +1053,15 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
             "Press Take notes while a call goes on. Afterwards you can play the call here and read what was said.",
         )),
     };
-    let page = page::stack().gap(px(16.));
     if width == Width::Small {
-        return page.child(facts).child(notes);
+        return (facts, Some(notes));
     }
     if read {
         // The text is what the page is for.
-        return page.child(facts.flex_none()).child(filled(notes));
+        return (facts.flex_none(), Some(filled(notes)));
     }
-    page.child(filled(facts).max_h(px(620.))).child(notes.flex_none()).child(filled(trend(app, id, cx)).min_h(px(230.)))
+    let trend = filled(trend(app, Some(id), cx)).min_h(px(230.));
+    (filled(facts).max_h(px(620.)), Some(filled(page::stack().gap(px(16.))).child(notes.flex_none()).child(trend)))
 }
 
 #[cfg(test)]
@@ -1021,5 +1091,14 @@ mod tests {
             "Last 7 days: 1 call, 2 minutes. You did 25% of the talking.");
         assert_eq!(week(&[call(60, 3660.0, 600.0), call(90, 3600.0, 600.0)]).unwrap(),
             "Last 7 days: 2 calls, 2 hours 1 minute. You did 50% of the talking.");
+    }
+
+    #[test]
+    fn the_scale_of_the_calls_has_a_few_round_lengths() {
+        let names = |longest: f64| marks(longest).into_iter().map(|(_, name)| name).collect::<Vec<_>>();
+        assert_eq!(names(5400.0), ["30 min", "1 h", "1 h 30"]);
+        assert_eq!(names(3370.0), ["15 min", "30 min", "45 min"]);
+        assert_eq!(names(60.0), ["15 s", "30 s", "45 s", "1 min"]);
+        assert!(marks(30.0 * 3600.0).iter().all(|(at, _)| (0.0..=1.0).contains(at)));
     }
 }
