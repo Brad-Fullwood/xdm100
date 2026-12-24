@@ -192,6 +192,9 @@ fn a_recording_is_renamed_kept_and_copied_another_way(cx: &mut TestAppContext) {
         assert!(app.export_preset != now);
         assert_eq!(app.export_format, ExportFormat::Wav16);
     });
+    // Only a recording that kept the plain voice can be heard with another sound.
+    assert!(!on_screen(cx, "try-sound"));
+    tell(&app, cx, Event::Recordings(vec![RecordingEntry { voice_file: Some("voice.wav".into()), ..recording("one", 1) }]));
     click(cx, "try-sound");
     app.read_with(cx, |app, _| assert!(app.page == Page::Voice));
 }
@@ -386,8 +389,8 @@ fn the_voice_page_goes_live_shows_words_and_tries_saved_sounds(cx: &mut TestAppC
     let (app, sent, cx) = voice_page(cx);
     words_state(&app, cx, |w| w.model = Model::Ready);
     app.update(cx, |app, cx| {
-        let quiet = Studio { clean: Amount { on: true, amount: 60.0 }, ..Studio::default() };
-        app.presets.values_mut().next().unwrap().studio = Some(quiet);
+        let quiet = Studio { clean: xdm100_core::studio::Amount { on: true, amount: 60.0 }, ..Studio::default() };
+        app.presets.insert("Quiet".into(), xdm100_core::settings::Preset { studio: Some(quiet), ..Default::default() });
         cx.notify();
     });
     cx.run_until_parked();
