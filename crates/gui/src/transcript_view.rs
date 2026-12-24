@@ -95,7 +95,7 @@ pub struct Reading {
     undo: Vec<Vec<[f64; 2]>>,
     pauses: Vec<[f64; 2]>,
     fillers: Vec<[f64; 2]>,
-    as_edited: bool,
+    pub as_edited: bool,
     /// Where playback was, and when.
     at: Option<(f64, Instant)>,
     jumped: Option<Instant>,
@@ -588,7 +588,7 @@ pub fn render(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Co
 
 /// The switch for transcripts of new recordings.
 pub fn always(app: &MicApp, id: &'static str, cx: &mut Context<MicApp>) -> gpui::Stateful<Div> {
-    toggle(id, "Make one for every new recording", app.state.words_settings.transcribe_new, on_rack(theme::live()), cx, |app, cx| {
+    toggle(id, "Write a transcript of every new recording", app.state.words_settings.transcribe_new, on_rack(theme::live()), cx, |app, cx| {
         app.edit_words(cx, |s| s.transcribe_new = !s.transcribe_new)
     })
 }

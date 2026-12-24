@@ -3,8 +3,8 @@ use crate::{
     app::{Confirm, MicApp},
     controls::{Look, blocked, button, icon, lamp, note, on_rack, panel, plate, tip, title, toggle},
     dictation_view::SIZE,
-    header, hero, mic_view, mixer_view,
-    page::{self, Width, filled},
+    header, hero, mic_view,
+    page::{self, Width},
     theme,
     transcript_view::{always, copy_button},
     when,
@@ -12,7 +12,7 @@ use crate::{
 };
 use gpui::{Context, Div, FontWeight, Hsla, PathBuilder, SharedString, Stateful, Window, canvas, div, point, prelude::*, px};
 use std::process::Command;
-use xdm100_core::{ipc::Request, protocol::Firmware, recording::recordings_dir, words::Model};
+use xdm100_core::{ipc::{Hears, Request}, protocol::Firmware, recording::recordings_dir, words::Model};
 
 const UNIT: &str = "xdm100.service";
 const SOURCE: &str = env!("CARGO_PKG_REPOSITORY");
@@ -24,6 +24,13 @@ pub struct Facts {
     pub kept: Option<u64>,
     /// Whether the service starts after login. `None` where systemd does not say.
     pub starts: Option<bool>,
+}
+
+/// What the service wrote down in the last three days. systemd keeps it, so there is no log file of our own.
+pub fn log() -> Result<Vec<u8>, String> {
+    let answer = Command::new("journalctl").args(["--user", "--unit", UNIT, "--since", "-3days", "--no-pager", "--no-hostname"]).output();
+    let answer = answer.map_err(|e| format!("journalctl did not start: {e}"))?;
+    if answer.status.success() { Ok(answer.stdout) } else { Err(String::from_utf8_lossy(&answer.stderr).trim().to_owned()) }
 }
 
 impl Facts {
@@ -65,7 +72,6 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         && (app.firmware().is_some_and(|f| f >= Firmware::CURRENT) || current.as_ref() == Some(&latest));
     let width = Width::of(window);
     let small = width == Width::Small;
-    let huge = header::huge(window);
     let first = summary(app, current, &latest, up_to_date, update_mode, small, window, cx);
     let update = match &app.firmware_check {
         Some(Err(why)) => Some(
@@ -83,67 +89,49 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let computer = panel()
         .child(title("Sound processing on this computer", 22.))
         .child(toggle("studio", "De-noise, De-esser, Equaliser and Steady", app.studio.on, on_rack(theme::live()), cx, crate::studio_view::flip_all))
-        .child(note("It runs for every app and delays your voice by 0.06 seconds, which nobody notices on a call. Off, apps get the mic as it is."));
-    let (kept, speech) = (recordings(app, cx), speech(app, cx));
-    let keeping = keeping_up(app);
+        .child(note("It runs for every app and delays your voice by 0.06 seconds, which nobody notices on a call. Off, apps get the mic as it is.").max_w_full());
+    let (health, kept) = (health(app, small, cx), recordings(app, cx));
     let (inside, outside, about) = (keys(), commands(app, cx), about(app, cx));
     if small {
         return page::stack()
             .child(first)
             .children(update)
+            .child(health)
             .child(knob)
             .child(computer)
-            .child(keeping)
             .child(kept)
-            .child(speech)
-            .child(where_to_speak(window, 260., false))
+            .child(where_to_speak(window, 240., false))
             .child(outside)
             .child(inside)
             .child(about);
     }
-    let high = f32::from(window.viewport_size().height);
-    let aside = if huge { 620. } else if width == Width::Large { 440. } else { 380. };
-    let pair = |a: Div, b: Div| div().flex().flex_none().gap(px(16.)).child(a.flex_1().min_w_0()).child(b.flex_1().min_w_0());
-    // A high window has the room for a large picture of where to speak, over the whole width.
-    if high > 1200. {
-        let stand = |parts: Vec<Div>, last: Div| div().flex().flex_col().gap(px(16.)).children(parts.into_iter().map(|p| p.flex_none())).child(filled(last));
-        let first = std::iter::once(first).chain(update);
-        let top = div().flex().flex_none().gap(px(16.));
-        let top = if width == Width::Middle {
-            top.child(stand(first.chain([pair(knob, computer), pair(kept, speech)]).collect(), keeping).flex_1().min_w_0())
-        } else {
-            top.child(stand(first.collect(), keeping).flex_1().min_w_0())
-                .child(stand(vec![knob, computer, kept], speech).flex_1().min_w_0())
-        };
-        let top = top.child(stand(vec![inside, outside], about).flex_none().w(px(aside)));
-        return page::columns().child(page::column("settings-main", None).child(top).child(filled(where_to_speak(window, 300., true))));
-    }
-    let keys = page::column("settings-keys", Some(aside));
-    let main = page::column("settings-main", None).child(first.flex_none()).children(update.map(|u| u.flex_none()));
+    // Every panel is as high as what it holds.
+    let stand = |id: &'static str, width: Option<f32>, parts: Vec<Div>| page::column(id, width).children(parts.into_iter().map(|p| p.flex_none()));
+    let first = std::iter::once(first).chain(update);
+    let pair = |a: Div, b: Div| div().flex().gap(px(16.)).child(a.flex_1().min_w_0()).child(b.flex_1().min_w_0());
     if width == Width::Middle {
-        return page::columns()
-            .child(main.child(pair(knob, computer)).child(pair(kept, speech)).child(filled(keeping)))
-            .child(keys.child(inside.flex_none()).child(outside.flex_none()).child(filled(about)));
+        let main = first.chain([health, pair(knob, computer), where_to_speak(window, 300., true)]).collect();
+        return page::columns().child(stand("settings-main", None, main)).child(stand("settings-keys", Some(380.), vec![kept, outside, inside, about]));
     }
+    if !header::huge(window) {
+        return page::columns()
+            .child(stand("settings-main", None, first.chain([where_to_speak(window, 200., false), computer]).collect()))
+            .child(stand("settings-sound", None, vec![health, kept, knob]))
+            .child(stand("settings-keys", Some(440.), vec![inside, outside, about]));
+    }
+    let half = |parts: Vec<Div>| div().flex().flex_col().flex_1().min_w_0().gap(px(16.)).children(parts.into_iter().map(|p| p.flex_none()));
+    let top = div().flex().gap(px(16.)).child(half(first.chain([health]).collect())).child(half(vec![pair(knob, computer), kept]));
     page::columns()
-        .child(main.child(filled(where_to_speak(window, 240., false))))
-        .child(
-            page::column("settings-sound", None)
-                .child(knob.flex_none())
-                .child(computer.flex_none())
-                .child(kept.flex_none())
-                .child(speech.flex_none())
-                .child(filled(keeping)),
-        )
-        .child(keys.child(inside.flex_none()).child(outside.flex_none()).child(filled(about)))
+        .child(stand("settings-main", None, vec![top, where_to_speak(window, 460., true)]))
+        .child(stand("settings-keys", Some(560.), vec![inside, outside, about]))
 }
 
 /// How far from the mic to speak, drawn to scale. The distances and the end to speak into are from RØDE's own guide.
-fn where_to_speak(window: &Window, least: f32, beside: bool) -> Div {
+fn where_to_speak(window: &Window, high: f32, beside: bool) -> Div {
     /// Centimetres from one side of the picture to the other.
     const SHOWN: f32 = 34.0;
     let huge = header::huge(window);
-    let mic = if huge { 420. } else if beside { 260. } else { 190. };
+    let mic = if huge { 380. } else if beside { 240. } else { 170. };
     let zones = [(5.0, theme::amber()), (15.0, theme::live()), (30.0, theme::phones())];
     let picture = canvas(|_, _, _| (), move |area, (), window, _| {
         let scale = f32::from(area.size.width) / SHOWN;
@@ -203,8 +191,7 @@ fn where_to_speak(window: &Window, least: f32, beside: bool) -> Div {
     let intro = "Into the end of the mic, not its side. It hears least from behind, so that is the place for the keyboard.";
     let picture = div()
         .relative()
-        .flex_1()
-        .min_h(px(least))
+        .h(px(high))
         .rounded_md()
         .bg(theme::well())
         .overflow_hidden()
@@ -217,11 +204,11 @@ fn where_to_speak(window: &Window, least: f32, beside: bool) -> Div {
             .flex_col()
             .flex_none()
             .w(px(if huge { 560. } else { 330. }))
-            .gap(px(if huge { 36. } else { 22. }))
+            .gap(px(if huge { 24. } else { 12. }))
             .child(title("Where to speak", if huge { 40. } else { 28. }))
             .child(note(intro).text_size(px(if huge { 19. } else { 16. })).line_height(px(if huge { 27. } else { 23. })))
             .children(zones);
-        return panel().flex_row().gap(px(if huge { 40. } else { 24. })).child(picture.min_w_0()).child(words.justify_center());
+        return panel().flex_row().gap(px(if huge { 40. } else { 24. })).items_center().child(picture.flex_1().min_w_0()).child(words);
     }
     panel()
         .child(title("Where to speak", 22.))
@@ -234,48 +221,79 @@ fn number(what: impl Into<SharedString>, value: String) -> Div {
     div().flex().flex_col().child(title(value, 34.)).child(div().text_color(theme::dim()).child(what.into()))
 }
 
-/// Whether a call can have broken up because of this computer.
-fn keeping_up(app: &MicApp) -> Div {
+/// Whether everything between the voice and the apps works, a line each, with what to do about it.
+fn health(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
+    let row = |state: (&'static str, Hsla), name: &'static str, story: String| {
+        let (glyph, colour) = state;
+        div()
+            .flex()
+            .items_start()
+            .gap_3()
+            .py(px(8.))
+            .border_t_1()
+            .border_color(theme::line().opacity(0.5))
+            .child(icon(glyph, 20., colour).flex_none())
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .when(small, |s| s.flex_col())
+                    .when(!small, |s| s.gap_3())
+                    .child(div().flex_none().w(px(118.)).font_weight(FontWeight::SEMIBOLD).child(name))
+                    .child(note(story).max_w_full().flex_1().min_w_0().when(small, |s| s.flex_none())),
+            )
+    };
+    let (good, bad, quiet) = (("check", theme::live()), ("triangle-alert", theme::amber()), ("info", theme::dim()));
+    let mic = match &app.state.mic {
+        None => row(bad, "The mic", "Not connected. Try the other end of its cable, or another USB port.".into()),
+        Some(m) if m.muted => row(quiet, "The mic", "Connected, and muted. Nobody hears you.".into()),
+        Some(_) => row(good, "The mic", "Connected over USB, 48 kHz.".into()),
+    };
+    let mut other: Vec<&str> = app.state.listeners.iter().filter(|l| matches!(l.hears, Hears::Other(_))).map(|l| l.name.as_str()).collect();
+    other.dedup();
+    let ours = app.hearing();
+    let hear = |names: &[&str]| format!("{} {}", names.join(" and "), if names.len() == 1 { "hears" } else { "hear" });
+    let apps = match (ours.as_slice(), other.as_slice()) {
+        ([], []) => row(quiet, "Your apps", "None is listening now.".into()),
+        (ours, []) => row(good, "Your apps", format!("{} this mic.", hear(ours))),
+        (_, other) => row(bad, "Your apps", format!("{} another mic. Choose the XDM-100 in its settings.", hear(other))),
+    };
     let kept = &app.state.keeping_up;
     let time = match kept.minutes {
-        0 => "Under 1 min".to_owned(),
+        0 => "the first minute".to_owned(),
         m if m < 60 => format!("{m} min"),
         m => format!("{} h {} min", m / 60, m % 60),
     };
-    let (glyph, colour, words) = match kept.last {
-        Some(last) => (
-            "triangle-alert",
-            theme::amber(),
-            format!("Last on {} at {}. This computer had too much to do at that moment.", when::date(last), when::clock(last)),
-        ),
-        None if kept.minutes == 0 && (!app.studio.on || app.state.listeners.is_empty()) => ("info", theme::dim(), "It counts while an app listens and the sound processing on this computer is on.".to_owned()),
-        None => ("check", theme::live(), "Not once was this computer too slow for your voice, since it started to listen.".to_owned()),
+    let times = |n: u32| match n {
+        1 => "Once".to_owned(),
+        2 => "Twice".to_owned(),
+        n => format!("{n} times"),
     };
+    let when = kept.last.map(|last| format!(", last on {} at {}", when::date(last), when::clock(last))).unwrap_or_default();
+    let (state, told) = match (kept.breaks, kept.noisy) {
+        (0, 0) if kept.minutes == 0 && app.studio.on && !ours.is_empty() => (good, "None so far.".to_owned()),
+        (0, 0) if kept.minutes == 0 => (quiet, "None. They are counted while an app listens and the sound processing is on.".to_owned()),
+        (0, 0) => (good, format!("None in {time} of listening.")),
+        (0, noisy) => (bad, format!("None in {time}. {} some noise got through{when}, because this computer was too busy.", times(noisy))),
+        (breaks, _) => (bad, format!("{} in {time} your voice was cut{when}. This computer was too busy.", times(breaks))),
+    };
+    let dropouts = row(state, "Dropouts", told).debug_selector(move || format!("kept-{}", state.0));
+    let model = if app.state.words.model == Model::Ready {
+        row(good, "Speech to text", format!("Ready. 25 languages, on this computer only, {SIZE}."))
+    } else {
+        row(quiet, "Speech to text", "Not downloaded. You need it to dictate and for transcripts.".into())
+    };
+    let log = button("save-log", Some("download"), "Save the log", Look::Quiet, cx, |app, _, cx| app.save_log(cx))
+        .tooltip(tip("The last three days of what the program in the background wrote down, to look into a problem or to send with a question."));
     panel()
-        .child(title("Breaks in your voice", 22.))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_x_8()
-                .gap_y_2()
-                .child(number(if kept.breaks == 1 { "break" } else { "breaks" }, kept.breaks.to_string()))
-                .child(number("noise got through", kept.noisy.to_string()))
-                .child(number("listened to", time)),
-        )
-        .child(
-            div()
-                .debug_selector(|| "kept-minute".into())
-                .relative()
-                .flex_1()
-                .min_h(px(64.))
-                .rounded_md()
-                .bg(theme::well())
-                .overflow_hidden()
-                .child(mixer_view::wave(app.history.borrow().minute(), theme::live()).absolute().size_full()),
-        )
-        .child(div().flex().justify_between().text_size(px(13.)).text_color(theme::dim()).child("Your voice, a minute ago").child("Now"))
-        .child(div().debug_selector(move || format!("kept-{glyph}")).flex().items_center().gap_2().child(icon(glyph, 18., colour)).child(note(words).flex_1().min_w_0()))
+        .gap(px(0.))
+        .child(div().flex().items_center().gap_3().pb_3().child(title("Is everything working?", 22.).flex_1().min_w_0()).child(log))
+        .child(mic)
+        .child(apps)
+        .child(dropouts)
+        .child(model)
+        .children(app.log_saved.clone().map(|told| row(if told.is_ok() { good } else { bad }, "The log", told.unwrap_or_else(|why| why))))
 }
 
 /// Where recordings are, and how much room they take.
@@ -317,6 +335,8 @@ fn recordings(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                     button("open-recordings", Some("folder-open"), "Open", Look::Quiet, cx, move |_, _, cx| cx.open_with_system(&dir))
                 }))
         }))
+        .child(div().flex_none().h(px(1.)).bg(theme::line()))
+        .children(speech(app, cx))
 }
 
 /// The keys of this window.
@@ -406,54 +426,47 @@ fn about(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         )
 }
 
-/// Recordings and the speech model that writes them down.
-fn speech(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+/// The speech model that writes recordings down.
+fn speech(app: &MicApp, cx: &mut Context<MicApp>) -> Vec<Div> {
     let sure = app.confirm == Some(Confirm::DeleteModel);
-    let row = panel()
-        .child(title("Recordings as text", 22.))
-        .child(always(app, "always-transcribe", cx))
-        .child(div().flex_none().h(px(1.)).bg(theme::line()));
+    let line = |words: &'static str| div().flex().items_center().gap_3().child(note(words).max_w_full().flex_1().min_w_0());
+    let always = div().child(always(app, "always-transcribe", cx));
     if app.state.words.model != Model::Ready {
-        return row.child(note("Needs the speech model. Its download is on the page Dictate.")).child(div().flex().child(
-            button("to-dictate", Some("keyboard"), "Open Dictate", Look::Quiet, cx, |app, _, cx| app.open_page(crate::app::Page::Dictation, cx)),
-        ));
+        return vec![
+            always,
+            line("Needs the speech model, which you download on the page Dictate.").child(button(
+                "to-dictate",
+                Some("keyboard"),
+                "Open Dictate",
+                Look::Quiet,
+                cx,
+                |app, _, cx| app.open_page(crate::app::Page::Dictation, cx),
+            )),
+        ];
     }
     if !sure {
-        return row.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(icon("check", 20., theme::live()).flex_none())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("The speech model is ready"))
-                        .child(note(format!("25 languages, on this computer only, {SIZE}.")).text_size(px(13.5))),
-                )
-                .child(
-                    button("delete-model", Some("trash-2"), "Delete", Look::Quiet, cx, |app, _, cx| {
-                        app.confirm = Some(Confirm::DeleteModel);
-                        cx.notify();
-                    })
-                    .tooltip(tip("Delete the speech model")),
-                ),
-        );
+        let delete = button("delete-model", Some("trash-2"), "Delete it", Look::Quiet, cx, |app, _, cx| {
+            app.confirm = Some(Confirm::DeleteModel);
+            cx.notify();
+        });
+        return vec![always, line("The speech model takes 672 MB of your disk.").child(delete.tooltip(tip("Delete the speech model")))];
     }
-    row.child(note("Delete it? Your transcripts stay. To dictate again you have to download it again."))
-        .child(
-            div().flex().gap_2()
-                .child(button("delete-model-yes", None, "Delete", Look::Lit(theme::red()), cx, |app, _, cx| {
-                    app.confirm = None;
-                    app.send(Request::RemoveModel);
-                    cx.notify();
-                }))
-                .child(button("delete-model-no", None, "Keep it", Look::Quiet, cx, |app, _, cx| {
-                    app.confirm = None;
-                    cx.notify();
-                })),
-        )
+    vec![
+        always,
+        line("Delete the speech model? Your transcripts stay. To dictate again you have to download it again."),
+        div()
+            .flex()
+            .gap_2()
+            .child(button("delete-model-yes", None, "Delete", Look::Lit(theme::red()), cx, |app, _, cx| {
+                app.confirm = None;
+                app.send(Request::RemoveModel);
+                cx.notify();
+            }))
+            .child(button("delete-model-no", None, "Keep it", Look::Quiet, cx, |app, _, cx| {
+                app.confirm = None;
+                cx.notify();
+            })),
+    ]
 }
 
 fn again(look: Look, cx: &mut Context<MicApp>) -> Stateful<Div> {
@@ -499,10 +512,14 @@ fn summary(
         )
     };
     let huge = header::huge(window);
+    // In three columns the banner has a third of the window.
+    let slim = up_to_date && !small && !huge && Width::of(window) == Width::Large;
+    let checked = app.checked.map(|at| format!(" Checked {} at {}.", when::day(at).to_lowercase(), when::clock(at))).filter(|_| up_to_date);
+    let story = format!("{story}{}", checked.unwrap_or_default());
     let version = |label: &'static str, number: String| {
         div()
             .child(div().text_size(px(14.)).child(label))
-            .child(title(number, if huge { 72. } else { 54. }))
+            .child(title(number, if huge { 72. } else if slim { 44. } else { 54. }))
     };
     let line = if app.state.mic.is_some() { "RØDE XDM-100, connected over USB" } else { "RØDE XDM-100" };
     let buttons = div()
@@ -524,13 +541,13 @@ fn summary(
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(if small { 14. } else { 24. }))
-        .px(px(if small { 18. } else { 30. }))
+        .gap(px(if small || slim { 14. } else { 24. }))
+        .px(px(if small || slim { 18. } else { 30. }))
         .py(px(if small || up_to_date { 14. } else { 24. }))
         // The stand goes down to the edge of the plate.
         .when(!small, |s| {
             let wide = match (up_to_date, huge) {
-                (true, false) => 170.,
+                (true, false) => if slim { 130. } else { 170. },
                 (true, true) => 250.,
                 (false, _) => 280.,
             };
@@ -541,7 +558,7 @@ fn summary(
                 .flex()
                 .flex_col()
                 .flex_1()
-                .min_w(px(300.))
+                .min_w(px(if slim { 260. } else { 300. }))
                 .gap_2()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(line))
                 .child(title(heading, if huge { 42. } else { 30. }))

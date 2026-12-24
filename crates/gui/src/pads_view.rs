@@ -7,7 +7,7 @@ use crate::{
     mic_view::pedal_row,
     header,
     mixer_view::{self, channel_name},
-    page::{self, Width, filled},
+    page::{self, Width},
     recordings_view::waveform,
     theme,
     voice::Pedal,
@@ -142,7 +142,9 @@ fn ready() -> Vec<(&'static str, u8, Pad)> {
 
 /// The least that the page needs of the window's height besides the pads and the picture of a sound. They give up what
 /// it needs more.
-const AROUND: f32 = 430.0;
+const AROUND: f32 = 420.0;
+/// Pads higher than this only hold more of nothing.
+const HIGHEST: f32 = 190.0;
 
 pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Div {
     let width = Width::of(window);
@@ -152,25 +154,78 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let less = app.pads_fit.less((shown, app.confirm.is_some()), window);
     let room = f32::from(window.viewport_size().height) - AROUND - less;
     // A sound is easy to cut in a picture of this height. The pads get the rest, in two rows.
-    let picture = if small { 110. } else { (room * 0.3).clamp(84., 260.) };
-    let high = if small { 96. } else { ((room - picture) / 2.0).clamp(88., 440.) };
-    let main = [head(app, width, cx), banks(app, small, cx), grid(app, high, true, cx), editor(app, picture, small, window, cx)];
+    let picture = if small { 110. } else { (room * 0.3).clamp(84., 230.) };
+    let huge = header::huge(window);
+    let high = if small { 96. } else { ((room - picture) / 2.0).clamp(76., if huge { 220. } else { HIGHEST }) };
+    // A low window has the banks beside the title, in place of the words there.
+    let low = width == Width::Middle && header::low(window);
+    let cards = width == Width::Large || (width == Width::Middle && tall(window));
+    let mut top = vec![head(app, width, low.then(|| banks(app, false, cx)), cards, cx)];
+    if !low {
+        top.push(banks(app, small, cx));
+    }
+    let main = [grid(app, high, PADS_PER_BANK / 2, true, cx), editor(app, picture, width, cards, window, cx)];
+    let page = || page::column("pads-page", None).track_scroll(&app.pads_fit.scroll);
     match width {
-        Width::Small => page::stack().children(main).child(heard(app, cx)),
-        Width::Middle => page::columns().child(page::column("pads-page", None).track_scroll(&app.pads_fit.scroll).children(main.map(|part| part.flex_none()))),
+        Width::Small => {
+            let mut top = top.into_iter();
+            page::stack().children(top.next()).child(heard(app, true, cx)).children(top).children(main)
+        }
+        Width::Middle => {
+            let page = page().children(top.into_iter().map(|part| part.flex_none())).children(main.map(|part| part.flex_none())).child(heard(app, true, cx).flex_none());
+            // A window as high as this has the room for them, and a lower one has them in a menu.
+            page::columns().child(page.when(cards, |s| s.child(ready_cards(app, Cards::Columns, cx).flex_none())))
+        }
         Width::Large => page::columns()
-            .child(page::column("pads-page", None).track_scroll(&app.pads_fit.scroll).children(main.map(|part| part.flex_none())))
             .child(
-                page::column("pads-side", Some(if header::huge(window) { 460. } else { 380. }))
-                    .child(heard(app, cx).flex_none())
-                    .child(filled(ready_cards(app, header::huge(window), cx))),
+                page()
+                    .children(top.into_iter().map(|part| part.flex_none()))
+                    .children(main.map(|part| part.flex_none()))
+                    .when(huge, |s| s.children(others(app, cx).map(|part| part.flex_none()))),
+            )
+            .child(
+                page::column("pads-side", Some(if huge { 460. } else { 380. }))
+                    .child(heard(app, false, cx).flex_none())
+                    .child(ready_cards(app, if huge { Cards::Tiles } else { Cards::Rows }, cx).flex_none()),
             ),
     }
 }
 
-/// The first free pad of the open bank.
+fn tall(window: &Window) -> bool {
+    f32::from(window.viewport_size().height) > 1300.0
+}
+
+fn used(app: &MicApp, bank: u8) -> bool {
+    app.pads.keys().any(|id| id / PADS_PER_BANK == bank)
+}
+
+/// The pads of the other banks that hold something, for a window with the room to play them all.
+fn others(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
+    let banks: Vec<u8> = (0..BANKS).filter(|bank| *bank != app.bank && used(app, *bank)).take(3).collect();
+    (!banks.is_empty()).then(|| {
+        div().flex().gap(px(16.)).children(banks.into_iter().map(|bank| {
+            panel()
+                .flex_1()
+                .min_w_0()
+                .child(title(format!("Bank {}", letter(bank)), 20.))
+                .child(bank_grid(app, bank, 104., PADS_PER_BANK / 2, false, cx))
+        }))
+    })
+}
+
+/// How the ready pads stand in their card.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cards {
+    Rows,
+    /// Rows, two beside each other.
+    Columns,
+    /// As the pads they become.
+    Tiles,
+}
+
+/// Where a ready pad goes: on the chosen pad while that is free, or else on the first free one of the open bank.
 fn spare(app: &MicApp) -> Option<u8> {
-    (0..PADS_PER_BANK).map(|i| app.bank * PADS_PER_BANK + i).find(|id| !app.pads.contains_key(id))
+    std::iter::once(app.selected_pad).chain((0..PADS_PER_BANK).map(|i| app.bank * PADS_PER_BANK + i)).find(|id| !app.pads.contains_key(id))
 }
 
 /// The pads that are ready to use, each put on pad `id` with a click.
@@ -179,25 +234,18 @@ fn ready_pads(id: u8, cx: &mut Context<MicApp>) -> Div {
 }
 
 /// The same on the side of a large window, with what each does.
-fn ready_cards(app: &MicApp, huge: bool, cx: &mut Context<MicApp>) -> Div {
+fn ready_cards(app: &MicApp, shape: Cards, cx: &mut Context<MicApp>) -> Div {
     let all = panel().child(title("Ready to use", 20.));
     let Some(id) = spare(app) else {
         return all.child(note("Every pad of this bank is taken. Open another bank, or clear a pad, to add one of these."));
     };
-    let rows = div().flex().flex_col().flex_1();
     let all_ready = ready().into_iter().enumerate();
-    let rows = if huge {
-        // On a large monitor they look like the pads they become.
-        let mut tiles = all_ready.map(|(i, one)| ready_tile(id, i, one, cx));
-        let mut rows = rows.gap(px(10.));
-        while let Some(left) = tiles.next() {
-            rows = rows.child(div().flex().flex_1().min_h(px(96.)).gap(px(10.)).child(left).children(tiles.next()));
-        }
-        rows
-    } else {
-        rows.gap(px(6.)).children(all_ready.map(|(i, one)| ready_pad(id, i, one, true, cx)))
+    let rows = match shape {
+        Cards::Rows => div().flex().flex_col().gap(px(6.)).children(all_ready.map(|(i, one)| ready_pad(id, i, one, true, cx))),
+        Cards::Columns => div().grid().grid_cols(2).gap(px(8.)).children(all_ready.map(|(i, one)| ready_pad(id, i, one, true, cx))),
+        Cards::Tiles => div().grid().grid_cols(2).gap(px(10.)).children(all_ready.map(|(i, one)| ready_tile(id, i, one, cx))),
     };
-    all.child(note(format!("One click puts it on pad {}{}, the next free one.", letter(app.bank), id % PADS_PER_BANK + 1))).child(rows)
+    all.child(note(format!("One click puts it on pad {}{}.", letter(id / PADS_PER_BANK), id % PADS_PER_BANK + 1))).child(rows)
 }
 
 fn ready_pad(id: u8, i: usize, one: (&'static str, u8, Pad), told: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
@@ -211,8 +259,7 @@ fn ready_pad(id: u8, i: usize, one: (&'static str, u8, Pad), told: bool, cx: &mu
         .when(!told, |s| s.child(name.clone()))
         .when(told, |s| {
             s.w_full()
-                .flex_1()
-                .max_h(px(64.))
+                .h(px(42.))
                 .child(div().flex_none().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
                 .child(div().flex_1().min_w_0().truncate().text_right().text_size(px(13.5)).text_color(theme::dim()).child(READY[i]))
         })
@@ -244,13 +291,13 @@ fn ready_key(id: u8, i: usize, (_, colour, pad): (&'static str, u8, Pad), cx: &m
 fn ready_tile(id: u8, i: usize, one: (&'static str, u8, Pad), cx: &mut Context<MicApp>) -> Stateful<Div> {
     let (glyph, colour, name) = (one.0, theme::paint(one.1), one.2.name.clone());
     ready_key(id, i, one, cx)
-        .flex_1()
         .min_w_0()
+        .h(px(118.))
         .flex_col()
         .p_3()
         .border_1()
         .border_color(colour.opacity(0.6))
-        .child(div().flex().flex_1().w_full().items_center().justify_center().child(icon(glyph, 40., colour)))
+        .child(div().flex().flex_1().w_full().items_center().justify_center().child(icon(glyph, 34., colour)))
         .child(div().w_full().child(title(name, 19.).truncate()).child(div().text_size(px(13.5)).line_height(px(18.)).text_color(theme::text().opacity(0.75)).child(READY[i])))
 }
 
@@ -288,7 +335,8 @@ fn letter(bank: u8) -> char {
     (b'A' + bank) as char
 }
 
-fn head(app: &MicApp, width: Width, cx: &mut Context<MicApp>) -> Div {
+/// `banks` takes the place of the words, and with `cards` the ready pads are on the page itself.
+fn head(app: &MicApp, width: Width, banks: Option<Div>, cards: bool, cx: &mut Context<MicApp>) -> Div {
     let going = app.state.pad_status.values().filter(|s| s.active).count();
     let look = if going > 0 { Look::Lit(theme::red()) } else { Look::Quiet };
     let label = match going {
@@ -297,9 +345,10 @@ fn head(app: &MicApp, width: Width, cx: &mut Context<MicApp>) -> Div {
         n => format!("Stop all ({n} on)"),
     };
     let story = match width {
+        _ if banks.is_some() => div().children(banks),
         Width::Large => note("Press them here or with the keys 1 to 8. Drop a sound file on a pad to put it there. The pencil changes a pad without pressing it.").max_w_full(),
-        // The card beside the pads says it in a large window.
-        _ => note(hearers(app)).max_w_full(),
+        Width::Middle => note("Press them here or with the keys 1 to 8. Drop a sound file on a pad to put it there.").max_w_full(),
+        Width::Small => div(),
     };
     div()
         .flex()
@@ -308,9 +357,8 @@ fn head(app: &MicApp, width: Width, cx: &mut Context<MicApp>) -> Div {
         .gap_x(px(20.))
         .gap_y(px(8.))
         .child(title("Pads", 26.))
-        .child(story.flex_1().min_w(px(240.)))
-        .when(width == Width::Middle, |s| s.children(mixer_view::give_call_mix(app, "pads-to-call", true, cx)))
-        .when(width != Width::Large, |s| s.children(ready_menu(app, cx)))
+        .child(story.flex_1().min_w(px(if width == Width::Small { 20. } else { 240. })))
+        .when(!cards, |s| s.children(ready_menu(app, cx)))
         .child(
             button("stop-pads", Some("square"), label, look, cx, |app, _, _| app.send(Request::PadStopAll))
                 .tooltip(tip("Stops every sound and switches every pad off.")),
@@ -323,25 +371,14 @@ fn plays_in(app: &MicApp, mix: Mix) -> bool {
     channel.is_some_and(|c| !c.muted && c.level_in(mix).is_some()) && !app.mixer.output(mix).muted
 }
 
-fn hearers(app: &MicApp) -> String {
-    if !app.mixer.enabled {
-        return "Only you hear the sounds while the mixer is off. Voice pads work in every call.".into();
-    }
-    if let Some(name) = mixer_view::not_on_call_mix(app) {
-        return format!("{name} hears your mic alone, so nobody on the call hears the sounds.");
-    }
-    let places = [(Mix::Chat, "calls"), (Mix::Stream, "your stream"), (Mix::Recording, "recordings")];
-    let on: Vec<_> = places.into_iter().filter(|(mix, _)| plays_in(app, *mix)).map(|(_, name)| name).collect();
-    match on.as_slice() {
-        [] => "Only you hear the sounds now. The Mixer page sends them to more places.".into(),
-        [one] => format!("The sounds are heard in {one}."),
-        [first @ .., last] => format!("The sounds are heard in {} and {last}.", first.join(", ")),
-    }
+/// The program on a call gets the mic without the mixes.
+fn missed_call(app: &MicApp) -> bool {
+    mixer_view::not_on_call_mix(app).is_some()
 }
 
 /// Who hears a pad, place by place, with a switch for each.
-fn heard(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
-    let card = panel().child(title("Who hears the sounds", 20.));
+fn heard(app: &MicApp, across: bool, cx: &mut Context<MicApp>) -> Div {
+    let card = panel().child(title(if across { "Who hears them" } else { "Who hears the sounds" }, 20.)).when(across, |s| s.flex_row().flex_wrap().items_center().gap_x(px(22.)).gap_y(px(8.)).py_3());
     let Some(index) = app.mixer.channels.iter().position(|c| c.source == Source::Pads).filter(|_| app.mixer.enabled) else {
         let on = app.mixer.enabled;
         return card
@@ -363,10 +400,40 @@ fn heard(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             )));
     };
     let missed = mixer_view::not_on_call_mix(app);
-    let mut rows = div().flex().flex_col().gap(px(4.));
-    for mix in [Mix::Chat, Mix::Stream, Mix::Recording, Mix::Monitor] {
+    let mut rows = div().flex().map(|s| if across { s.flex_wrap().flex_1().min_w(px(300.)).items_center().gap_x(px(22.)).gap_y(px(6.)) } else { s.flex_col().gap(px(4.)) });
+    // A switch would say that they hear it.
+    if let Some(name) = missed {
+        rows = rows.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .when(!across, |s| s.p_3().mb_1().rounded_md().bg(theme::well()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        // The key goes under it in a narrow column.
+                        .when(!across, |s| s.w_full())
+                        .child(icon("triangle-alert", 18., theme::amber()).flex_none())
+                        .child(div().min_w_0().when(!across, |s| s.flex_1()).child(if across {
+                            format!("Not {name}: it hears your mic alone.")
+                        } else {
+                            format!("People on a call do not: {name} hears your mic alone.")
+                        })),
+                )
+                .children(mixer_view::give_call_mix(app, "pads-to-call", true, cx)),
+        );
+    }
+    let called = missed_call(app);
+    for mix in [Mix::Chat, Mix::Stream, Mix::Recording, Mix::Monitor].into_iter().filter(|mix| *mix != Mix::Chat || !called) {
         let (id, name) = match mix {
-            Mix::Chat => ("pads-in-call", "People on a call"),
+            Mix::Chat => ("pads-in-call", if across { "Call" } else { "People on a call" }),
+            Mix::Monitor if across => ("pads-in-speakers", "Speakers"),
+            Mix::Stream if across => ("pads-in-stream", "Stream"),
             Mix::Stream => ("pads-in-stream", "Your stream"),
             Mix::Recording => ("pads-in-recording", "Recordings"),
             _ => ("pads-in-speakers", "You, on your speakers"),
@@ -388,32 +455,18 @@ fn heard(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             })
         }));
     }
-    card.child(rows)
-        .children(missed.map(|name| {
-            div()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap_2()
-                .p_3()
-                .rounded_md()
-                .bg(theme::well())
-                .child(
-                    div().flex().w_full().gap_2().child(icon("triangle-alert", 18., theme::amber())).child(
-                        div().flex_1().min_w_0().child(format!("Not on this call: {name} hears your mic alone, not the Call mix.")),
-                    ),
-                )
-                .children(mixer_view::give_call_mix(app, "pads-to-call", true, cx))
-        }))
-        .child(div().flex().child(button("pads-to-mixer", Some("sliders-vertical"), "How loud: open the mixer", Look::Quiet, cx, |app, _, cx| {
+    // The key that puts it right needs the width.
+    card.child(rows).when(!(across && called), |s| s
+        .child(div().flex().child(button("pads-to-mixer", Some("sliders-vertical"), if across { "How loud" } else { "How loud: open the mixer" }, Look::Quiet, cx, |app, _, cx| {
             app.open_page(Page::Mixer, cx)
-        })))
+        }))))
 }
 
-/// All eight banks as they look from far away, in one line.
+/// The banks as they look from far away, in one line: those in use, and the next one.
 fn banks(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     let mut line = div().flex().gap(px(if small { 5. } else { 8. }));
-    for bank in 0..BANKS {
+    let last = (0..BANKS).rev().find(|bank| used(app, *bank)).map_or(0, |bank| bank + 1);
+    for bank in 0..=last.max(app.bank).min(BANKS - 1) {
         let chosen = app.bank == bank;
         let mut dots = div().flex().flex_col().flex_1().max_w(px(120.)).gap(px(3.));
         for row in 0..2 {
@@ -441,6 +494,7 @@ fn banks(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
                 .tab_index(0)
                 .flex_1()
                 .min_w_0()
+                .max_w(px(210.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -464,14 +518,17 @@ fn banks(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
 }
 
 /// `keys` puts the number on each pad that presses it.
-pub fn grid(app: &MicApp, high: f32, keys: bool, cx: &mut Context<MicApp>) -> Div {
+pub fn grid(app: &MicApp, high: f32, across: u8, keys: bool, cx: &mut Context<MicApp>) -> Div {
+    bank_grid(app, app.bank, high, across, keys, cx)
+}
+
+fn bank_grid(app: &MicApp, bank: u8, high: f32, across: u8, keys: bool, cx: &mut Context<MicApp>) -> Div {
     let mut rows = div().flex().flex_col().gap(px(10.)).p(px(12.)).rounded_xl().bg(theme::well());
-    let across = PADS_PER_BANK / 2;
-    for row in 0..2 {
+    for row in 0..PADS_PER_BANK / across {
         let mut line = div().flex().gap(px(10.));
         for column in 0..across {
             let place = row * across + column;
-            line = line.child(pad(app, app.bank * PADS_PER_BANK + place, high, keys.then_some(place + 1), cx));
+            line = line.child(pad(app, bank * PADS_PER_BANK + place, high, keys.then_some(place + 1), cx));
         }
         rows = rows.child(line);
     }
@@ -516,7 +573,8 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, cx: &mut Context<MicApp
     let sound = sample.and_then(|s| sound_of(app, s));
     let span = sample.zip(sound).and_then(|(sample, sound)| ends(sample, sound));
     let story = match slot {
-        None => "Drop a sound here, or click".to_owned(),
+        None if key.is_none() || high < 100. => "Drop or click".to_owned(),
+        None => "Drop a sound here, or click".into(),
         Some(_) if sample.is_some_and(|s| s.file.as_os_str().is_empty()) => "No file chosen yet".into(),
         Some(_) if sound.is_some_and(|s| s.failed.is_some()) => "The file does not play".into(),
         // The pads on the Mixer page are narrow, and there only the length matters.
@@ -548,6 +606,8 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, cx: &mut Context<MicApp
             _ => area,
         }
     });
+    let low = high < 100.0;
+    let name = |size: f32| title(slot.map_or("Free".to_owned(), |p| p.name.clone()), size).truncate();
     let selector = format!("pad-{id}");
     let corner = key.map(|key| {
         div()
@@ -623,7 +683,8 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, cx: &mut Context<MicApp
                     20.,
                     if slot.is_none() { text } else { accent },
                 ))
-                .child(div().flex_1())
+                // A low pad has its name on the first line.
+                .child(div().flex_1().min_w_0().when(low, |s| s.child(name(19.))))
                 .when(slot.is_some() && key.is_some(), |s| {
                     s.child(
                         div()
@@ -649,7 +710,7 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, cx: &mut Context<MicApp
         .child(
             div()
                 .flex_none()
-                .child(title(slot.map_or("Free".to_owned(), |p| p.name.clone()), if high < 180.0 { 19. } else { 23. }).truncate())
+                .when(!low, |s| s.child(name(if high < 180.0 { 19. } else { 23. })))
                 .child(div().text_size(px(13.5)).truncate().child(story)),
         )
         .when(on && status.progress > 0.0, |s| {
@@ -740,6 +801,17 @@ enum Edge {
     FadeOut,
 }
 
+impl Edge {
+    /// How far its handle stands from its place in the picture.
+    fn aside(self) -> f32 {
+        match self {
+            Self::FadeIn => 13.0,
+            Self::FadeOut => -13.0,
+            Self::Start | Self::Stop => 0.0,
+        }
+    }
+}
+
 fn describe(action: &PadAction) -> String {
     match action {
         PadAction::Sound(sample) => match sample.play {
@@ -787,8 +859,10 @@ fn section(label: &'static str, content: impl IntoElement) -> Div {
         .child(content)
 }
 
-fn editor(app: &MicApp, picture: f32, small: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
+/// With `cards` the ready pads are beside it or under it, and once is enough.
+fn editor(app: &MicApp, picture: f32, width: Width, cards: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let id = app.selected_pad;
+    let small = width == Width::Small;
     let place = format!("Pad {}{}", letter(id / PADS_PER_BANK), id % PADS_PER_BANK + 1);
     let Some(pad) = app.pads.get(&id) else {
         let mut kinds = div().flex().flex_wrap().gap_3();
@@ -799,8 +873,7 @@ fn editor(app: &MicApp, picture: f32, small: bool, window: &Window, cx: &mut Con
             .gap_4()
             .child(title(format!("{place} is free. What should it do?"), 22.))
             .child(kinds)
-            .child(div().text_color(theme::dim()).child("Or take one that is ready to use"))
-            .child(ready_pads(id, cx));
+            .when(!cards, |s| s.child(div().text_color(theme::dim()).child("Or take one that is ready to use")).child(ready_pads(id, cx)));
     };
     let close = f32::from(window.viewport_size().width) < 1400.;
     let kind = Kind::of(&pad.action);
@@ -864,7 +937,7 @@ fn editor(app: &MicApp, picture: f32, small: bool, window: &Window, cx: &mut Con
             }))
         });
     panel().gap_4().child(head).child(match &pad.action {
-        PadAction::Sound(sample) => sound(app, sample, colour, picture, small, cx),
+        PadAction::Sound(sample) => sound(app, sample, colour, picture, width, cx),
         PadAction::Voice { voice, latch } => voice_pad(voice, *latch, colour, cx),
         PadAction::Mixer { action, latch } => mixer_pad(app, action, *latch, colour, cx),
         PadAction::Midi(midi) => midi_pad(midi, colour, cx),
@@ -923,7 +996,8 @@ fn kind_card(id: u8, kind: Kind, small: bool, cx: &mut Context<MicApp>) -> impl 
 }
 
 /// The picture of a pad's sound with handles on its ends and fades, and the times under it.
-fn wave(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, cx: &mut Context<MicApp>) -> Div {
+/// `foot` adds a line under it that says how much is played.
+fn wave(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, foot: bool, cx: &mut Context<MicApp>) -> Div {
     let well = div().w_full().h(px(high)).px(px(12.)).rounded_md().bg(theme::well());
     let words = |glyph: &'static str, colour: Hsla, text: String| {
         div().size_full().flex().items_center().justify_center().gap_2().child(icon(glyph, 20., colour)).child(text)
@@ -944,7 +1018,7 @@ fn wave(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, cx: &mut Context
     let (from, to) = (place(start), place(stop));
     let (rise, fall) = (place(start + sample.fade_in).min(to), place(stop - sample.fade_out).max(from));
     let status = app.state.pad_status.get(&app.selected_pad).copied().unwrap_or_default();
-    let played = status.active.then_some(from + (to - from) * status.progress);
+    let played = (status.active || status.preview).then_some(from + (to - from) * status.progress);
     let ink = theme::well();
     let fades = canvas(|_, _, _| (), move |area, (), window, _| {
         let at = |x: f32, y: f32| point(area.left() + area.size.width * x, area.top() + area.size.height * y);
@@ -972,7 +1046,21 @@ fn wave(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, cx: &mut Context
     .inset_0();
     // Five to ten marks, whatever the length.
     let step = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0].into_iter().find(|step| secs / step <= 10.0).unwrap_or(600.0);
-    let ruler = div().relative().flex_none().h(px(16.)).children((0..=(secs / step) as usize).map(|i| i as f64 * step).filter(|t| t / secs < 0.96).map(|t| {
+    // The times of the ends stand under them, so the marks close by make room.
+    let near = |t: f64| [start, stop].into_iter().any(|end| ((t - end) / secs).abs() < 0.06);
+    let ends_at = [(start, from, false), (stop, to, true)].map(|(at, x, last)| {
+        // Under its line, on the side of the part that plays.
+        div()
+            .absolute()
+            .left(gpui::relative(x))
+            .when(last, |s| s.ml(px(-54.)).w(px(54.)).pr_1().text_right())
+            .when(!last, |s| s.pl_1())
+            .text_size(px(13.))
+            .line_height(px(16.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .child(clock(at))
+    });
+    let ruler = div().relative().flex_none().h(px(16.)).children((0..=(secs / step) as usize).map(|i| i as f64 * step).filter(|t| t / secs < 0.96 && !near(*t)).map(|t| {
         div()
             .absolute()
             .left(gpui::relative(place(t)))
@@ -983,7 +1071,7 @@ fn wave(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, cx: &mut Context
             .line_height(px(16.))
             .text_color(theme::dim())
             .child(if step < 1.0 { format!("{t:.1}") } else if secs < 60.0 { format!("{t:.0} s") } else { duration(t) })
-    }));
+    })).children(ends_at);
     let handle = |edge: Edge, now: f64, cx: &mut Context<MicApp>| {
         let (x, side, about) = match edge {
             Edge::Start => (from, false, "Where the sound starts. Drag it, or use the left and right keys."),
@@ -1006,7 +1094,8 @@ fn wave(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, cx: &mut Context
             .tab_index(0)
             .absolute()
             .left(gpui::relative(x))
-            .ml(px(-9.))
+            // Beside the line of its end, which it would hide without a fade.
+            .ml(px(-9. + edge.aside()))
             .w(px(18.))
             .flex()
             .justify_center()
@@ -1038,7 +1127,7 @@ fn wave(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, cx: &mut Context
         .on_drag_move(cx.listener(move |app, event: &DragMoveEvent<Edge>, _, cx| {
             let edge = *event.drag(cx);
             let (at, area) = (event.event.position, event.bounds);
-            app.move_edge(edge, f64::from((at.x - area.left()) / area.size.width) * secs, cx);
+            app.move_edge(edge, f64::from((at.x - px(edge.aside()) - area.left()) / area.size.width) * secs, cx);
         }))
         .child(waveform(sound.peaks.clone(), played, colour, vec![], cuts))
         .child(fades)
@@ -1046,38 +1135,33 @@ fn wave(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, cx: &mut Context
         .child(handle(Edge::Stop, stop, cx))
         .child(handle(Edge::FadeIn, start + sample.fade_in, cx))
         .child(handle(Edge::FadeOut, stop - sample.fade_out, cx));
-    let trimmed = start > 0.0 || sample.stop.is_some();
-    let times = if trimmed {
-        format!("Plays {} from {} to {}", clock(stop - start), clock(start), clock(stop))
-    } else {
-        format!("Plays all of it, {}", clock(secs))
-    };
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(well.py(px(8.)).child(picture))
-        .child(ruler.mx(px(12.)))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_x_3()
-                .gap_y_1()
-                .min_h(px(30.))
-                .child(times)
-                .when(trimmed, |s| {
-                    s.child(button("pad-whole", Some("undo-2"), "Play all of it", Look::Quiet, cx, |app, _, cx| {
-                        app.edit_sample(cx, |s| (s.start, s.stop) = (0.0, None))
-                    }))
-                })
-                .child(div().flex_1())
-                .child(note("Drag the ends to cut it, and the round handles to fade it.")),
-        )
+    div().flex().flex_col().gap_2().child(well.py(px(8.)).child(picture)).child(ruler.mx(px(12.))).when(foot, |s| {
+        s.children(length(app, sample, cx).map(|length| {
+            length.flex_wrap().child(div().flex_1()).child(note("Drag the ends to cut it, and the round handles to fade it."))
+        }))
+    })
 }
 
-fn sound(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, small: bool, cx: &mut Context<MicApp>) -> Div {
+/// How much of the sound is played, and the way back to all of it.
+fn length(app: &MicApp, sample: &Sample, cx: &mut Context<MicApp>) -> Option<Div> {
+    let sound = sound_of(app, sample).filter(|s| s.failed.is_none())?;
+    let (start, stop) = ends(sample, sound)?;
+    let trimmed = start > 0.0 || sample.stop.is_some();
+    let times = if trimmed {
+        format!("Plays {} of {}", clock(stop - start), clock(sound.secs))
+    } else {
+        format!("Plays all of it, {}", clock(sound.secs))
+    };
+    Some(div().flex().items_center().gap_x_3().gap_y_1().min_h(px(30.)).child(times).when(trimmed, |s| {
+        s.child(button("pad-whole", Some("undo-2"), "Play all of it", Look::Quiet, cx, |app, _, cx| {
+            app.edit_sample(cx, |s| (s.start, s.stop) = (0.0, None))
+        }))
+    }))
+}
+
+fn sound(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, width: Width, cx: &mut Context<MicApp>) -> Div {
+    let small = width == Width::Small;
+    let previewing = app.state.pad_status.get(&app.selected_pad).is_some_and(|s| s.preview);
     let id = app.selected_pad;
     let file = sample
         .file
@@ -1102,9 +1186,20 @@ fn sound(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, small: bool, cx
                 .child(div().min_w_0().truncate().child(file))
                 .child(button("pad-file", Some("folder-open"), "Choose a file", Look::Quiet, cx, move |app, _, cx| {
                     app.choose_file(cx, move |app, file, cx| app.load_pad(id, file, cx))
-                })),
+                }))
+                .when(sound_of(app, sample).is_some_and(|s| s.failed.is_none()), |s| {
+                    let (glyph, label) = if previewing { ("square", "Stop") } else { ("headphones", "Hear it alone") };
+                    s.child(
+                        button("pad-preview", Some(glyph), label, if previewing { Look::Lit(colour) } else { Look::Quiet }, cx, move |app, _, _| {
+                            app.send(Request::PadPreview(id))
+                        })
+                        .tooltip(tip("Plays it once on your speakers. Nobody else hears it, not on a call and not in a recording.")),
+                    )
+                })
+                // One line less, for a window with the settings under the picture.
+                .when(width == Width::Middle, |s| s.child(div().flex_1()).children(length(app, sample, cx))),
         )
-        .child(wave(app, sample, colour, high, cx));
+        .child(wave(app, sample, colour, high, width != Width::Middle, cx));
     let press = section(
         "When I press it",
         choices("pad-play", plays, &sample.play, colour, cx, |app, to, cx| {
@@ -1128,7 +1223,12 @@ fn sound(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, small: bool, cx
         .child(dial(Control::PadGain, Some(sample.gain), 60., skin, cx))
         .child(dial(Control::PadFadeIn, Some(sample.fade_in), 60., skin, cx))
         .child(dial(Control::PadFadeOut, Some(sample.fade_out), 60., skin, cx));
-    let below = div().flex().flex_wrap().items_center().gap_x(px(36.)).gap_y(px(12.));
+    // A large window has the width for them beside the picture.
+    if width == Width::Large {
+        let beside = div().flex().flex_col().flex_none().w(px(340.)).justify_between().gap(px(12.)).child(press).child(dials).child(switches);
+        return div().flex().gap(px(28.)).child(picture.flex_1().min_w_0()).child(beside);
+    }
+    let below = div().flex().flex_wrap().items_center().justify_between().gap_x(px(36.)).gap_y(px(12.));
     div().flex().flex_col().gap(px(if small { 16. } else { 12. })).child(picture).child(below.child(press).child(dials).child(switches))
 }
 

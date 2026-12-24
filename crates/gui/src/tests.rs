@@ -29,6 +29,7 @@ use xdm100_core::{
     words::{Dictation, Model, Said, Transcript, Who, Word, WordsSettings, WordsState},
 };
 
+mod buttons;
 mod find;
 mod followup;
 mod marks;
@@ -354,6 +355,20 @@ fn channels_can_be_removed_and_added_back(cx: &mut TestAppContext) {
     let mixer = last_mixer(&sent);
     assert_eq!(mixer.channels.len(), count);
     assert_eq!(mixer.channels.last().unwrap().source, Source::Virtual(Virtual::System));
+}
+
+#[gpui::test]
+fn a_whole_mix_follows_the_stream_again_and_what_is_left_out_stays_out(cx: &mut TestAppContext) {
+    let (_, sent, cx) = open(cx, OLD, Page::Mixer);
+    click(cx, "mix-recording");
+    assert!(!on_screen(cx, "link-all"), "nothing has its own level");
+    click(cx, "send-2-recording");
+    click(cx, "link-1");
+    click(cx, "link-all");
+    let mixer = last_mixer(&sent);
+    assert!(matches!(mixer.channels[1].send(Mix::Recording), Send::Linked(_)));
+    assert_eq!(mixer.channels[2].send(Mix::Recording), Send::Off);
+    assert!(!on_screen(cx, "link-all"));
 }
 
 #[gpui::test]
@@ -1543,6 +1558,27 @@ fn the_dictation_page_downloads_starts_and_deletes(cx: &mut TestAppContext) {
     assert!(requests(&sent).is_empty(), "it asks first");
     click(cx, "delete-model-yes");
     assert_eq!(requests(&sent), [RemoveModel]);
+}
+
+#[gpui::test]
+fn dictated_words_are_put_right_copied_and_forgotten(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Dictation);
+    words_state(&app, cx, |w| {
+        w.model = Model::Ready;
+        (w.last_at, w.last_words) = (50, "Try mobile nav, please.".into());
+        w.earlier = vec![xdm100_core::words::Passage { at: 20, text: "Earlier words.".into() }];
+    });
+    click(cx, "copy-earlier-0");
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("Earlier words."));
+    click(cx, "fix-last");
+    click(cx, "word-1");
+    click(cx, "word-2");
+    cx.simulate_input("MobileNAV");
+    click(cx, "mend-always");
+    click(cx, "forget-0");
+    let made = requests(&sent);
+    assert!(matches!(&made[0], Request::SetWords(s) if s.vocabulary == ["MobileNAV"]));
+    assert_eq!(made[1..], [Request::SetPassage { at: 50, text: "Try MobileNAV, please.".into() }, Request::SetPassage { at: 20, text: String::new() }]);
 }
 
 #[gpui::test]

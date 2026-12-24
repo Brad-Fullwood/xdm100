@@ -94,6 +94,14 @@ fn a_mixer_pad_says_when_the_mixer_is_off(cx: &mut TestAppContext) {
     assert!(!on_screen(cx, "pad-mixer-on"));
 }
 
+#[gpui::test]
+fn the_sound_of_a_pad_is_heard_alone(cx: &mut TestAppContext) {
+    let (_app, sent, cx) = with_sound(cx);
+    requests(&sent);
+    click(cx, "pad-preview");
+    assert_eq!(requests(&sent), [Request::PadPreview(0)]);
+}
+
 /// A window with a call that hears the mic alone while the mixer runs.
 fn on_a_call(app: &Entity<MicApp>, cx: &mut VisualTestContext) {
     let mut state = app.read_with(cx, |app, _| app.state.clone());
@@ -123,6 +131,8 @@ fn a_call_that_hears_the_mic_alone_gets_the_call_mix_with_one_click(cx: &mut Tes
 fn a_ready_pad_goes_to_the_next_free_place_from_the_menu(cx: &mut TestAppContext) {
     let (app, _, cx) = open(cx, OLD, Page::Pads);
     click(cx, "ready-0");
+    // A lower window has them in a menu.
+    cx.simulate_resize(size(px(1280.), px(860.)));
     click(cx, "ready-pads");
     click(cx, "ready-pads-5");
     app.read_with(cx, |app, _| assert_eq!((app.pads[&0].name.as_str(), app.pads[&1].name.as_str()), ("Robot", "Bleep")));
@@ -146,9 +156,11 @@ fn the_sounds_are_switched_for_each_place_they_go_to(cx: &mut TestAppContext) {
 fn the_pads_and_the_mixer_give_up_height_until_nothing_is_cut(cx: &mut TestAppContext) {
     let (app, _sent, cx) = with_sound(cx);
     app.update(cx, |app, _| app.mixer.enabled = true);
+    on_a_call(&app, cx);
+    let mut cut = Vec::new();
     for page in [Page::Pads, Page::Mixer] {
         app.update(cx, |app, cx| app.open_page(page, cx));
-        for (width, height) in [(1280., 860.), (1518., 1648.), (1896., 1000.), (3052., 1648.)] {
+        for (width, height) in [(1280., 800.), (1280., 860.), (1518., 1648.), (1896., 1000.), (3052., 1648.)] {
             cx.simulate_resize(size(px(width), px(height)));
             // Each frame measures the one before it.
             for _ in 0..12 {
@@ -156,7 +168,10 @@ fn the_pads_and_the_mixer_give_up_height_until_nothing_is_cut(cx: &mut TestAppCo
                 cx.run_until_parked();
             }
             let over = app.read_with(cx, |app, _| if page == Page::Pads { &app.pads_fit } else { &app.mixer_fit }.scroll.max_offset().y);
-            assert!(over < px(1.), "{over:?} is cut at {width} by {height}");
+            if over >= px(1.) {
+                cut.push(format!("{page:?}: {over:?} at {width} by {height}"));
+            }
         }
     }
+    assert!(cut.is_empty(), "{cut:?}");
 }

@@ -173,6 +173,8 @@ pub enum InputField {
     /// The panel of Ctrl+K.
     Find,
     Term,
+    /// Words of a dictated passage.
+    Mend,
     /// The number of a dial.
     Value,
 }
@@ -305,11 +307,15 @@ pub struct MicApp {
     pub(crate) reading: Reading,
     /// A name or term being typed for the vocabulary.
     term: String,
-    /// The dictated passage that is read, by when it began. `None` is the last one.
-    pub(crate) passage: Option<u64>,
+    /// The dictated passage in which words are being put right.
+    pub(crate) mending: Option<crate::dictation_view::Mending>,
     /// The steps of a firmware update are shown although nothing is new.
     pub(crate) update_tool: bool,
     pub(crate) facts: firmware_view::Facts,
+    /// Where the log was saved, or why not.
+    pub(crate) log_saved: Option<Result<String, String>>,
+    /// When the newest version was last looked up, in seconds since 1970.
+    pub(crate) checked: Option<u64>,
     /// The copy button that was just pressed.
     pub(crate) copied: Option<SharedString>,
     pub(crate) firmware_check: Option<Result<FirmwareCheck, String>>,
@@ -324,7 +330,7 @@ pub struct MicApp {
     pub(crate) gate: [Peak; 2],
     pub(crate) compressor: [Peak; 2],
     pub(crate) channel_meters: BTreeMap<String, [Peak; 2]>,
-    /// The last minute of every channel of the mixer.
+    /// The last minute of every channel and every mix of the mixer.
     pub(crate) lanes: Shared<BTreeMap<String, Minute>>,
     pub(crate) mix_meters: BTreeMap<Mix, [Peak; 2]>,
     /// How the pages whose faders and pictures take the height that is left fit the window.
@@ -462,9 +468,11 @@ impl MicApp {
             renaming: None,
             reading: Reading::new(),
             term: String::new(),
-            passage: None,
+            mending: None,
             update_tool: false,
             facts: Default::default(),
+            log_saved: None,
+            checked: None,
             copied: None,
             firmware_check: None,
             firmware_task: None,
@@ -609,7 +617,11 @@ impl MicApp {
                 self.studio_meters = meters.studio;
                 {
                     let mut lanes = self.lanes.borrow_mut();
-                    lanes.retain(|key, _| meters.channels.contains_key(key));
+                    let mixes = || meters.mixes.iter().map(|(mix, peaks)| (crate::mixer_view::mix_lane(*mix), peaks));
+                    lanes.retain(|key, _| meters.channels.contains_key(key) || mixes().any(|(mix, _)| mix == *key));
+                    for (key, [left, right]) in mixes() {
+                        lanes.entry(key).or_default().hear(crate::controls::decibels(left.max(*right)), at);
+                    }
                     for (key, [left, right]) in &meters.channels {
                         lanes.entry(key.clone()).or_default().hear(crate::controls::decibels(left.max(*right)), at);
                     }
@@ -689,7 +701,11 @@ impl MicApp {
                     Err(e) => format!("Gain unchanged: {e}"),
                 })
             }
-            Update::FirmwareCheck(result) => self.firmware_check = Some(result),
+            Update::FirmwareCheck(result) => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                self.checked = now.ok().filter(|_| result.is_ok()).map(|t| t.as_secs());
+                self.firmware_check = Some(result);
+            }
             Update::FirmwareProgress(task, progress) => {
                 if task == FirmwareTask::Rehearse && progress.done {
                     self.rehearsed = progress.error.is_none();
@@ -1031,6 +1047,7 @@ impl MicApp {
                 let _ = self.workers.firmware.send(FirmwareRequest::Check);
                 self.send(Request::ListRecordings);
                 self.update_tool = false;
+                self.log_saved = None;
                 // The tests know nothing of this computer.
                 if !cfg!(test) {
                     let facts = cx.background_executor().spawn(async { firmware_view::Facts::read() });
@@ -1157,6 +1174,31 @@ impl MicApp {
                     Ok(Err(e)) => then(app, Err(format!("the file picker did not open: {e:#}"))),
                     _ => {}
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Ask where to save what the service wrote down, and save it.
+    pub(crate) fn save_log(&mut self, cx: &mut Context<Self>) {
+        let home = std::env::home_dir().unwrap_or_default();
+        let answer = cx.prompt_for_new_path(&home, Some("xdm100-log.txt"));
+        cx.spawn(async move |this, cx| {
+            let told = match answer.await {
+                Ok(Ok(Some(output))) => {
+                    let write = async move {
+                        let log = firmware_view::log()?;
+                        std::fs::write(&output, log).map_err(|e| format!("It could not be saved: {e}"))?;
+                        Ok(format!("Saved as {}.", output.file_name().unwrap_or_default().to_string_lossy()))
+                    };
+                    cx.background_executor().spawn(write).await
+                }
+                Ok(Err(e)) => Err(format!("The file picker did not open: {e:#}")),
+                _ => return,
+            };
+            let _ = this.update(cx, |app, cx| {
+                app.log_saved = Some(told);
                 cx.notify();
             });
         })
@@ -1377,6 +1419,7 @@ impl MicApp {
             InputField::Library => self.library_search.clone(),
             InputField::Find => self.find_typed(),
             InputField::Term => self.term.clone(),
+            InputField::Mend => self.mending.as_ref().map(|m| m.to.clone()).unwrap_or_default(),
             InputField::Value => self.typed.as_ref().map(|t| t.text.clone()).unwrap_or_default(),
         }
     }
@@ -1403,6 +1446,11 @@ impl MicApp {
             }
             InputField::Find => self.find_type(value, cx),
             InputField::Term => self.term = value,
+            InputField::Mend => {
+                if let Some(mending) = &mut self.mending {
+                    mending.to = value;
+                }
+            }
             InputField::Value => {
                 if let Some(typed) = &mut self.typed {
                     typed.text = value;
@@ -1495,6 +1543,7 @@ impl MicApp {
             InputField::Library => self.active_input = None,
             // The panel takes Enter itself.
             InputField::Find => {}
+            InputField::Mend => self.mend(false, cx),
             InputField::Term => {
                 self.term.clear();
                 self.edit_words(cx, |s| {
@@ -1510,7 +1559,7 @@ impl MicApp {
 
     fn handle_input_key(&mut self, field: InputField, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let max_len: usize = match field {
-            InputField::RecordingName | InputField::Search | InputField::Library | InputField::Find | InputField::Term => 80,
+            InputField::RecordingName | InputField::Search | InputField::Library | InputField::Find | InputField::Term | InputField::Mend => 80,
             _ => 30,
         };
         let mut val = self.field_value(field);
@@ -1539,6 +1588,9 @@ impl MicApp {
                 self.renaming = None;
                 self.typed = None;
                 self.active_input = None;
+                if field == InputField::Mend {
+                    self.mending = None;
+                }
                 if matches!(field, InputField::Search | InputField::Library) {
                     self.set_field_value(field, String::new(), cx);
                 }
