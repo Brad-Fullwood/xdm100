@@ -141,7 +141,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
 /// How far from the mic to speak, drawn to scale. The distances and the end to speak into are from RØDE's own guide.
 fn where_to_speak(window: &Window, least: f32, beside: bool) -> Div {
     /// Centimetres from one side of the picture to the other.
-    const SHOWN: f32 = 42.0;
+    const SHOWN: f32 = 34.0;
     let huge = header::huge(window);
     let mic = if huge { 420. } else if beside { 260. } else { 190. };
     let zones = [(5.0, theme::amber()), (15.0, theme::live()), (30.0, theme::phones())];
@@ -170,13 +170,14 @@ fn where_to_speak(window: &Window, least: f32, beside: bool) -> Div {
     let mark = |cm: f32, words: &'static str| {
         div()
             .absolute()
-            .bottom(px(6.))
+            // On the middle line, just inside its arc.
+            .top(gpui::relative(0.5))
+            .mt(px(-12.))
             .right(gpui::relative(cm / SHOWN))
-            .mr(px(-40.))
-            .w(px(80.))
-            .text_center()
-            .text_size(px(13.))
-            .text_color(theme::dim())
+            .mr(px(-68.))
+            .w(px(60.))
+            .text_size(px(if beside { 16. } else { 13.5 }))
+            .font_weight(FontWeight::SEMIBOLD)
             .child(words)
     };
     let zone = |colour: Hsla, name: &'static str, far: &'static str, story: &'static str| {

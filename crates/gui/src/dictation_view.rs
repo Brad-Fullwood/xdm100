@@ -55,8 +55,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                         .child(filled(commands(shown)))
                         .child(filled(shortcut(app, cx))),
                 );
-            // The voice only stands here while there is no text that needs the room.
-            if !empty || !sound_view::voice_below(window) {
+            if !sound_view::voice_below(window) {
                 return columns;
             }
             div()

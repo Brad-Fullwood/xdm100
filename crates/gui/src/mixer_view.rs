@@ -212,7 +212,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     };
     // A wide channel has room for it beside the fader.
     let lane = if form == Form::Ample { 0. } else if tall { 72. } else if high >= 900. { 36. } else { 0. };
-    let pad = if tall { ((high - 1100.) * 0.28).clamp(110., 190.) } else { 0. };
+    let pad = if tall { ((high - 1100.) * 0.36).clamp(110., 210.) } else { 0. };
     let around = AROUND + lane + if tall { 2.0 * pad - 90.0 } else { 0.0 } - if form == Form::Ample { 80. } else { 0. };
     let programs = (app.state.apps.len(), app.state.listeners.len(), app.mixer.channels.len(), not_on_call_mix(app).is_some());
     let less = app.mixer_fit.less((app.active_mix, programs), window);
@@ -939,8 +939,23 @@ pub(crate) fn wave(levels: Vec<f32>, colour: Hsla) -> Canvas<()> {
     })
 }
 
+/// The same from the top down, for a place that is higher than it is wide. The newest is at the top.
+fn wave_down(levels: Vec<f32>, colour: Hsla) -> Canvas<()> {
+    canvas(|_, _, _| (), move |area, (), window, _| {
+        let pitch = area.size.height / HALVES as f32;
+        let thick = (pitch - px(if pitch > px(3.) { 1.5 } else { 0.6 })).max(px(1.));
+        for i in 0..HALVES {
+            let db = levels.iter().rev().nth(i).copied().unwrap_or(SILENT);
+            let wide = (area.size.width * 0.92 * ((db + 60.0) / 60.0).clamp(0.0, 1.0)).max(px(1.));
+            let from = point(area.center().x - wide / 2.0, area.top() + pitch * i as f32);
+            let old = 1.0 - 0.55 * i as f32 / HALVES as f32;
+            window.paint_quad(fill(Bounds::new(from, size(wide, thick)), colour.opacity(colour.a * old)).corner_radii(px(1.)));
+        }
+    })
+}
+
 /// A channel over the last minute, to see who was too loud and who could not be heard. Without a height it takes what
-/// is left.
+/// is left, and runs from the top down.
 fn last_minute(app: &MicApp, index: usize, high: Option<f32>) -> Stateful<Div> {
     let channel = &app.mixer.channels[index];
     let levels = app.lanes.borrow().get(&channel.source.key()).map(|m| m.levels()).unwrap_or_default();
@@ -957,9 +972,18 @@ fn last_minute(app: &MicApp, index: usize, high: Option<f32>) -> Stateful<Div> {
         .rounded_sm()
         .bg(theme::well())
         .overflow_hidden()
-        .tooltip(tip("How loud this channel was over the last minute, before its fader. Now is on the right."))
-        .child(wave(levels, colour).absolute().size_full())
-        .child(div().absolute().top(px(1.)).left(px(5.)).text_size(px(11.5)).text_color(theme::dim()).child("Last minute"))
+        .tooltip(tip("How loud this channel was over the last minute, before its fader. ".to_owned() + if high.is_some() { "Now is on the right." } else { "Now is at the top." }))
+        .map(|s| {
+            let mark = |words: &'static str| div().absolute().left(px(6.)).text_size(px(11.5)).text_color(theme::dim()).child(words);
+            match high {
+                Some(_) => s.child(wave(levels, colour).absolute().size_full()).child(mark("Last minute").top(px(1.)).left(px(5.))),
+                None => s
+                    .child(wave_down(levels, colour).absolute().size_full())
+                    .child(mark("Now").top(px(2.)))
+                    .child(mark("30 s ago").top(gpui::relative(0.5)))
+                    .child(mark("A minute ago").bottom(px(2.))),
+            }
+        })
 }
 
 /// The programs making sound now, each with the channel it plays into.
@@ -1015,7 +1039,7 @@ fn playing(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         } else {
             list
         })
-        .child(note("\"Not in the mixer\" plays straight on your speakers, so streams, calls and recordings do not get it."))
+        .child(note("\"Not in the mixer\" plays on your speakers alone."))
 }
 
 /// The programs that hear the mic, each with what it hears.
