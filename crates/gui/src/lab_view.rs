@@ -3,7 +3,7 @@
 use crate::{
     app::MicApp,
     controls::{
-        Control, Look, blocked, button, choices, dial, duration, icon, lamp, menu, note, on_plate,
+        Control, DIAL_WIDTH, Look, blocked, button, choices, dial_in, duration, icon, lamp, menu, note, on_plate,
         panel, plate, tip, title,
     },
     lab::{Land, Origin, presets},
@@ -13,8 +13,8 @@ use crate::{
     theme, tune_view,
 };
 use gpui::{
-    App, Bounds, Context, Div, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role,
-    SharedString, TextAlign, TextRun, Toggled, Window, canvas, div, fill, font, point, prelude::*, px, size,
+    AnyElement, App, Bounds, Context, Div, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role,
+    SharedString, TextAlign, TextRun, Toggled, Window, canvas, div, fill, font, point, prelude::*, px, relative, size,
 };
 use std::{cell::Cell, rc::Rc};
 use xdm100_core::{
@@ -40,14 +40,34 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let study = app.lab.study.as_deref().filter(|s| s.error.is_none() && !app.lab.live);
     let records = app.state.recorder.recording;
     let width = Width::of(window);
-    // The same order at every size: what it looks like, the dials in one row, and what was measured.
+    // What it looks like, the dials, and what was measured. Without room for all three the last two take turns, so that
+    // the landscape stays in sight while a dial is turned.
+    let turns = !page::grand(window);
     let under = study.map(|study| {
-        let sounds = sounds(app, width == Width::Small, cx);
-        page::stack().gap(px(16.)).child(sounds).child(readings(app, study, crate::header::huge(window), cx))
+        let measured = |cx: &mut Context<MicApp>| readings(app, study, crate::header::huge(window), cx);
+        let stack = page::stack().gap(px(if turns { 12. } else { 16. }));
+        if !turns {
+            return stack.child(sounds(app, false, 84., cx)).child(measured(cx));
+        }
+        let parts = [(false, "Studio sound".into()), (true, if study.speaker == Some(Who::Them) { "About their voice" } else { "About your voice" }.into())];
+        let tabs = choices("lab-part", parts, &app.lab.about, theme::cream(), cx, |app, about, cx| {
+            app.lab.about = about;
+            cx.notify();
+        });
+        let row = div().flex().flex_wrap().items_center().justify_between().gap_3().child(tabs);
+        if app.lab.about {
+            return stack.child(row).child(measured(cx));
+        }
+        stack.child(row.child(whose(app, false, cx))).child(sounds(app, width == Width::Small, 58., cx))
     });
+    let (source, sides) = switches(app, window, cx);
+    // One row for all switches where it is wide enough for them.
+    let (between, bar) = if width == Width::Large { (vec![source, sides], None) } else { (vec![], Some((source, sides))) };
     let lab = page::stack()
         .gap(px(16.))
-        .child(recordings_view::head(app, app.recording().filter(|_| !app.lab.live), window, cx))
+        .child(recordings_view::head(app, app.recording().filter(|_| !app.lab.live), between, window, cx))
+        // Over the picture and not in it, where they would cover the pitch.
+        .children(bar.map(|(source, sides)| div().flex().flex_wrap().flex_none().items_center().justify_between().gap_3().child(source).child(sides)))
         .child(stage(app, window, cx))
         .when(records, |s| s.child(script(app, cx)))
         .when(app.lab.live && !records, |s| s.child(invite(app, cx)))
@@ -66,14 +86,14 @@ const PAUSE: f32 = 0.3;
 /// On a low window the landscape takes at most this part of it, so that Play and the dials under it stay in sight.
 const SHARE: f32 = 0.42;
 /// Less on a laptop with a recording, so that the first measurements are in sight too.
-const SHARE_LOW: f32 = 0.27;
+const SHARE_LOW: f32 = 0.25;
 
 fn stage_height(live: bool, window: f32) -> f32 {
     let share = if live || window > 1300. { SHARE } else { SHARE_LOW };
-    (if live { TALL_LIVE } else { TALL }).min((window * share).max(230.))
+    (if live { TALL_LIVE } else { TALL }).min((window * share).max(196.))
 }
 
-/// The landscape with its switches on top. It takes the height the rest of the page leaves.
+/// The landscape. It takes the height the rest of the page leaves.
 fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let lab = &app.lab;
     let (land, clock, ground) = (lab.land.clone(), app.clock(), [0.070, 0.063, 0.058]);
@@ -95,40 +115,6 @@ fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             window.paint_quad(fill(dot, theme::text()).corner_radii(px(5.)));
         }
     });
-    let sources = [(true, "Live".into()), (false, "A recording".into())];
-    let names: Vec<(SharedString, bool)> = app
-        .recordings
-        .iter()
-        .map(|r| (format!("{}, {}", r.name, duration(r.duration_secs)).into(), Some(&r.dir) == lab.dir.as_ref()))
-        .collect();
-    let left = div()
-        .flex()
-        .items_center()
-        .gap_3()
-        .child(choices("lab-source", sources, &lab.live, theme::cream(), cx, |app, live, cx| app.go_live(live, cx)))
-        // The list of recordings stands beside the page in every window but a small one.
-        .when(!lab.live && !names.is_empty() && Width::of(window) == Width::Small, |s| {
-            let shown = app.recording().map_or("Choose a recording".into(), |r| r.name.clone());
-            s.child(menu(app, "lab-recording", shown, names, cx, |app, i, cx| {
-                let dir = app.recordings.get(i).map(|r| r.dir.clone());
-                app.select_recording(dir, cx);
-            }))
-        })
-        // A call has a track for each side. Its words, its sound and what is measured are always of one of them.
-        .when_some(lab.speaker.filter(|_| !lab.live), |s, speaker| {
-            let sides = [(Who::You, "You".into()), (Who::Them, "Them".into())];
-            s.child(choices("lab-speaker", sides, &speaker, theme::cream(), cx, |app, who, cx| app.study_speaker(who, cx)))
-        });
-    let which = div()
-        .flex()
-        .gap(px(3.))
-        .p(px(3.))
-        .rounded_lg()
-        .bg(theme::well())
-        .child(side("lab-before", if lab.live { "The mic" } else { "As recorded" }, !lab.processed, before(), false, cx))
-        .child(side("lab-after", "With studio sound", lab.processed, after(), true, cx));
-    // Over the picture and not in it, where they would cover the pitch.
-    let bar = div().flex().flex_wrap().flex_none().items_center().justify_between().gap_3().child(left).child(which);
     let picture = page::filled(div())
         .relative()
         .h(px(stage_height(live && !app.state.recorder.recording, f32::from(window.viewport_size().height))))
@@ -171,7 +157,64 @@ fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             div().absolute().top(px(14.)).left(px(18.)).max_w(px(400.)).child(place(app, at))
         }))
         .when(!there, |s| s.child(empty(app, cx)));
-    page::filled(div()).flex().flex_col().gap_3().child(bar).child(picture)
+    picture
+}
+
+/// What is looked at, and which of the two sounds is seen and heard.
+fn switches(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> (Div, Div) {
+    let lab = &app.lab;
+    let sources = [(true, "Live".into()), (false, "A recording".into())];
+    let names: Vec<(SharedString, bool)> = app
+        .recordings
+        .iter()
+        .map(|r| (format!("{}, {}", r.name, duration(r.duration_secs)).into(), Some(&r.dir) == lab.dir.as_ref()))
+        .collect();
+    let left = div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(choices("lab-source", sources, &lab.live, theme::cream(), cx, |app, live, cx| app.go_live(live, cx)))
+        // The list of recordings stands beside the page in every window but a small one.
+        .when(!lab.live && !names.is_empty() && Width::of(window) == Width::Small, |s| {
+            let shown = app.recording().map_or("Choose a recording".into(), |r| r.name.clone());
+            s.child(menu(app, "lab-recording", shown, names, cx, |app, i, cx| {
+                let dir = app.recordings.get(i).map(|r| r.dir.clone());
+                app.select_recording(dir, cx);
+            }))
+        })
+        // A call has a track for each side. Its words, its sound and what is measured are always of one of them.
+        .when_some(lab.speaker.filter(|_| !lab.live), |s, speaker| {
+            let sides = [(Who::You, "You".into()), (Who::Them, "Them".into())];
+            s.child(choices("lab-speaker", sides, &speaker, theme::cream(), cx, |app, who, cx| app.study_speaker(who, cx)))
+        });
+    let which = div()
+        .flex()
+        .gap(px(3.))
+        .p(px(3.))
+        .rounded_lg()
+        .bg(theme::well())
+        .child(side("lab-before", if lab.live { "The mic" } else { "As recorded" }, !lab.processed, before(), false, cx))
+        .child(side("lab-after", "With studio sound", lab.processed, after(), true, cx));
+    (left, which)
+}
+
+/// Whose sound the dials stand on, and the way to give it to everyone.
+fn whose(app: &MicApp, dark: bool, cx: &mut Context<MicApp>) -> Div {
+    let words = |words: String| div().text_size(px(14.5)).child(words);
+    let row = div().flex().items_center().gap_3();
+    if app.lab.studio == app.studio {
+        return row.child(words("Everyone hears this sound now.".into()));
+    }
+    let name = match &app.lab.origin {
+        Origin::Mine | Origin::Own => "your changed sound".to_owned(),
+        Origin::Fitted => "the sound fitted to this voice".to_owned(),
+        Origin::Preset(name) => format!("\"{name}\""),
+    };
+    let look = if dark { Look::InkChosen } else { Look::Lit(theme::amber()) };
+    row.child(words(format!("Only you hear {name}. Others hear \"{}\".", app.sound_name().0))).child(
+        button("use-try", Some("check"), "Use it for everyone", look, cx, |app, _, cx| app.use_try(cx))
+            .tooltip(tip("Every app that uses the mic hears it from then on.")),
+    )
 }
 
 /// One of the two sounds, large enough to hit without looking.
@@ -513,9 +556,9 @@ fn transport(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> Div {
     ];
     let about = match app.lab.through {
         _ if on && app.lab.through == Through::Plain => "Switch between the two sounds above. Both are equally loud.",
-        Through::Plain => "Play, or click a place in the landscape to hear it from there. Drag to look around.",
-        Through::Call => "Sent through Opus at 32 kbit/s, where calls in a browser start, to good headphones.",
-        Through::Laptop => "Sent as a call and played by small speakers, which have no low notes.",
+        Through::Plain => "Play, or click the landscape to hear that place. Drag to turn it.",
+        Through::Call => "As a call in a browser sends it, to good headphones.",
+        Through::Laptop => "A call on small speakers, which have no low notes.",
         Through::Phone => "The narrow band of a telephone, 300 to 3400 Hz.",
     };
     div()
@@ -528,7 +571,7 @@ fn transport(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> Div {
         .child(
             div()
                 .flex_1()
-                .min_w(px(460.))
+                .min_w(px(446.))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -558,7 +601,7 @@ fn strip(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> impl IntoElem
         .debug_selector(|| "lab-strip".into())
         .relative()
         .flex_1()
-        .min_w(px(300.))
+        .min_w(px(200.))
         .h(px(64.))
         .p_2()
         .rounded_md()
@@ -586,20 +629,20 @@ fn strip(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> impl IntoElem
 }
 
 /// The studio sound that is tried on the recording.
-fn sounds(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
+/// `side` is how wide a dial is. Small ones stand under a row that says whose sound it is, large ones say it here.
+fn sounds(app: &MicApp, small: bool, side: f32, cx: &mut Context<MicApp>) -> Div {
     let lab = &app.lab;
     let study = lab.study.as_deref();
     let fitted = study.and_then(|s| s.fitted.clone());
     let presets = presets(app);
     let skin = on_plate();
-    let same = lab.studio == app.studio;
     let module = |module: Module| {
         let amount = module.read(&lab.studio);
         (Control::Try(module), if lab.studio.on && amount.on { amount.amount } else { 0.0 })
     };
     let band = |i: usize| (Control::TryBand(i), if lab.studio.on && lab.studio.eq.on { lab.studio.eq.bands[i].gain } else { 0.0 });
     let dials = [module(Module::Clean), module(Module::Deess), band(0), band(1), band(2), band(3), band(4), module(Module::Steady)]
-        .map(|(control, value)| dial(control, Some(value), 58., skin, cx));
+        .map(|(control, value)| dial_in(side.max(DIAL_WIDTH), control, Some(value), side, skin, cx));
     let chosen = |on: bool| if on { Look::InkChosen } else { Look::Ink };
     let mut row = div().flex().flex_wrap().items_center().gap_2().child(
         button("try-mine", None, "What everyone hears now", chosen(lab.origin == Origin::Mine), cx, |app, _, cx| {
@@ -627,36 +670,51 @@ fn sounds(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
         }));
     }
     plate(after())
-        .p_5()
-        .gap_4()
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .min_h(px(32.))
-                .gap_4()
-                .child(title("Try a studio sound", 26.).flex_none())
-                .child(div().flex_1().min_w(px(240.)).text_size(px(14.5)).child(
-                    "Turn a dial and watch the landscape change. Only you hear it, until you take it into use.",
-                ))
-                .child(if same {
-                    div().text_size(px(14.5)).child("In use now").into_any_element()
-                } else {
-                    button("use-try", Some("check"), "Use this sound", Look::InkChosen, cx, |app, _, cx| app.use_try(cx))
-                        .tooltip(tip("Every app that uses the mic hears it from then on."))
-                        .into_any_element()
-                }),
-        )
-        .child(row)
-        .child(if small {
-            // Four by two, so that none stands alone.
-            let mut dials = dials.into_iter();
-            let rows = [(); 2].map(|()| div().flex().children(dials.by_ref().take(4).map(|d| div().flex_1().flex().justify_center().child(d))));
-            div().flex().flex_col().gap_3().children(rows)
-        } else {
-            div().flex().justify_between().gap_2().children(dials)
+        .p(px(if side > 60. { 20. } else { 16. }))
+        .gap(px(if side > 60. { 16. } else { 12. }))
+        .when(side > 60., |s| {
+            s.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .min_h(px(32.))
+                    .gap_4()
+                    .child(title("Try a studio sound", 26.).flex_none())
+                    .child(whose(app, true, cx)),
+            )
         })
+        .child(row)
+        .child(grouped(dials, small))
+}
+
+/// The dials by what they are for. Each takes the room of its dials, so that all of them are equally far apart.
+fn grouped(dials: [AnyElement; 8], small: bool) -> Div {
+    let mut dials = dials.into_iter();
+    let mut group = |name: &'static str, count: usize, of: f32| {
+        div()
+            .flex_basis(relative(count as f32 / of))
+            .flex_shrink_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_1()
+            .pt_1()
+            .pb_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::ink().opacity(0.3))
+            .child(div().px_1().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(name))
+            .child(div().flex().children(dials.by_ref().take(count).map(|d| div().flex_1().min_w_0().flex().justify_center().child(d))))
+    };
+    let of = if small { 3. } else { 8. };
+    let (clean, tone, level) = (group("Clean up", 2, of), group("Tone", 5, if small { 5. } else { 8. }), group("Level", 1, of));
+    if small {
+        return div().flex().flex_col().gap_2().child(div().flex().gap_2().child(clean).child(level)).child(tone);
+    }
+    div().flex().gap_3().child(clean).child(tone).child(level)
 }
 
 struct Reading {
@@ -773,7 +831,11 @@ fn list(study: &Study) -> Vec<Reading> {
         };
         list.push(Reading {
             name: "Room",
-            says: format!("{kind} A sound dies away in {echo:.1} seconds. No setting takes echo out."),
+            says: if echo < 0.15 {
+                "So little echo that it is too short to measure.".into()
+            } else {
+                format!("{kind} A sound dies away in {echo:.1} seconds. No setting takes echo out.")
+            },
             marks: vec![(along(echo, 0.0, 1.2), theme::cream())],
             range: None,
             ends: ["Dry", "Echoing"],
@@ -929,16 +991,25 @@ fn tone(study: &Study, theirs: bool) -> Div {
     let says = if theirs { of_them(&says) } else { says };
     let early = !study.portrait.is_enough();
     let graph = canvas(|_, _, _| (), move |area, (), window, cx| {
-        let wide = f32::from(area.size.width);
+        // The names of the levels stand left of the curves.
+        const NAMES: f32 = 62.0;
+        let wide = f32::from(area.size.width) - NAMES;
         let (low, high) = (tone[0].0.ln(), tone[tone.len() - 1].0.ln());
         let at = |freq: f32, db: f32| {
-            let x = area.left() + px((freq.ln() - low) / (high - low) * wide);
+            let x = area.left() + px(NAMES + (freq.ln() - low) / (high - low) * wide);
             let y = area.center().y - area.size.height * (db.clamp(-15.0, 15.0) / 32.0);
             point(x, y)
         };
         // Within 3 dB nobody would call it different.
         let usual = Bounds::from_corners(at(tone[0].0, 3.0), at(tone[tone.len() - 1].0, -3.0));
         window.paint_quad(fill(usual, theme::text().opacity(0.09)));
+        for db in [-10.0, 0.0, 10.0] {
+            let place = at(tone[0].0, db);
+            let line = Bounds::new(place, size(px(wide), px(1.)));
+            window.paint_quad(fill(line, theme::text().opacity(if db == 0.0 { 0.22 } else { 0.08 })));
+            let label = if db == 0.0 { "0 dB".to_owned() } else { format!("{db:+.0} dB") };
+            paint_text(label.into(), 13.5, theme::dim(), [f32::from(area.left()) + 10.0, f32::from(place.y) - 9.0], window, cx);
+        }
         for (which, colour) in [(0, before()), (1, after())] {
             let mut path = gpui::PathBuilder::stroke(px(3.));
             for (i, (freq, db)) in tone.iter().enumerate() {
@@ -966,20 +1037,20 @@ fn tone(study: &Study, theirs: bool) -> Div {
                 .gap_3()
                 .child(title("Tone", 20.).w(px(78.)).flex_none())
                 .child(div().flex_1().min_w(px(300.)).text_size(px(15.)).child(says))
-                .child(key("Usual speech", theme::text().opacity(0.3)))
-                .child(key("As recorded", before()))
-                .child(key("With studio sound", after())),
+                .child(key("Usual speech, within 3 dB", theme::text().opacity(0.16), 12.))
+                .child(key("As recorded", before(), 4.))
+                .child(key("With studio sound", after(), 4.)),
         )
         .when(early, |s| s.opacity(0.75))
         .child(div().h(px(170.)).rounded_md().bg(theme::well()).overflow_hidden().child(graph.size_full()))
 }
 
-fn key(name: &'static str, colour: Hsla) -> Div {
+fn key(name: &'static str, colour: Hsla, high: f32) -> Div {
     div()
         .flex()
         .items_center()
         .gap_2()
         .text_size(px(14.))
-        .child(div().w(px(18.)).h(px(4.)).rounded_full().bg(colour))
+        .child(div().w(px(18.)).h(px(high)).rounded(px(2.)).bg(colour))
         .child(name)
 }

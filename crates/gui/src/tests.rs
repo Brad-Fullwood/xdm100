@@ -1685,7 +1685,7 @@ fn the_voice_page_draws_a_recording_at_every_size(cx: &mut TestAppContext) {
     for (width, height) in [(1280., 3600.), (1160., 3600.), (760., 3600.)] {
         cx.simulate_resize(size(px(width), px(height)));
         cx.run_until_parked();
-        for id in ["land", "lab-before", "lab-after", "lab-play", "lab-strip", "try-fitted", "lab-record"] {
+        for id in ["land", "lab-before", "lab-after", "lab-play", "lab-strip", "try-fitted", "lab-part-1"] {
             let at = centre(cx, id);
             assert!(at.x < px(width) && at.x > px(0.), "{id} is off the edge at {width}");
         }

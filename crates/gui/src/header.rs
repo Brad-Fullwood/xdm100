@@ -407,7 +407,8 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .children(effects(app, small, cx))
         .child(who(app, small, if huge(window) { 420. } else if roomy(window) { 150. } else { 0. }, cx))
         .child(sound(app, small, cx))
-        .child(record(app, small, cx))
+        // The Library has a large one of its own.
+        .when(small || !matches!(app.page, Page::Recordings | Page::Voice), |s| s.child(record(app, small, cx)))
 }
 
 fn state(app: &MicApp, there: bool, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {

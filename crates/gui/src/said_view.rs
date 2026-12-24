@@ -97,6 +97,7 @@ impl MicApp {
 
     /// Open the recording at this sentence and play from there.
     pub(crate) fn open_said(&mut self, dir: PathBuf, sentence: &Sentence, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_open = false;
         if self.selected_recording.as_ref() != Some(&dir) {
             self.select_recording(Some(dir.clone()), cx);
         }

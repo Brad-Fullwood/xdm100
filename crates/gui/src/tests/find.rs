@@ -113,7 +113,7 @@ fn the_empty_box_shows_what_fits_now(cx: &mut TestAppContext) {
     assert!(is_open(&app, cx));
     let parts = ["Now", "Change your sound", "Start"].map(|part| cx.debug_bounds(Box::leak(format!("find-part-{part}").into_boxed_str())).unwrap().top());
     assert!(parts[0] < parts[1] && parts[1] < parts[2], "in a call the sounds come before what could be started: {parts:?}");
-    assert!(on_screen(cx, "find-keys") && !on_screen(cx, "find-10"));
+    assert!(on_screen(cx, "find-keys") && !on_screen(cx, "find-13"));
     // Mute, notes, and then the sounds.
     cx.simulate_keystrokes("down down down enter");
     assert_eq!(app.read_with(cx, |app, _| app.base.clone()).as_deref(), Some("Late night"));

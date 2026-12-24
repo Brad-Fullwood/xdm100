@@ -156,6 +156,9 @@ fn found_sentences_fit_at_every_size(cx: &mut TestAppContext) {
     for (width, height) in [(2196., 1648.), (1896., 1000.), (1280., 760.), (760., 540.)] {
         cx.simulate_resize(size(px(width), px(height)));
         cx.run_until_parked();
+        if width < 1000. {
+            click(cx, "show-list");
+        }
         let row = cx.debug_bounds("found-0").unwrap();
         assert!(row.right() < px(width) && row.size.height < px(50.), "{row:?} at {width}");
     }
@@ -170,8 +173,7 @@ fn a_small_window_goes_up_to_the_text(cx: &mut TestAppContext) {
     tell(&app, cx, Event::Transcript { dir: "/recordings/three".into(), transcript: Some(other()) });
     cx.simulate_resize(size(px(760.), px(540.)));
     cx.run_until_parked();
-    let below = cx.debug_bounds("found-0").unwrap().top();
-    assert!(below > px(540.), "the list is under the recording");
+    click(cx, "show-list");
     let wheel = |cx: &mut VisualTestContext, by: f32| {
         cx.simulate_event(gpui::ScrollEvent {
             position: point(px(754.), px(400.)),
@@ -188,7 +190,7 @@ fn a_small_window_goes_up_to_the_text(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let text = cx.debug_bounds("transcript").unwrap();
-    assert!(text.top() > px(60.) && text.top() < px(400.), "{text:?}");
+    assert!(text.top() > px(60.) && text.bottom() < px(540.), "{text:?}");
     // The other pages keep their own place.
     app.update(cx, |app, cx| app.open_page(Page::Calls, cx));
     cx.run_until_parked();

@@ -337,6 +337,10 @@ pub struct MicApp {
     pub(crate) mending: Option<crate::dictation_view::Mending>,
     pub(crate) dictation: dictation_view::Session,
     pub(crate) show_keys: bool,
+    /// The first words of recordings that were written down.
+    pub(crate) openings: std::collections::HashMap<PathBuf, String>,
+    /// The list of recordings shows in the place of the open one, in a narrow window.
+    pub(crate) list_open: bool,
     /// The steps of a firmware update are shown although nothing is new.
     pub(crate) update_tool: bool,
     pub(crate) facts: firmware_view::Facts,
@@ -502,6 +506,8 @@ impl MicApp {
             mending: None,
             dictation: Default::default(),
             show_keys: false,
+            openings: Default::default(),
+            list_open: false,
             update_tool: false,
             facts: Default::default(),
             log_saved: None,
@@ -684,6 +690,7 @@ impl MicApp {
                     self.beside_take = false;
                 }
                 self.recordings = list;
+                self.read_openings(cx);
                 self.look_at_voice();
                 self.follow_call(cx);
                 self.ask_said();
@@ -721,7 +728,8 @@ impl MicApp {
                 self.follow_call(cx);
             }
             Update::Service(Event::Transcript { dir, transcript }) => {
-                if transcript.is_some() {
+                if let Some(transcript) = &transcript {
+                    self.openings.extend(recordings_view::opening(transcript).map(|words| (dir.clone(), words)));
                     self.text_is_there(&dir);
                 }
                 self.receive_transcript(dir, transcript);
@@ -1075,6 +1083,7 @@ impl MicApp {
     }
 
     pub(crate) fn select_recording(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.list_open = false;
         self.beside_take = dir.is_some() && self.state.recorder.recording;
         self.selected_recording = dir;
         self.export_result = None;

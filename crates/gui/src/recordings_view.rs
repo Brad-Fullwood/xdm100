@@ -13,12 +13,13 @@ use gpui::{
     Bounds, Context, Div, FontWeight, Hsla, MouseButton, MouseDownEvent, Role, Stateful, Window, canvas,
     div, fill, point, prelude::*, px, relative, size,
 };
+use std::path::PathBuf;
 use xdm100_core::{
     ipc::Request,
     marks,
     mixer::{Mix, Tracks},
     recording::{ExportFormat, ExportPreset, RecordingEntry},
-    words::{Said, Who},
+    words::{Said, Transcript, Who},
 };
 
 /// Which recordings the list shows.
@@ -36,7 +37,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let making = app.state.recorder.recording && !(app.beside_take && entry.is_some());
     if let Some(entry) = entry.filter(|_| page::grand(window) && !making && !app.reading.is_bare()) {
         // The wave over the whole width, and under it the text with what belongs to it.
-        let wave = panel().gap_4().child(head(app, Some(entry), window, cx)).child(listen(app, entry, 170., cx));
+        let wave = panel().gap_4().child(head(app, Some(entry), vec![], window, cx)).child(listen(app, entry, 170., cx));
         let text = panel().child(
             transcript_view::render(app, entry, window, cx).pt_0().border_0().id("what-was-said").anchor_scroll(Some(app.finding.text.clone())),
         );
@@ -55,7 +56,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         _ if making => now(app, window, cx),
         Some(entry) => panel()
             .gap_4()
-            .child(head(app, Some(entry), window, cx))
+            .child(head(app, Some(entry), vec![], window, cx))
             .when(compact && app.reading.export_open, |s| s.child(share(app, entry, true, cx).p_0().flex_none()))
             .child(listen(app, entry, wave_height(app, width, window), cx))
             .child(transcript_view::render(app, entry, window, cx).id("what-was-said").anchor_scroll(Some(app.finding.text.clone()))),
@@ -70,7 +71,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     // A copy of what is still being recorded cannot be made.
     let share = entry.filter(|_| !making && !compact).map(|entry| share(app, entry, width == Width::Middle, cx));
     match width {
-        Width::Small => page::stack().child(recorder(app, true, cx)).child(main).child(shelf(app, true, window, cx)),
+        Width::Small => page::stack().child(recorder(app, true, cx)).child(if !making && (app.list_open || (entry.is_none() && !app.recordings.is_empty())) { shelf(app, true, window, cx) } else { main }),
         Width::Middle => page::columns()
             .child(library_column(app, window, cx))
             .child(page::column("library-main", None).child(filled(main)).children(share.map(Styled::flex_none))),
@@ -97,7 +98,7 @@ fn wave_height(app: &MicApp, width: Width, window: &Window) -> f32 {
 pub fn library_column(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Stateful<Div> {
     page::column("library-list", Some(340.))
         .child(recorder(app, false, cx).flex_none())
-        .child(shelf(app, false, window, cx).flex_none())
+        .child(shelf(app, false, window, cx).map(|s| if page::tall(window) { filled(s) } else { s.flex_none() }))
 }
 
 fn recorder(app: &MicApp, compact: bool, cx: &mut Context<MicApp>) -> Div {
@@ -355,12 +356,13 @@ fn progress(app: &MicApp, entry: &RecordingEntry) -> Option<f32> {
 }
 
 /// The name of what is open, what it is looked at as, and what can be done with it.
-pub fn head(app: &MicApp, entry: Option<&RecordingEntry>, window: &Window, cx: &mut Context<MicApp>) -> Div {
+/// `between` stands in the same row, where the window is wide enough.
+pub fn head(app: &MicApp, entry: Option<&RecordingEntry>, between: Vec<Div>, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let views = [(Page::Recordings, "Listen and read".into()), (Page::Voice, "Voice".into())];
     let view = choices("library-view", views, &app.page, theme::cream(), cx, |app, page, cx| app.open_page(page, cx));
     let row = div().flex().flex_none().flex_wrap().items_center().justify_between().gap_3();
     let Some(entry) = entry else {
-        return row.child(title("Your voice", 26.)).child(view);
+        return row.child(title("Your voice", 26.)).children(between).child(view);
     };
     let sure = app.confirm == Some(Confirm::DeleteRecording(entry.dir.clone()));
     let (folder, doomed) = (entry.dir.clone(), entry.dir.clone());
@@ -431,15 +433,13 @@ pub fn head(app: &MicApp, entry: Option<&RecordingEntry>, window: &Window, cx: &
                 .tooltip(tip("Delete this recording")),
             )
     };
-    // On a narrow window the list of recordings is far below the transcript, so the way to another one is here.
     let others = (crate::header::narrow(window) && app.page == Page::Recordings && app.recordings.len() > 1).then(|| {
-        let names = app.recordings.iter().map(|r| (format!("{}, {}", r.name, duration(r.duration_secs)).into(), r.dir == entry.dir)).collect();
-        menu(app, "library-recording", "Another recording".to_owned(), names, cx, |app, i, cx| {
-            let dir = app.recordings.get(i).map(|r| r.dir.clone());
-            app.select_recording(dir, cx);
+        button("show-list", Some("search"), "Find another", Look::Quiet, cx, |app, _, cx| {
+            app.list_open = true;
+            cx.notify();
         })
     });
-    row.child(div().min_w_0().child(name).child(note(facts.join(", ")))).children(others).child(actions)
+    row.child(div().min_w_0().child(name).child(note(facts.join(", ")))).children(others).children(between).child(actions)
 }
 
 /// Whether it holds the notes of a call.
@@ -711,6 +711,42 @@ fn share(app: &MicApp, entry: &RecordingEntry, strip: bool, cx: &mut Context<Mic
 }
 
 /// Every recording, by day, with a way to find one.
+/// How the talk in it begins.
+pub fn opening(transcript: &Transcript) -> Option<String> {
+    let words = transcript.said.iter().map(Said::text).find(|text| !text.trim().is_empty())?;
+    Some(words.trim().chars().take(120).collect())
+}
+
+/// The list shows as many recordings with their first words. Older ones only have a name.
+const OPENINGS: usize = 60;
+
+impl MicApp {
+    /// Reads how the newest recordings begin, away from the window's own thread.
+    pub(crate) fn read_openings(&mut self, cx: &mut Context<Self>) {
+        let missing = self.recordings.iter().take(OPENINGS).map(|r| r.dir.clone()).filter(|dir| !self.openings.contains_key(dir));
+        let missing: Vec<_> = missing.collect();
+        if missing.is_empty() {
+            return;
+        }
+        let read = cx.background_executor().spawn(async move {
+            let one = |dir: PathBuf| {
+                let text = std::fs::read(dir.join("transcript.json")).ok()?;
+                let words = opening(&serde_json::from_slice(&text).ok()?)?;
+                Some((dir, words))
+            };
+            missing.into_iter().filter_map(one).collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            let _ = this.update(cx, |app, cx| {
+                app.openings.extend(read);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
 fn shelf(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let wanted = app.library_search.trim().to_lowercase();
     let fits = |entry: &RecordingEntry| {
@@ -718,7 +754,8 @@ fn shelf(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -
     };
     let found: Vec<(usize, &RecordingEntry)> = app.recordings.iter().enumerate().filter(|(_, r)| fits(r)).collect();
     let kinds = [(Kind::All, "All".into()), (Kind::Yours, "Yours".into()), (Kind::Calls, "Calls".into())];
-    let mut list = div().flex().flex_col().gap_1();
+    let roomy = page::tall(window);
+    let mut list = div().flex().flex_col().gap(px(if roomy { 8. } else { 4. }));
     let mut day = String::new();
     for (i, entry) in &found {
         let i = *i;
@@ -764,7 +801,10 @@ fn shelf(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -
                         .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(entry.name.clone()))
                         .child(div().text_size(px(13.)).text_color(soft).child(format!("{}, {}", when::clock(entry.created_unix), duration(entry.duration_secs)))),
                 )
-                .child(div().w_full().h(px(22.)).child(waveform(entry.peaks.clone(), None, soft, vec![], vec![]))),
+                .children(app.openings.get(&entry.dir).filter(|_| roomy).map(|words| {
+                    div().w_full().truncate().text_size(px(13.5)).line_height(px(18.)).text_color(soft).child(words.clone())
+                }))
+                .child(div().w_full().h(px(if roomy { 32. } else { 22. })).child(waveform(entry.peaks.clone(), None, soft, vec![], vec![]))),
         );
     }
     let some = app.recordings.len() > 1;

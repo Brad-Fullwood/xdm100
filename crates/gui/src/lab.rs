@@ -43,6 +43,8 @@ const GROW: f32 = 1.2;
 
 pub struct Lab {
     pub live: bool,
+    /// What was measured shows in the place of the dials, where a window has no room for both.
+    pub about: bool,
     /// Live only until there is a recording.
     waits: bool,
     /// The recording that was asked for.
@@ -71,6 +73,7 @@ impl Lab {
     pub fn new() -> Self {
         Self {
             live: false,
+            about: false,
             waits: false,
             dir: None,
             speaker: None,

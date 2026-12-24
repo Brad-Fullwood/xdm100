@@ -146,7 +146,8 @@ impl Camera {
         let (across, up) = (wide.max(60.0) / (right - left), (h - words - if eye.stretch > 1.0 { TITLE } else { 0.0 }).max(40.0) * 0.97 / (bottom - top));
         // It may be drawn taller than true too, so that it fills a high picture.
         let up = up.min(across * if eye.stretch > 1.0 { 2.0 } else { 1.5 });
-        camera.zoom = [across.min(up * eye.stretch), up];
+        // Without a scale at its sides it may be drawn up to twice as wide as true, to fill a low picture.
+        camera.zoom = [across.min(up * if eye.stretch > 1.0 { eye.stretch } else { 2.0 }), up];
         camera.middle = [
             centre - camera.zoom[0] * (left + right) / 2.0,
             h - words - camera.zoom[1] * bottom,

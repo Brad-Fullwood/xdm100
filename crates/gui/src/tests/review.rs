@@ -153,8 +153,12 @@ fn a_recording_opened_while_one_is_made_is_shown(cx: &mut TestAppContext) {
 fn a_narrow_library_has_the_way_to_another_recording_at_the_top(cx: &mut TestAppContext) {
     let (app, _sent, cx) = open(cx, OLD, Page::Recordings);
     tell(&app, cx, Event::Recordings(vec![recording("two", 2), recording("one", 1)]));
-    assert!(!on_screen(cx, "library-recording"), "the list is beside it on a wide window");
+    assert!(!on_screen(cx, "show-list"), "the list is beside it on a wide window");
     cx.simulate_resize(size(px(760.), px(540.)));
     cx.run_until_parked();
-    assert!(on_screen(cx, "library-recording"));
+    assert!(!on_screen(cx, "library-search"));
+    click(cx, "show-list");
+    assert!(on_screen(cx, "library-search"), "the whole list, with its search");
+    click(cx, "recording-1");
+    assert!(!on_screen(cx, "library-search") && on_screen(cx, "show-list"));
 }

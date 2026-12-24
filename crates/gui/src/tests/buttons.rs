@@ -398,8 +398,10 @@ fn the_voice_page_goes_live_shows_words_and_tries_saved_sounds(cx: &mut TestAppC
     });
     cx.run_until_parked();
     requests(&sent);
+    click(cx, "lab-part-1");
     click(cx, "lab-words");
     assert!(requests(&sent).contains(&Request::Transcribe("/recordings/one".into())));
+    click(cx, "lab-part-0");
     let origin = |cx: &mut VisualTestContext| app.read_with(cx, |app, _| app.lab.origin.clone());
     let first = origin(cx);
     click(cx, "try-preset-0");

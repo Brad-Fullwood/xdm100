@@ -59,7 +59,7 @@ fn the_settings_keep_their_controls_at_every_size(cx: &mut TestAppContext) {
             let at = centre(cx, id);
             assert!(at.x < px(width) && at.x > px(0.), "{id} is off the edge at {width}");
         }
-        assert_eq!(on_screen(cx, "lately"), height > 1300. && width > 1000., "the log at {width}");
+        assert_eq!(on_screen(cx, "lately"), (height > 1300. && width > 1000.) || width > 1700., "the log at {width}");
         assert_eq!(on_screen(cx, "show-keys"), height < 920. || width < 1000., "folded keys at {width}");
     }
 }

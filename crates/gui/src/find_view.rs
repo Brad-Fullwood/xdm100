@@ -14,13 +14,14 @@ use std::path::PathBuf;
 use xdm100_core::{
     ipc::Request,
     mixer::Source,
+    recording::RecordingEntry,
     said::{Found, Hit, Query, Sentence},
     transcript::clock,
     words::{Dictation, Model},
 };
 
 /// With an empty box: what fits now, and no more than can be taken in at a glance.
-const FEW: usize = 10;
+const FEW: usize = 13;
 /// How high a row of one line is, and the edge around all of them.
 const ROW: f32 = 40.0;
 const EDGE: f32 = 6.0;
@@ -33,6 +34,8 @@ const SOUNDS: usize = 6;
 const BARE: usize = 5;
 /// Recordings are found by a word of their name, and the Library lists them all.
 const RECORDINGS: usize = 12;
+/// The newest ones that show before anything is typed.
+const RECENT: usize = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Act {
@@ -80,7 +83,7 @@ fn list_height(window: &Window) -> f32 {
 
 /// How many rows are shown at once with an empty box, so that none is cut in half.
 fn few(window: &Window) -> usize {
-    let parts = if high(window) { 3.0 * PART } else { 0.0 };
+    let parts = if high(window) { 4.0 * PART } else { 0.0 };
     FEW.min(((list_height(window) - 2.0 * EDGE - parts) / ROW) as usize)
 }
 
@@ -395,7 +398,7 @@ fn sounds(app: &MicApp, all: bool) -> Vec<Row> {
             _ => sound_view::purpose(app, &name),
         };
         let also = if name.starts_with("RØDE") { "rode preset voice" } else { "preset voice" };
-        rows.push(Row::new(act, "audio-waveform", name, "Sound", also).lead("Use the sound").detail(detail));
+        rows.push(Row::new(act, "audio-waveform", name, "Sound", also).lead("Use").detail(detail));
     }
     rows
 }
@@ -455,12 +458,21 @@ fn steps(app: &MicApp) -> Vec<Row> {
 }
 
 /// With an empty box.
+fn open_recording(entry: &RecordingEntry) -> Row {
+    Row::new(Act::Recording(entry.dir.clone()), "audio-lines", entry.name.clone(), "Recording", "")
+        .lead("Open")
+        .detail(when::short_date(entry.created_unix))
+}
+
 fn at_once(app: &MicApp, few: usize) -> Vec<Row> {
     let [first, later] = deeds(app);
+    let recent: Vec<Row> = app.recordings.iter().take(RECENT).map(open_recording).collect();
     let mut sounds = sounds(app, false);
-    sounds.truncate(SOUNDS);
+    // The deeds and the recordings are fewer, and all of them show.
+    sounds.truncate(few.saturating_sub(first.len() + later.len() + recent.len()).clamp(2, SOUNDS));
     let (now, sounds, later) = (("Now", first), ("Change your sound", sounds), ("Start", later));
     let mut parts = if app.call.is_some() { vec![now, sounds, later] } else { vec![now, later, sounds] };
+    parts.push(("Newest recordings", recent));
     if parts.iter().map(|(_, rows)| rows.len()).sum::<usize>() < BARE {
         parts.push(("Go to", pages(app)));
     }
@@ -489,11 +501,7 @@ fn fitting(app: &MicApp, find: &Finder) -> Vec<Row> {
     rows.sort_by_key(|(place, _)| *place);
     let mut rows: Vec<Row> = rows.into_iter().map(|(_, row)| row).collect();
     let named = |name: &str| fits(&find.typed, name, "open recording");
-    let recordings = app.recordings.iter().filter(|entry| named(&entry.name).is_some()).take(RECORDINGS).map(|entry| {
-        Row::new(Act::Recording(entry.dir.clone()), "audio-lines", entry.name.clone(), "Recording", "")
-            .lead("Open")
-            .detail(when::short_date(entry.created_unix))
-    });
+    let recordings = app.recordings.iter().filter(|entry| named(&entry.name).is_some()).take(RECORDINGS).map(open_recording);
     // Before the sounds: Enter on a word that names both must open something, not change the voice in a call.
     let sounds = rows.iter().position(|row| matches!(row.act, Act::Sound(_))).unwrap_or(rows.len());
     rows.splice(sounds..sounds, recordings);
