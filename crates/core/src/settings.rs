@@ -216,12 +216,15 @@ pub fn read<T: for<'a> Deserialize<'a>>(path: &Path) -> Result<Option<T>> {
             Ok(value) => Ok(Some(value)),
             // A file that a full disk or a crash damaged must not keep the service from starting: the microphone
             // would then have no sound at all. It is set aside, not deleted, and the defaults are used.
-            Err(e) => {
+            // Only a file that is cut off or not JSON at all. One with a value this version does not know, from a
+            // newer one, is whole, and stays where it is with the error.
+            Err(e) if matches!(e.classify(), serde_json::error::Category::Syntax | serde_json::error::Category::Eof) => {
                 let aside = path.with_extension("damaged");
                 eprintln!("{} cannot be read ({e}). It is kept as {} and left out.", path.display(), aside.display());
                 fs::rename(path, &aside).with_context(|| format!("set {} aside", path.display()))?;
                 Ok(None)
             }
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
         },
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),

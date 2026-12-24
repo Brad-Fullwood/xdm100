@@ -357,6 +357,10 @@ impl MicApp {
     }
 
     pub(crate) fn play_from(&mut self, seconds: f64) {
+        // A recording that is being made would hear it.
+        if self.play_position().is_none() && self.state.recorder.recording {
+            return;
+        }
         if self.play_position().is_none()
             && let Some(entry) = self.recording()
         {

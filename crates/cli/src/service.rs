@@ -327,7 +327,7 @@ impl Service {
         // First, or a recording that is levelled as soon as it stops is not seen as a new one.
         self.sync_words();
         self.words.new_recordings(&list);
-        xdm100_audio::recorder::backfill_analysis(&list);
+        xdm100_audio::recorder::backfill_analysis(&list, self.state.recorder.recording);
         self.broadcast(&Event::Recordings(list), |_| true);
     }
 
@@ -1072,7 +1072,7 @@ mod tests {
         client.set_nonblocking(true).unwrap();
         let mut peer = Peer { stream, pending: vec![], unsent: vec![], meters: false, spectrum: false, study: false };
         let (piece, mut requests, mut kept) = (vec![b'x'; 1 << 16], vec![], true);
-        for _ in 0..(3 * REQUEST_MAX >> 16) {
+        for _ in 0..((3 * REQUEST_MAX) >> 16) {
             let _ = client.write(&piece);
             kept = kept && peer.read(&mut requests);
             assert!(peer.pending.len() <= REQUEST_MAX + (1 << 16), "{} bytes are held", peer.pending.len());

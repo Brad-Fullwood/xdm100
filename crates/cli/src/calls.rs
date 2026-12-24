@@ -498,9 +498,10 @@ impl Calls {
         let recorded = live.recorder.as_mut().map(|r| r.stop(true));
         let recording = match recorded {
             Some(Ok(entry)) => entry.map(|e| e.dir),
+            // What was saved of them is still there, so the call keeps its link to them.
             Some(Err(e)) => {
                 self.tell(News::Error(format!("The notes of this call: {e:#}")));
-                None
+                live.saved.notes.clone().filter(|dir| dir.join("recording.json").exists())
             }
             None => None,
         };

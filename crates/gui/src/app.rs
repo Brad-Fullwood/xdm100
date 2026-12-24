@@ -236,8 +236,9 @@ fn sane(mut entry: RecordingEntry) -> RecordingEntry {
     const LONGEST: f64 = 7.0 * 24.0 * 3600.0;
     let within = |secs: f64, most: f64| if secs.is_finite() { secs.clamp(0.0, most) } else { 0.0 };
     entry.duration_secs = within(entry.duration_secs, LONGEST);
+    // Not to the length: a recording that was cut off has a length of 0 until its sound is looked at.
     for marker in &mut entry.markers {
-        marker.time_secs = within(marker.time_secs, entry.duration_secs);
+        marker.time_secs = within(marker.time_secs, LONGEST);
     }
     for peak in &mut entry.peaks {
         *peak = if peak.is_finite() { peak.clamp(0.0, 1.0) } else { 0.0 };
