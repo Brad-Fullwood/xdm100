@@ -61,6 +61,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .child(page::column("voice-main", None).child(page::filled(lab)))
 }
 
+/// Seconds between two words that start a new phrase under the landscape.
+const PAUSE: f32 = 0.3;
 /// On a low window the landscape takes at most this part of it, so that Play and the dials under it stay in sight.
 const SHARE: f32 = 0.42;
 /// Less on a laptop with a recording, so that the first measurements are in sight too.
@@ -445,24 +447,40 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from
         return;
     }
     let edge = f32::from(land.area.right()) - 8.0;
-    let dots = text_width(&"…".into(), 16.0, window);
-    let (mut taken, mut left_out) = (f32::MIN, false);
+    let points = 16.0;
+    let front = |t: f32| on(t / secs as f32, 1.0, 0.0);
+    let colour = |start, end| theme::mix(theme::dim(), gpui::white(), land.lit(start, end));
+    let mut places = Vec::new();
+    let mut taken = f32::MIN;
     for (text, start, end) in words {
-        let lit = land.lit(*start, *end);
-        let points = 16.0;
         let wide = text_width(text, points, window);
-        let [x, y] = on((start + end) / 2.0 / secs as f32, 1.0, 0.0);
-        let x = (x - wide / 2.0).max(left + 8.0).min(edge - wide);
-        // One line, in the order they were said. Dots stand for the ones without room.
-        if taken + if left_out { dots + 10.0 } else { 6.0 } > x {
-            if !left_out && taken + 3.0 + dots < edge {
-                paint_text("…".into(), points, theme::dim(), [taken + 3.0, y + 4.0], window, cx);
-            }
-            left_out = true;
-            continue;
+        let x = (front((start + end) / 2.0)[0] - wide / 2.0).max(left + 8.0).min(edge - wide);
+        if x < taken + 6.0 {
+            break;
         }
-        (taken, left_out) = (x + wide, false);
-        paint_text(text.clone(), points, theme::mix(theme::dim(), gpui::white(), lit), [x, y + 4.0], window, cx);
+        places.push(x);
+        taken = x + wide;
+    }
+    if places.len() == words.len() {
+        for ((text, start, end), x) in words.iter().zip(places) {
+            paint_text(text.clone(), points, colour(*start, *end), [x, front(*end)[1] + 4.0], window, cx);
+        }
+        return;
+    }
+    // Without room for each word above its own sound, every phrase stands where it starts and breaks off with dots.
+    let phrases: Vec<_> = words.chunk_by(|a, b| b.1 - a.2 < PAUSE).collect();
+    for (i, phrase) in phrases.iter().enumerate() {
+        let [x, y] = front(phrase[0].1);
+        let x = x.max(left + 8.0);
+        let end = phrases.get(i + 1).map_or(edge, |next| front(next[0].1)[0] - 14.0);
+        let Some(text) = (1..=phrase.len()).rev().find_map(|count| {
+            let said: Vec<_> = phrase[..count].iter().map(|w| w.0.as_ref()).collect();
+            let text = SharedString::from(said.join(" ") + if count < phrase.len() { "…" } else { "" });
+            (x + text_width(&text, points, window) <= end).then_some(text)
+        }) else {
+            continue;
+        };
+        paint_text(text, points, colour(phrase[0].1, phrase[phrase.len() - 1].2), [x, y + 4.0], window, cx);
     }
 }
 
@@ -637,7 +655,7 @@ fn sounds(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
             let rows = [(); 2].map(|()| div().flex().children(dials.by_ref().take(4).map(|d| div().flex_1().flex().justify_center().child(d))));
             div().flex().flex_col().gap_3().children(rows)
         } else {
-            div().flex().justify_between().gap_2().max_w(px(1500.)).children(dials)
+            div().flex().justify_between().gap_2().children(dials)
         })
 }
 

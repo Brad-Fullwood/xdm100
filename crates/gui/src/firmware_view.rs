@@ -150,7 +150,8 @@ fn lately(app: &MicApp) -> Div {
     });
     let empty = app.facts.lately.is_empty();
     panel()
-        .flex_1()
+        // As high as its lines, and it scrolls where the window ends first.
+        .flex_initial()
         .min_h(px(220.))
         .child(title("What happened lately", 22.))
         .child(note("From the log of the last three days, newest first. Save the log above keeps all of it."))
@@ -160,7 +161,7 @@ fn lately(app: &MicApp) -> Div {
                 .debug_selector(|| "lately".into())
                 .flex()
                 .flex_col()
-                .flex_1()
+                .flex_initial()
                 .min_h_0()
                 .overflow_y_scroll()
                 .text_size(px(14.5))
