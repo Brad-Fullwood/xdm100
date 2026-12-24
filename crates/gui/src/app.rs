@@ -327,6 +327,9 @@ pub struct MicApp {
     /// The last minute of every channel of the mixer.
     pub(crate) lanes: Shared<BTreeMap<String, Minute>>,
     pub(crate) mix_meters: BTreeMap<Mix, [Peak; 2]>,
+    /// How the pages whose faders and pictures take the height that is left fit the window.
+    pub(crate) mixer_fit: crate::page::Fitted,
+    pub(crate) pads_fit: crate::page::Fitted,
     pub(crate) presets: BTreeMap<String, Preset>,
     pub(crate) naming: Option<String>,
     /// A sound that gets another name, and what is typed so far.
@@ -474,6 +477,8 @@ impl MicApp {
             compressor: [Peak::new(); 2],
             channel_meters: BTreeMap::new(),
             lanes: Rc::default(),
+            mixer_fit: Default::default(),
+            pads_fit: Default::default(),
             mix_meters: BTreeMap::new(),
             presets,
             naming: None,

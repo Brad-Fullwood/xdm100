@@ -140,27 +140,30 @@ fn ready() -> Vec<(&'static str, u8, Pad)> {
     ]
 }
 
-/// What the page needs of the window's height besides the pads and the picture of a sound.
-const AROUND: f32 = 452.0;
+/// The least that the page needs of the window's height besides the pads and the picture of a sound. They give up what
+/// it needs more.
+const AROUND: f32 = 430.0;
 
-pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
+pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Div {
     let width = Width::of(window);
     let small = width == Width::Small;
-    let room = f32::from(window.viewport_size().height) - AROUND;
+    // Every kind of pad has its own settings under the pads.
+    let shown = app.pads.get(&app.selected_pad).map(|p| Kind::of(&p.action) as u8);
+    let less = app.pads_fit.less((shown, app.confirm.is_some()), window);
+    let room = f32::from(window.viewport_size().height) - AROUND - less;
     // A sound is easy to cut in a picture of this height. The pads get the rest, in two rows.
-    let picture = if small { 110. } else { (room * 0.3).clamp(110., 260.) };
-    let high = if small { 96. } else { ((room - picture) / 2.0).clamp(104., 440.) };
+    let picture = if small { 110. } else { (room * 0.3).clamp(84., 260.) };
+    let high = if small { 96. } else { ((room - picture) / 2.0).clamp(88., 440.) };
     let main = [head(app, width, cx), banks(app, small, cx), grid(app, high, true, cx), editor(app, picture, small, window, cx)];
     match width {
         Width::Small => page::stack().children(main).child(heard(app, cx)),
-        Width::Middle => page::columns().child(page::column("pads-page", None).children(main.map(|part| part.flex_none()))),
+        Width::Middle => page::columns().child(page::column("pads-page", None).track_scroll(&app.pads_fit.scroll).children(main.map(|part| part.flex_none()))),
         Width::Large => page::columns()
-            .child(page::column("pads-page", None).children(main.map(|part| part.flex_none())))
+            .child(page::column("pads-page", None).track_scroll(&app.pads_fit.scroll).children(main.map(|part| part.flex_none())))
             .child(
                 page::column("pads-side", Some(if header::huge(window) { 460. } else { 380. }))
                     .child(heard(app, cx).flex_none())
-                    .child(filled(ready_cards(app, cx)))
-                    .child(help().flex_none()),
+                    .child(filled(ready_cards(app, header::huge(window), cx))),
             ),
     }
 }
@@ -176,19 +179,47 @@ fn ready_pads(id: u8, cx: &mut Context<MicApp>) -> Div {
 }
 
 /// The same on the side of a large window, with what each does.
-fn ready_cards(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+fn ready_cards(app: &MicApp, huge: bool, cx: &mut Context<MicApp>) -> Div {
     let all = panel().child(title("Ready to use", 20.));
     let Some(id) = spare(app) else {
         return all.child(note("Every pad of this bank is taken. Open another bank, or clear a pad, to add one of these."));
     };
-    let mut rows = div().flex().flex_col().flex_1().gap(px(6.));
-    for (i, one) in ready().into_iter().enumerate() {
-        rows = rows.child(ready_pad(id, i, one, true, cx));
-    }
+    let rows = div().flex().flex_col().flex_1();
+    let all_ready = ready().into_iter().enumerate();
+    let rows = if huge {
+        // On a large monitor they look like the pads they become.
+        let mut tiles = all_ready.map(|(i, one)| ready_tile(id, i, one, cx));
+        let mut rows = rows.gap(px(10.));
+        while let Some(left) = tiles.next() {
+            rows = rows.child(div().flex().flex_1().min_h(px(96.)).gap(px(10.)).child(left).children(tiles.next()));
+        }
+        rows
+    } else {
+        rows.gap(px(6.)).children(all_ready.map(|(i, one)| ready_pad(id, i, one, true, cx)))
+    };
     all.child(note(format!("One click puts it on pad {}{}, the next free one.", letter(app.bank), id % PADS_PER_BANK + 1))).child(rows)
 }
 
-fn ready_pad(id: u8, i: usize, (glyph, colour, pad): (&'static str, u8, Pad), told: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+fn ready_pad(id: u8, i: usize, one: (&'static str, u8, Pad), told: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+    let (glyph, colour, name) = (one.0, theme::paint(one.1), one.2.name.clone());
+    ready_key(id, i, one, cx)
+        .items_center()
+        .gap_2()
+        .px(px(12.))
+        .min_h(px(36.))
+        .child(icon(glyph, 17., colour))
+        .when(!told, |s| s.child(name.clone()))
+        .when(told, |s| {
+            s.w_full()
+                .flex_1()
+                .max_h(px(64.))
+                .child(div().flex_none().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
+                .child(div().flex_1().min_w_0().truncate().text_right().text_size(px(13.5)).text_color(theme::dim()).child(READY[i]))
+        })
+}
+
+/// The key that puts a ready pad on pad `id`, without what stands on it.
+fn ready_key(id: u8, i: usize, (_, colour, pad): (&'static str, u8, Pad), cx: &mut Context<MicApp>) -> Stateful<Div> {
     let selector = format!("ready-{i}");
     div()
         .id(SharedString::from(selector.clone()))
@@ -197,29 +228,30 @@ fn ready_pad(id: u8, i: usize, (glyph, colour, pad): (&'static str, u8, Pad), to
         .aria_label(pad.name.clone())
         .tab_index(0)
         .flex()
-        .items_center()
-        .gap_2()
-        .px(px(12.))
-        .min_h(px(36.))
         .rounded_md()
         .cursor_pointer()
         .bg(theme::mix(theme::raised(), theme::paint(colour), 0.22))
         .hover(move |s| s.bg(theme::mix(theme::raised(), theme::paint(colour), 0.4)))
         .focus_visible(|s| s.border_2().border_color(theme::text()))
-        .child(icon(glyph, 17., theme::paint(colour)))
-        .when(!told, |s| s.child(pad.name.clone()))
-        .when(told, |s| {
-            s.w_full()
-                .flex_1()
-                .max_h(px(64.))
-                .child(div().flex_none().font_weight(gpui::FontWeight::SEMIBOLD).child(pad.name.clone()))
-                .child(div().flex_1().min_w_0().truncate().text_right().text_size(px(13.5)).text_color(theme::dim()).child(READY[i]))
-        })
         .on_click(cx.listener(move |app, _, _, cx| {
             let pad = pad.clone();
             app.selected_pad = id;
             app.edit_pads(cx, |pads| drop(pads.insert(id, pad)))
         }))
+}
+
+/// The same as a small pad.
+fn ready_tile(id: u8, i: usize, one: (&'static str, u8, Pad), cx: &mut Context<MicApp>) -> Stateful<Div> {
+    let (glyph, colour, name) = (one.0, theme::paint(one.1), one.2.name.clone());
+    ready_key(id, i, one, cx)
+        .flex_1()
+        .min_w_0()
+        .flex_col()
+        .p_3()
+        .border_1()
+        .border_color(colour.opacity(0.6))
+        .child(div().flex().flex_1().w_full().items_center().justify_center().child(icon(glyph, 40., colour)))
+        .child(div().w_full().child(title(name, 19.).truncate()).child(div().text_size(px(13.5)).line_height(px(18.)).text_color(theme::text().opacity(0.75)).child(READY[i])))
 }
 
 /// What each pad of `ready` does, in a few words.
@@ -265,7 +297,7 @@ fn head(app: &MicApp, width: Width, cx: &mut Context<MicApp>) -> Div {
         n => format!("Stop all ({n} on)"),
     };
     let story = match width {
-        Width::Large => note("Buttons that do something the moment you press them: play a sound, change your voice, bleep out a word.").max_w_full(),
+        Width::Large => note("Press them here or with the keys 1 to 8. Drop a sound file on a pad to put it there. The pencil changes a pad without pressing it.").max_w_full(),
         // The card beside the pads says it in a large window.
         _ => note(hearers(app)).max_w_full(),
     };
@@ -277,7 +309,7 @@ fn head(app: &MicApp, width: Width, cx: &mut Context<MicApp>) -> Div {
         .gap_y(px(8.))
         .child(title("Pads", 26.))
         .child(story.flex_1().min_w(px(240.)))
-        .when(width == Width::Middle, |s| s.children(mixer_view::give_call_mix(app, "pads-to-call", cx)))
+        .when(width == Width::Middle, |s| s.children(mixer_view::give_call_mix(app, "pads-to-call", true, cx)))
         .when(width != Width::Large, |s| s.children(ready_menu(app, cx)))
         .child(
             button("stop-pads", Some("square"), label, look, cx, |app, _, _| app.send(Request::PadStopAll))
@@ -371,26 +403,11 @@ fn heard(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                         div().flex_1().min_w_0().child(format!("Not on this call: {name} hears your mic alone, not the Call mix.")),
                     ),
                 )
-                .children(mixer_view::give_call_mix(app, "pads-to-call", cx))
+                .children(mixer_view::give_call_mix(app, "pads-to-call", true, cx))
         }))
         .child(div().flex().child(button("pads-to-mixer", Some("sliders-vertical"), "How loud: open the mixer", Look::Quiet, cx, |app, _, cx| {
             app.open_page(Page::Mixer, cx)
         })))
-}
-
-fn help() -> Div {
-    let line = |glyph: &'static str, words: &'static str| {
-        div()
-            .flex()
-            .gap_3()
-            .child(icon(glyph, 18., theme::dim()))
-            .child(div().flex_1().min_w_0().text_size(px(14.5)).line_height(px(20.)).child(words))
-    };
-    panel()
-        .child(title("Good to know", 20.))
-        .child(line("keyboard", "The keys 1 to 8 press the pads while this page is open."))
-        .child(line("download", "Drop a sound file on a pad to put it there."))
-        .child(line("pencil", "The pencil on a pad opens its settings without pressing it."))
 }
 
 /// All eight banks as they look from far away, in one line.

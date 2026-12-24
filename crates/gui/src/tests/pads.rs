@@ -141,3 +141,22 @@ fn the_sounds_are_switched_for_each_place_they_go_to(cx: &mut TestAppContext) {
         assert_eq!(heard(&sent), now);
     }
 }
+
+#[gpui::test]
+fn the_pads_and_the_mixer_give_up_height_until_nothing_is_cut(cx: &mut TestAppContext) {
+    let (app, _sent, cx) = with_sound(cx);
+    app.update(cx, |app, _| app.mixer.enabled = true);
+    for page in [Page::Pads, Page::Mixer] {
+        app.update(cx, |app, cx| app.open_page(page, cx));
+        for (width, height) in [(1280., 860.), (1518., 1648.), (1896., 1000.), (3052., 1648.)] {
+            cx.simulate_resize(size(px(width), px(height)));
+            // Each frame measures the one before it.
+            for _ in 0..12 {
+                app.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+            }
+            let over = app.read_with(cx, |app, _| if page == Page::Pads { &app.pads_fit } else { &app.mixer_fit }.scroll.max_offset().y);
+            assert!(over < px(1.), "{over:?} is cut at {width} by {height}");
+        }
+    }
+}

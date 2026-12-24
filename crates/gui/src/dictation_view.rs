@@ -65,7 +65,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 .size_full()
                 .gap(px(16.))
                 .child(columns.h(gpui::Length::Auto).flex_1())
-                .child(editors::voice(app).flex_none().h(px((high * 0.2).clamp(260., 330.))))
+                .child(editors::voice(app).flex_none().h(px((high * if header::huge(window) { 0.28 } else { 0.2 }).clamp(260., 470.))))
         }
     }
 }
@@ -635,7 +635,7 @@ fn vocabulary(app: &MicApp, shown: bool, window: &Window, cx: &mut Context<MicAp
     }
     panel()
         .child(title("Names, written your way", 22.))
-        .child(note("Names of people, products and places. Add them the way they must be written, and it gets the capitals and spaces right."))
+        .child(note("Add people, products and places the way they must be written."))
         .child(
             div()
                 .flex()

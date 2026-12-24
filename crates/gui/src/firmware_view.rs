@@ -96,23 +96,37 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .child(keeping)
             .child(kept)
             .child(speech)
-            .child(where_to_speak(window, 260.))
+            .child(where_to_speak(window, 260., false))
             .child(outside)
             .child(inside)
             .child(about);
     }
     let high = f32::from(window.viewport_size().height);
-    let keys = page::column("settings-keys", Some(if huge { 620. } else if width == Width::Large { 440. } else { 380. }));
+    let aside = if huge { 620. } else if width == Width::Large { 440. } else { 380. };
+    let pair = |a: Div, b: Div| div().flex().flex_none().gap(px(16.)).child(a.flex_1().min_w_0()).child(b.flex_1().min_w_0());
+    // A high window has the room for a large picture of where to speak, over the whole width.
+    if high > 1200. {
+        let stand = |parts: Vec<Div>, last: Div| div().flex().flex_col().gap(px(16.)).children(parts.into_iter().map(|p| p.flex_none())).child(filled(last));
+        let first = std::iter::once(first).chain(update);
+        let top = div().flex().flex_none().gap(px(16.));
+        let top = if width == Width::Middle {
+            top.child(stand(first.chain([pair(knob, computer), pair(kept, speech)]).collect(), keeping).flex_1().min_w_0())
+        } else {
+            top.child(stand(first.collect(), keeping).flex_1().min_w_0())
+                .child(stand(vec![knob, computer, kept], speech).flex_1().min_w_0())
+        };
+        let top = top.child(stand(vec![inside, outside], about).flex_none().w(px(aside)));
+        return page::columns().child(page::column("settings-main", None).child(top).child(filled(where_to_speak(window, 300., true))));
+    }
+    let keys = page::column("settings-keys", Some(aside));
     let main = page::column("settings-main", None).child(first.flex_none()).children(update.map(|u| u.flex_none()));
     if width == Width::Middle {
-        let pair = |a: Div, b: Div| div().flex().flex_none().gap(px(16.)).child(a.flex_1().min_w_0()).child(b.flex_1().min_w_0());
-        let main = main.child(pair(knob, computer)).child(pair(kept, speech));
         return page::columns()
-            .child(if high > 1200. { main.child(keeping.flex_none()).child(filled(where_to_speak(window, 300.))) } else { main.child(filled(keeping)) })
+            .child(main.child(pair(knob, computer)).child(pair(kept, speech)).child(filled(keeping)))
             .child(keys.child(inside.flex_none()).child(outside.flex_none()).child(filled(about)));
     }
     page::columns()
-        .child(main.child(filled(where_to_speak(window, if huge { 420. } else { 240. }))))
+        .child(main.child(filled(where_to_speak(window, 240., false))))
         .child(
             page::column("settings-sound", None)
                 .child(knob.flex_none())
@@ -125,11 +139,11 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
 }
 
 /// How far from the mic to speak, drawn to scale. The distances and the end to speak into are from RØDE's own guide.
-fn where_to_speak(window: &Window, least: f32) -> Div {
+fn where_to_speak(window: &Window, least: f32, beside: bool) -> Div {
     /// Centimetres from one side of the picture to the other.
     const SHOWN: f32 = 42.0;
     let huge = header::huge(window);
-    let mic = if huge { 300. } else { 190. };
+    let mic = if huge { 420. } else if beside { 260. } else { 190. };
     let zones = [(5.0, theme::amber()), (15.0, theme::live()), (30.0, theme::phones())];
     let picture = canvas(|_, _, _| (), move |area, (), window, _| {
         let scale = f32::from(area.size.width) / SHOWN;
@@ -165,40 +179,56 @@ fn where_to_speak(window: &Window, least: f32) -> Div {
             .text_color(theme::dim())
             .child(words)
     };
-    let zone = |colour: Hsla, name: &'static str, story: &'static str| {
+    let zone = |colour: Hsla, name: &'static str, far: &'static str, story: &'static str| {
+        let (size, words) = if huge { (30., 19.) } else if beside { (23., 16.) } else { (19., 14.5) };
         div()
-            .flex_1()
-            .min_w(px(150.))
-            .child(div().flex().items_center().gap_2().child(lamp(true, colour, 12.)).child(title(name, 19.)))
-            .child(note(story))
+            .when(!beside, |s| s.flex_1().min_w(px(150.)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(lamp(true, colour, 12.))
+                    .child(title(name, size))
+                    .when(beside, |s| s.child(div().text_size(px(words)).text_color(theme::dim()).child(far))),
+            )
+            .child(note(story).text_size(px(words)).line_height(px(words * 1.4)))
     };
+    let zones = [
+        zone(theme::phones(), "Further away", "15 to 30 cm", "Thinner, and the room and the keys come up."),
+        zone(theme::live(), "A hand's width", "5 to 15 cm", "Clear, full and even. The best place."),
+        zone(theme::amber(), "Closer", "under 5 cm", "Deep and warm, but P and B pop."),
+    ];
+    let intro = "Into the end of the mic, not its side. It hears least from behind, so that is the place for the keyboard.";
+    let picture = div()
+        .relative()
+        .flex_1()
+        .min_h(px(least))
+        .rounded_md()
+        .bg(theme::well())
+        .overflow_hidden()
+        // The front of the mic is a third down its picture, where the arcs begin.
+        .child(hero::portrait(mic, Some(theme::live()), window).absolute().right(px(10.)).top(gpui::relative(0.5)).mt(px(-0.31 * mic * hero::TALL)))
+        .child(div().absolute().top_0().bottom_0().left(px(12.)).right(px(mic + 6.)).child(picture.absolute().size_full()).child(mark(5., "5 cm")).child(mark(15., "15 cm")).child(mark(30., "30 cm")));
+    if beside {
+        let words = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(if huge { 560. } else { 330. }))
+            .gap(px(if huge { 36. } else { 22. }))
+            .child(title("Where to speak", if huge { 40. } else { 28. }))
+            .child(note(intro).text_size(px(if huge { 19. } else { 16. })).line_height(px(if huge { 27. } else { 23. })))
+            .children(zones);
+        return panel().flex_row().gap(px(if huge { 40. } else { 24. })).child(picture.min_w_0()).child(words.justify_center());
+    }
     panel()
         .child(title("Where to speak", 22.))
-        .child(note("Into the end of the mic, not its side. It hears least from behind, so that is the place for the keyboard.").max_w_full())
-        .child(
-            div()
-                .relative()
-                .flex_1()
-                .min_h(px(least))
-                .rounded_md()
-                .bg(theme::well())
-                .overflow_hidden()
-                // The front of the mic is a third down its picture, where the arcs begin.
-                .child(hero::portrait(mic, Some(theme::live()), window).absolute().right(px(10.)).top(gpui::relative(0.5)).mt(px(-0.31 * mic * hero::TALL)))
-                .child(div().absolute().top_0().bottom_0().left(px(12.)).right(px(mic + 6.)).child(picture.absolute().size_full()).child(mark(5., "5 cm")).child(mark(15., "15 cm")).child(mark(30., "30 cm"))),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_4()
-                .child(zone(theme::phones(), "Further away", "Thinner, and the room and the keys come up."))
-                .child(zone(theme::live(), "A hand's width", "Clear, full and even. The best place."))
-                .child(zone(theme::amber(), "Closer", "Deep and warm, but P and B pop."))
-        )
+        .child(note(intro).max_w_full())
+        .child(picture)
+        .child(div().flex().flex_wrap().gap_4().children(zones))
 }
 
-/// A large number and what it counts.
 fn number(what: impl Into<SharedString>, value: String) -> Div {
     div().flex().flex_col().child(title(value, 34.)).child(div().text_color(theme::dim()).child(what.into()))
 }

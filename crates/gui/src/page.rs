@@ -1,5 +1,9 @@
 //! How the pages beside Sound use the window: columns that scroll by themselves, or one that scrolls as a whole.
-use gpui::{Div, Stateful, Window, div, prelude::*, px};
+use gpui::{Div, ScrollHandle, Stateful, Window, div, prelude::*, px};
+use std::{
+    cell::Cell,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Width {
@@ -18,6 +22,38 @@ impl Width {
             w if w < 1700.0 => Self::Middle,
             _ => Self::Large,
         }
+    }
+}
+
+/// How much a page was too high for its window the last time it was drawn, so that its faders and pictures give that
+/// height up. The words on a page wrap, which only the layout knows: no sum made before it can be right.
+#[derive(Default)]
+pub struct Fitted {
+    pub scroll: ScrollHandle,
+    shown: Cell<u64>,
+    less: Cell<f32>,
+}
+
+impl Fitted {
+    /// Where giving up more no longer helps. The page scrolls from there.
+    const MOST: f32 = 700.0;
+
+    /// The height to give up. `shown` is everything that changes how high the page is. When it changes, the page is
+    /// measured again.
+    pub fn less(&self, shown: impl Hash, window: &mut Window) -> f32 {
+        let mut hasher = DefaultHasher::new();
+        let view = window.viewport_size();
+        (shown, f32::from(view.width) as u32, f32::from(view.height) as u32).hash(&mut hasher);
+        let shown = hasher.finish();
+        let over = f32::from(self.scroll.max_offset().y);
+        if self.shown.replace(shown) != shown {
+            self.less.set(0.0);
+            window.request_animation_frame();
+        } else if over > 0.5 && self.less.get() < Self::MOST {
+            self.less.set(self.less.get() + over.ceil());
+            window.request_animation_frame();
+        }
+        self.less.get()
     }
 }
 

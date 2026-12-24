@@ -81,11 +81,11 @@ pub(crate) fn not_on_call_mix(app: &MicApp) -> Option<String> {
     hear_it(app, Mix::Chat).is_empty().then(|| alone(app).into_iter().next().map(|(name, _)| name)).flatten()
 }
 
-/// The button for it.
-pub(crate) fn give_call_mix(app: &MicApp, id: &'static str, cx: &mut Context<MicApp>) -> Option<Stateful<Div>> {
+/// The button for it. It names the mix where the mix does not stand beside it.
+pub(crate) fn give_call_mix(app: &MicApp, id: &'static str, named: bool, cx: &mut Context<MicApp>) -> Option<Stateful<Div>> {
     not_on_call_mix(app)?;
     let (name, ids) = alone(app).into_iter().next()?;
-    let press = button(id, Some("phone"), format!("Switch {name} to it"), Look::Lit(theme::amber()), cx, move |app, _, cx| {
+    let press = button(id, Some("phone"), if named { format!("Switch {name} to the Call mix") } else { format!("Switch {name} to it") }, Look::Lit(theme::amber()), cx, move |app, _, cx| {
         for id in &ids {
             if let Some(l) = app.state.listeners.iter_mut().find(|l| l.id == *id) {
                 l.hears = Hears::Mix(Mix::Chat);
@@ -154,8 +154,9 @@ fn shown_mixes(mixer: &Mixer) -> Vec<Mix> {
         .collect()
 }
 
-/// What everything but the faders of the mixer needs of the window's height, with the programs under them.
-const AROUND: f32 = 610.0;
+/// The least that everything but the faders of the mixer needs of the window's height, with the programs under them.
+/// The faders give up what it needs more.
+const AROUND: f32 = 560.0;
 /// The line under a channel that says how it follows the Stream mix. That mix has no such line, so its faders are longer.
 const LINK_LINE: f32 = 40.0;
 
@@ -187,7 +188,7 @@ struct Fit {
     small: bool,
 }
 
-pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
+pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Div {
     if !app.mixer.enabled {
         return page::stack().gap(px(16.)).child(head(app, false, cx)).child(off(cx));
     }
@@ -209,10 +210,13 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         e if e >= ROOMY => Form::Roomy,
         _ => Form::Tight,
     };
-    let lane = if tall { 72. } else if high >= 900. { 36. } else { 0. };
+    // A wide channel has room for it beside the fader.
+    let lane = if form == Form::Ample { 0. } else if tall { 72. } else if high >= 900. { 36. } else { 0. };
     let pad = if tall { ((high - 1100.) * 0.28).clamp(110., 190.) } else { 0. };
     let around = AROUND + lane + if tall { 2.0 * pad - 90.0 } else { 0.0 } - if form == Form::Ample { 80. } else { 0. };
-    let fader = if small { 150. } else { (high - around).clamp(150., 760.) };
+    let programs = (app.state.apps.len(), app.state.listeners.len(), app.mixer.channels.len(), not_on_call_mix(app).is_some());
+    let less = app.mixer_fit.less((app.active_mix, programs), window);
+    let fader = if small { 150. } else { (high - around - less).clamp(150., 860.) };
     let longer = if app.active_mix == Mix::Stream && form != Form::Ample { LINK_LINE } else { 0. };
     let fit = Fit { fader: fader + longer, form, master, lane, small };
     let console = div().flex().flex_col().gap(px(10.)).child(destinations(app, cx)).child(console(app, fit, cx));
@@ -223,12 +227,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let below = div().flex().gap(px(16.));
     let below = if tall {
         let pads = panel().flex_1().min_w_0().child(title("Pads", 22.)).child(pads_view::grid(app, pad, false, cx));
-        if width == Width::Large {
-            below.child(using.flex_1().min_w_0()).child(playing.flex_1().min_w_0()).child(pads)
-        } else {
-            let programs = div().flex().flex_col().flex_1().min_w_0().gap(px(16.)).child(using.flex_none()).child(filled(playing));
-            below.child(programs).child(pads)
-        }
+        let programs = div().flex().flex_col().min_w_0().gap(px(16.)).child(using.flex_none()).child(filled(playing));
+        below.child(if width == Width::Large { programs.flex_none().w(gpui::relative(0.36)) } else { programs.flex_1() }).child(pads)
     } else {
         below.child(using.flex_1().min_w_0()).child(playing.flex_1().min_w_0())
     };
@@ -236,6 +236,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         page::column("mixer-page", None)
             .flex_1()
             .min_h_0()
+            .track_scroll(&app.mixer_fit.scroll)
             .child(head(app, false, cx).flex_none())
             .child(console.flex_none())
             .child(filled(below)),
@@ -597,7 +598,8 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
                         .child(keys)
                         .children(link)
                         .child(div().pt_1().text_size(px(13.)).text_color(theme::dim()).child("Goes to"))
-                        .child(goes_to(app, index, true, cx)),
+                        .child(goes_to(app, index, true, cx))
+                        .child(last_minute(app, index, None)),
                 ),
         )
     } else {
@@ -609,7 +611,7 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
             .children(link)
             .child(goes_to(app, index, false, cx))
     };
-    let body = body.when(fit.lane > 0., |s| s.child(last_minute(app, index, fit.lane)));
+    let body = body.when(fit.lane > 0., |s| s.child(last_minute(app, index, Some(fit.lane))));
     div()
         .flex_1()
         .flex()
@@ -810,7 +812,7 @@ fn heard_by(app: &MicApp, mix: Mix, cx: &mut Context<MicApp>) -> Div {
     match (mix, not_on_call_mix(app)) {
         (Mix::Chat, Some(name)) => block
             .child(small(format!("{name} hears your mic alone.")))
-            .children(give_call_mix(app, "give-call-mix", cx).map(|s| s.px_2().text_size(px(13.)))),
+            .children(give_call_mix(app, "give-call-mix", false, cx).map(|s| s.px_2().text_size(px(13.)))),
         (Mix::Chat, None) => block.child(small("In the call's settings, choose \"Mixer: Call microphone\".".into())),
         _ => block.child(small("In OBS, choose \"Mixer: Stream microphone\".".into())),
     }
@@ -937,8 +939,9 @@ pub(crate) fn wave(levels: Vec<f32>, colour: Hsla) -> Canvas<()> {
     })
 }
 
-/// A channel over the last minute, to see who was too loud and who could not be heard.
-fn last_minute(app: &MicApp, index: usize, high: f32) -> Stateful<Div> {
+/// A channel over the last minute, to see who was too loud and who could not be heard. Without a height it takes what
+/// is left.
+fn last_minute(app: &MicApp, index: usize, high: Option<f32>) -> Stateful<Div> {
     let channel = &app.mixer.channels[index];
     let levels = app.lanes.borrow().get(&channel.source.key()).map(|m| m.levels()).unwrap_or_default();
     let colour = theme::paint(channel.colour).opacity(if channel.muted { 0.35 } else { 1.0 });
@@ -946,9 +949,11 @@ fn last_minute(app: &MicApp, index: usize, high: f32) -> Stateful<Div> {
         .id(SharedString::from(format!("lane-{index}")))
         .debug_selector(move || format!("lane-{index}"))
         .relative()
-        .flex_none()
         .w_full()
-        .h(px(high))
+        .map(|s| match high {
+            Some(high) => s.flex_none().h(px(high)),
+            None => s.flex_1().min_h(px(48.)),
+        })
         .rounded_sm()
         .bg(theme::well())
         .overflow_hidden()
