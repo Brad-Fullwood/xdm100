@@ -86,6 +86,7 @@ enum EngineCmd {
     PadPress(u8),
     PadRelease(u8),
     PadStopAll,
+    PadPreview(u8),
     RecordStart {
         tracks: Tracks,
         name: Option<String>,
@@ -255,6 +256,10 @@ impl AudioHandle {
 
     pub fn pad_release(&self, id: u8) {
         let _ = self.tx.send(EngineCmd::PadRelease(id));
+    }
+
+    pub fn pad_preview(&self, id: u8) {
+        let _ = self.tx.send(EngineCmd::PadPreview(id));
     }
 
     pub fn pad_stop_all(&self) {
@@ -941,6 +946,7 @@ fn run_pipewire_loop(
                 EngineCmd::PadPress(id) => st.engine.pads.press(id),
                 EngineCmd::PadRelease(id) => st.engine.pads.release(id),
                 EngineCmd::PadStopAll => st.engine.pads.stop_all(),
+                EngineCmd::PadPreview(id) => st.engine.pads.preview(id),
                 EngineCmd::RecordStart { tracks, name } => {
                     let keys: Vec<String> = st
                         .engine
@@ -1069,7 +1075,7 @@ fn run_pipewire_loop(
             let checks = engine.check.is_some() || engine.tune.is_some() || engine.take.is_some();
             let pads = !engine.mixer.enabled && engine.pads.is_busy();
             let records = !engine.mixer.enabled && engine.recorder.is_recording();
-            let plays = engine.recorder.is_auditioning() || engine.taste.is_some() || engine.player.is_some();
+            let plays = engine.recorder.is_auditioning() || engine.taste.is_some() || engine.player.is_some() || engine.pads.is_previewing();
             let mut changed = st.mics.update(checks || pads || records, DEMAND_HOLD, now);
             changed |= st.speakers.update(checks || pads || plays, DEMAND_HOLD, now);
             changed |= st.filter_wanted.update(sound.is_active(), FILTER_HOLD, now);

@@ -169,6 +169,7 @@ impl Words {
                     state.last_words.clear();
                 }
             }
+            Request::SetPassage { at, text } => self.shared.state().set_passage(at, &text),
             Request::Transcribe(dir) => {
                 let mut state = self.shared.state();
                 if state.model != Model::Ready {

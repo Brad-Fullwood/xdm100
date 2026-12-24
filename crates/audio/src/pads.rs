@@ -110,6 +110,28 @@ struct PlayingSound {
     stop_remaining: usize,
 }
 
+/// A pad's sound at its start, or at `from` where that is inside the part it plays.
+fn playing(samples: Sound, sample: &Sample, from: Option<usize>) -> Option<PlayingSound> {
+    if samples.is_empty() {
+        return None;
+    }
+    let frames = |secs: f64| (secs.max(0.0) * f64::from(SAMPLE_RATE)) as usize;
+    let start = frames(sample.start).min(samples.len() - 1);
+    let end = sample.stop.map_or(samples.len(), |s| frames(s).min(samples.len())).max(start + 1);
+    Some(PlayingSound {
+        start,
+        end,
+        pos: from.filter(|p| (start..end).contains(p)).unwrap_or(start),
+        gain: db_to_lin(sample.gain.clamp(-48.0, 18.0) as f32),
+        repeat: sample.repeat,
+        fade_in: frames(sample.fade_in),
+        fade_out: frames(sample.fade_out),
+        stopping: false,
+        stop_remaining: 0,
+        samples,
+    })
+}
+
 impl PlayingSound {
     fn progress(&self) -> f32 {
         let span = self.end.saturating_sub(self.start).max(1);
@@ -122,6 +144,8 @@ pub struct PadEngine {
     pads: Pads,
     sounds: Sounds,
     playing: BTreeMap<u8, PlayingSound>,
+    /// The sound of a pad that only the user hears.
+    preview: Option<(u8, PlayingSound)>,
     resume_pos: HashMap<u8, usize>,
     /// Active voice pads in activation order (newest wins).
     active_voice_pads: Vec<u8>,
@@ -221,6 +245,42 @@ impl Sounds {
     }
 }
 
+impl PlayingSound {
+    /// Adds the next frames to `out`. True once it is at its end.
+    fn play(&mut self, out: &mut [[f32; 2]]) -> bool {
+        for frame in out {
+            if self.pos >= self.end {
+                if !self.repeat || self.stopping {
+                    return true;
+                }
+                self.pos = self.start;
+            }
+            let mut env = 1.0f32;
+            let into = self.pos - self.start;
+            if self.fade_in > 0 && into < self.fade_in {
+                env *= into as f32 / self.fade_in as f32;
+            }
+            let left = self.end - self.pos;
+            if self.fade_out > 0 && left < self.fade_out && !self.repeat {
+                env *= left as f32 / self.fade_out as f32;
+            }
+            if self.stopping {
+                if self.stop_remaining == 0 {
+                    return true;
+                }
+                env *= self.stop_remaining as f32 / self.fade_out.max(1) as f32;
+                self.stop_remaining -= 1;
+            }
+            let s = self.samples[self.pos];
+            let g = self.gain * env;
+            frame[0] += s[0] * g;
+            frame[1] += s[1] * g;
+            self.pos += 1;
+        }
+        false
+    }
+}
+
 impl PadEngine {
     pub fn with_sounds(sounds: Sounds) -> Self {
         Self { sounds, ..Self::new() }
@@ -234,6 +294,7 @@ impl PadEngine {
             pads: BTreeMap::new(),
             sounds: Sounds::default(),
             playing: BTreeMap::new(),
+            preview: None,
             resume_pos: HashMap::new(),
             active_voice_pads: vec![],
             active_action_pads: BTreeSet::new(),
@@ -248,6 +309,7 @@ impl PadEngine {
 
     pub fn set_pads(&mut self, pads: Pads) {
         self.playing.retain(|id, _| pads.contains_key(id));
+        self.preview.take_if(|(id, _)| !pads.contains_key(id));
         self.active_voice_pads.retain(|id| pads.contains_key(id));
         self.active_action_pads.retain(|id| pads.contains_key(id));
         self.pads = pads;
@@ -313,7 +375,30 @@ impl PadEngine {
         }
     }
 
+    /// Plays the sound of a pad once to the user alone, whatever a press would do, or stops that.
+    pub fn preview(&mut self, id: u8) {
+        let before = self.preview.take();
+        if before.is_some_and(|(playing, _)| playing == id) {
+            return;
+        }
+        let Some(Pad { action: PadAction::Sound(sample), .. }) = self.pads.get(&id) else { return };
+        let once = Sample { repeat: false, resume: false, ..sample.clone() };
+        self.preview = self.sounds.get(&once.file).and_then(|samples| playing(samples, &once, None)).map(|sound| (id, sound));
+    }
+
+    pub fn is_previewing(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    /// Adds the preview to what the user hears.
+    pub fn render_preview(&mut self, out: &mut [[f32; 2]]) {
+        if self.preview.as_mut().is_some_and(|(_, sound)| sound.play(out)) {
+            self.preview = None;
+        }
+    }
+
     pub fn stop_all(&mut self) {
+        self.preview = None;
         self.playing.clear();
         self.active_voice_pads.clear();
         self.active_action_pads.clear();
@@ -327,41 +412,10 @@ impl PadEngine {
         let Some(samples) = self.sounds.get(&sample.file) else {
             return;
         };
-        if samples.is_empty() {
-            return;
+        let from = self.resume_pos.get(&id).copied().filter(|_| sample.resume);
+        if let Some(sound) = playing(samples, sample, from) {
+            self.playing.insert(id, sound);
         }
-        let start = ((sample.start.max(0.0) * SAMPLE_RATE as f64) as usize).min(samples.len() - 1);
-        let end = sample
-            .stop
-            .map(|s| ((s.max(0.0) * SAMPLE_RATE as f64) as usize).min(samples.len()))
-            .unwrap_or(samples.len())
-            .max(start + 1);
-        let pos = if sample.resume {
-            self.resume_pos
-                .get(&id)
-                .copied()
-                .filter(|&p| p >= start && p < end)
-                .unwrap_or(start)
-        } else {
-            start
-        };
-        let fade_in = (sample.fade_in.max(0.0) * SAMPLE_RATE as f64) as usize;
-        let fade_out = (sample.fade_out.max(0.0) * SAMPLE_RATE as f64) as usize;
-        self.playing.insert(
-            id,
-            PlayingSound {
-                samples,
-                start,
-                end,
-                pos,
-                gain: db_to_lin(sample.gain.clamp(-48.0, 18.0) as f32),
-                repeat: sample.repeat,
-                fade_in,
-                fade_out,
-                stopping: false,
-                stop_remaining: 0,
-            },
-        );
     }
 
     fn stop_sound(&mut self, id: u8, resume: bool) {
@@ -517,37 +571,8 @@ impl PadEngine {
         out.fill([0.0, 0.0]);
         let mut finished = vec![];
         for (&id, st) in &mut self.playing {
-            for frame in out.iter_mut() {
-                if st.pos >= st.end {
-                    if st.repeat && !st.stopping {
-                        st.pos = st.start;
-                    } else {
-                        finished.push(id);
-                        break;
-                    }
-                }
-                let mut env = 1.0f32;
-                let into = st.pos - st.start;
-                if st.fade_in > 0 && into < st.fade_in {
-                    env *= into as f32 / st.fade_in as f32;
-                }
-                let left = st.end - st.pos;
-                if st.fade_out > 0 && left < st.fade_out && !st.repeat {
-                    env *= left as f32 / st.fade_out as f32;
-                }
-                if st.stopping {
-                    if st.stop_remaining == 0 {
-                        finished.push(id);
-                        break;
-                    }
-                    env *= st.stop_remaining as f32 / st.fade_out.max(1) as f32;
-                    st.stop_remaining -= 1;
-                }
-                let s = st.samples[st.pos];
-                let g = st.gain * env;
-                frame[0] += s[0] * g;
-                frame[1] += s[1] * g;
-                st.pos += 1;
+            if st.play(out) {
+                finished.push(id);
             }
         }
         for id in finished {
@@ -622,12 +647,16 @@ impl PadEngine {
 
     pub fn statuses(&self) -> BTreeMap<u8, PadStatus> {
         let mut map = BTreeMap::new();
+        if let Some((id, sound)) = &self.preview {
+            map.insert(*id, PadStatus { active: false, progress: sound.progress(), preview: true });
+        }
         for (&id, st) in &self.playing {
             map.insert(
                 id,
                 PadStatus {
                     active: true,
                     progress: st.progress(),
+                    preview: false,
                 },
             );
         }
@@ -637,6 +666,7 @@ impl PadEngine {
                 PadStatus {
                     active: true,
                     progress: 1.0,
+                    preview: false,
                 },
             );
         }
@@ -646,6 +676,7 @@ impl PadEngine {
                 PadStatus {
                     active: true,
                     progress: 1.0,
+                    preview: false,
                 },
             );
         }
@@ -656,6 +687,34 @@ impl PadEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xdm100_core::mixer::Mix;
+
+    #[test]
+    fn a_preview_is_heard_by_the_user_alone_and_ends() {
+        use crate::engine::MixEngine;
+        let file = PathBuf::from("tone");
+        let mut engine = MixEngine::new(Default::default());
+        engine.pads.preload_buffer(file.clone(), vec![[0.5; 2]; 1000]);
+        let sample = Sample { file, repeat: true, ..Sample::default() };
+        engine.pads.set_pads([(3, Pad { name: String::new(), colour: 0, action: PadAction::Sound(sample) })].into());
+        engine.pads.preview(3);
+        assert!(engine.pads.is_previewing() && !engine.pads.is_busy(), "the mic stays closed");
+        let out = engine.process(480, &HashMap::new());
+        for (mix, sound) in &out.mixes {
+            let loud = sound.iter().any(|f| f[0] != 0.0);
+            assert_eq!(loud, *mix == Mix::Monitor, "{mix:?}");
+        }
+        assert_eq!(out.meters.channels[&Source::Pads.key()], [0.0; 2], "nor in the track of a recording");
+        assert!(engine.pads.statuses()[&3].preview && !engine.pads.statuses()[&3].active);
+        engine.process(960, &HashMap::new());
+        assert!(!engine.pads.is_previewing(), "once, though the pad plays on a loop");
+        engine.pads.preview(3);
+        engine.pads.preview(3);
+        assert!(!engine.pads.is_previewing(), "a second click stops it");
+        engine.pads.preview(3);
+        engine.pads.stop_all();
+        assert!(!engine.pads.is_previewing());
+    }
 
     #[test]
     fn a_file_is_described_once_and_a_bad_one_says_why() {

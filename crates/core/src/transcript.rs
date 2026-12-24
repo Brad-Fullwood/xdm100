@@ -42,7 +42,8 @@ pub(crate) fn ends_sentence(text: &str) -> bool {
     text.ends_with(['.', '?', '!'])
 }
 
-pub(crate) fn letters(text: &str) -> String {
+/// What [`spell`] compares: no capitals, spaces or marks.
+pub fn letters(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 

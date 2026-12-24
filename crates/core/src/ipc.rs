@@ -43,6 +43,8 @@ pub enum Request {
     PadRelease(u8),
     /// Stop all active sound pads and momentary actions.
     PadStopAll,
+    /// Play the sound of this pad once to the user alone, on the Monitor mix, or stop that.
+    PadPreview(u8),
     /// Answered with an [`Event::PadSounds`].
     ListPadSounds,
     /// Start recording the Recording mix (or multitrack).
@@ -130,6 +132,8 @@ pub enum Request {
     Dictate(bool),
     /// Forget what was dictated.
     ClearWords,
+    /// Change the dictated passage that started then. Without words it is forgotten.
+    SetPassage { at: u64, text: String },
     /// Make a transcript of the recording in this folder.
     Transcribe(PathBuf),
     /// Stop making that transcript, or take it out of the queue.

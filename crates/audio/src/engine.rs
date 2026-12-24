@@ -291,6 +291,7 @@ impl MixEngine {
 
             if mix == Mix::Monitor {
                 self.recorder.mix_audition(&mut bus);
+                self.pads.render_preview(&mut bus);
                 if let Some(taste) = &mut self.taste {
                     taste.play(&mut bus);
                     meters.taste = Some(taste.position());

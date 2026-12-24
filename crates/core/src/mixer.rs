@@ -526,6 +526,8 @@ impl Default for Megaphone {
 pub struct PadStatus {
     pub active: bool,
     pub progress: f32,
+    /// Only the user hears it. `active` is false then, and `progress` is that of the preview.
+    pub preview: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

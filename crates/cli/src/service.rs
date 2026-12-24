@@ -729,6 +729,11 @@ impl Service {
                     audio.pad_release(id);
                 }
             }
+            Request::PadPreview(id) => {
+                if let Some(audio) = &self.audio {
+                    audio.pad_preview(id);
+                }
+            }
             Request::PadStopAll => {
                 if let Some(audio) = &self.audio {
                     audio.pad_stop_all();
@@ -892,6 +897,7 @@ impl Service {
             | Request::RemoveModel
             | Request::Dictate(_)
             | Request::ClearWords
+            | Request::SetPassage { .. }
             | Request::Transcribe(_)
             | Request::StopTranscript(_)
             | Request::GetTranscript(_)

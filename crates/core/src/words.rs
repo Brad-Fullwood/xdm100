@@ -137,6 +137,21 @@ impl WordsState {
             self.earlier.truncate(Self::EARLIER);
         }
     }
+
+    /// Changes the passage that started then, or forgets it when nothing is left of it. The last one stays as it is
+    /// while words are still coming in, because the next ones bring the whole text again.
+    pub fn set_passage(&mut self, at: u64, text: &str) {
+        let text = text.trim();
+        if self.last_at == at && !self.last_words.trim().is_empty() {
+            if self.dictation == Dictation::Off {
+                self.last_words = text.to_owned();
+            }
+        } else if text.is_empty() {
+            self.earlier.retain(|p| p.at != at);
+        } else if let Some(passage) = self.earlier.iter_mut().find(|p| p.at == at) {
+            passage.text = text.to_owned();
+        }
+    }
 }
 
 /// What the service asks the speech program: this line, and after it as many mono samples as 32-bit
@@ -161,6 +176,24 @@ pub enum Heard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_passage_is_changed_or_forgotten_by_when_it_started() {
+        let old = |at, text: &str| Passage { at, text: text.into() };
+        let mut state = WordsState { last_words: "Now".into(), last_at: 30, earlier: vec![old(20, "b"), old(10, "a")], ..Default::default() };
+        state.set_passage(10, " A ");
+        state.set_passage(20, "");
+        state.set_passage(99, "nobody");
+        assert_eq!(state.earlier, [old(10, "A")]);
+        state.dictation = Dictation::Listening;
+        state.set_passage(30, "");
+        assert_eq!(state.last_words, "Now", "more words are coming");
+        state.dictation = Dictation::Off;
+        state.set_passage(30, "Then");
+        assert_eq!(state.last_words, "Then");
+        state.set_passage(30, "");
+        assert!(state.last_words.is_empty());
+    }
 
     #[test]
     fn earlier_words_are_kept_newest_first() {
