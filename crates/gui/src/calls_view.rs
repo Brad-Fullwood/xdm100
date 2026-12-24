@@ -137,7 +137,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                     main = main.child(flags(app, call));
                 }
                 // The XDM-100's monitor cannot tell you what a call on another microphone hears.
-                if call.other_mic.is_none() && app.state.mic.is_some() {
+                if call.notes && header::low(window) {
+                    // The marks need the room.
+                } else if call.other_mic.is_none() && app.state.mic.is_some() {
                     main = main.child(filled(editors::voice(app)).min_h(px(180.)));
                 } else if tall && app.past_calls.len() > 1 {
                     main = main.child(filled(trend(app, None, cx)).min_h(px(240.)));

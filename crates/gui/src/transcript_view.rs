@@ -887,8 +887,8 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
         said = said.flex_1().min_w_0().max_w(px(if huge { 1200. } else { 860. }));
     }
     // The eye must not cross the whole monitor from one speaker to the other.
-    let line = if chat { line.max_w(px(1000.)).mx_auto() } else { line };
-    line.child(
+    let line = if chat { line.max_w(px(1000.)) } else { line };
+    let line = line.child(
             said
                 .id(("said", index))
                 .debug_selector(move || format!("said-{index}"))
@@ -925,7 +925,8 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
                     }
                 }))
                 .child(text),
-    )
+    );
+    if chat { div().flex().w_full().justify_center().child(line) } else { line }
 }
 
 impl MicApp {

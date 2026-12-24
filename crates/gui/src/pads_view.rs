@@ -75,15 +75,6 @@ impl Kind {
     }
 
     /// What a pad is, in a word.
-    fn word(self) -> &'static str {
-        match self {
-            Self::Sound => "Sound",
-            Self::Voice => "Voice effect",
-            Self::Mixer => "Mixer",
-            Self::Midi => "MIDI",
-        }
-    }
-
     fn about(self) -> &'static str {
         match self {
             Self::Sound => "Plays a sound file: a jingle, applause, background music.",
@@ -158,8 +149,8 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let big = page::grand(window);
     let room = f32::from(window.viewport_size().height) - AROUND - less;
     // A sound is easy to cut in a picture of this height. The pads get the rest, in two rows.
-    let picture = if small { if tall { 140. } else { 110. } } else { (room * 0.3).clamp(if low { 70. } else { 84. }, if big { 275. } else { 230. }) };
-    let high = if small { if tall { 140. } else { 96. } } else { ((room - picture) / 2.0).clamp(if low { 72. } else { 76. }, if big { 275. } else { HIGHEST }) };
+    let picture = if small { if tall { 140. } else { 110. } } else { (room * if big { 0.4 } else { 0.3 }).clamp(if low { 70. } else { 84. }, if big { 520. } else { 230. }) };
+    let high = if small { if tall { 140. } else { 96. } } else { ((room - picture) / 2.0).clamp(if low { 72. } else { 76. }, if big { 400. } else { HIGHEST }) };
     // There is room for the ready pads on the page. A lower window has them in a menu.
     let cards = width == Width::Large || tall;
     let mut top = vec![head(app, width, low.then(|| banks(app, false, cx)), cards, cx)];
@@ -171,7 +162,8 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let page = || page::column("pads-page", None).when(low, |s| s.gap(px(10.))).track_scroll(&app.pads_fit.scroll);
     match width {
         Width::Small => {
-            let page = page::stack().children(top).child(pads).child(heard(app, true, cx)).child(edit);
+            // Whether the call hears them stands before the pads, close to the button that stops them.
+            let page = page::stack().children(top).child(heard(app, true, cx)).child(pads).child(edit);
             page.when(cards, |s| s.child(ready_cards(app, Cards::Columns, cx)))
         }
         Width::Middle => {
@@ -184,8 +176,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
                 page()
                     .children(top.into_iter().map(|part| part.flex_none()))
                     .child(pads.flex_none())
-                    .child(edit.flex_none())
-                    .when(big, |s| s.children(selection(app).map(|part| part.flex_none()))),
+                    .child(edit.flex_none()),
             )
             .child(
                 page::column("pads-side", Some(if big { 460. } else { 380. }))
@@ -205,7 +196,7 @@ fn others(app: &MicApp, cx: &mut Context<MicApp>) -> Vec<Div> {
     (0..BANKS).filter(|&bank| bank != app.bank && used(app, bank)).map(|bank| {
         let start = bank * PADS_PER_BANK;
         let ids = (start..start + PADS_PER_BANK).filter(|id| app.pads.contains_key(id));
-        let row = div().grid().grid_cols(2).gap_2().children(ids.map(|id| pad(app, id, 110., None, cx)));
+        let row = div().grid().grid_cols(2).gap_2().children(ids.map(|id| pad(app, id, 110., None, false, cx)));
         let open = button(format!("open-bank-{bank}"), None, "Open bank", Look::Quiet, cx, move |app, _, cx| {
             open_bank(app, bank, cx)
         });
@@ -213,26 +204,6 @@ fn others(app: &MicApp, cx: &mut Context<MicApp>) -> Vec<Div> {
             .child(div().flex().items_center().justify_between().child(title(format!("Bank {}", letter(bank)), 20.)).child(open))
             .child(row)
     }).collect()
-}
-
-/// A close view of just the part that plays. The overview above retains both handles and the whole file.
-fn selection(app: &MicApp) -> Option<Div> {
-    let id = app.selected_pad;
-    let PadAction::Sound(sample) = &app.pads.get(&id)?.action else { return None };
-    let sound = sound_of(app, sample)?;
-    let (from, to) = ends(sample, sound)?;
-    if from == 0.0 && to == sound.secs || to <= from {
-        return None;
-    }
-    let status = app.state.pad_status.get(&id).copied().unwrap_or_default();
-    let progress = (status.active || status.preview).then_some(status.progress);
-    let head = div().flex().items_center().gap_3()
-        .child(title("Trimmed sound", 20.))
-        .child(note(format!("From {from:.2} s to {to:.2} s")))
-        .child(div().flex_1())
-        .child(title(format!("{:.2}×", sound.secs / (to - from)), 18.));
-    let wave = waveform(part_of(sound, from, to), progress, theme::paint(app.pads[&id].colour), vec![], vec![]);
-    Some(panel().child(head).child(div().h(px(140.)).rounded_md().bg(theme::well()).p_2().child(wave)))
 }
 
 /// How the ready pads stand in their card.
@@ -296,8 +267,8 @@ fn ready_key(id: u8, i: usize, (_, colour, pad): (&'static str, u8, Pad), cx: &m
         .flex()
         .rounded_md()
         .cursor_pointer()
-        .bg(theme::mix(theme::raised(), theme::paint(colour), 0.22))
-        .hover(move |s| s.bg(theme::mix(theme::raised(), theme::paint(colour), 0.4)))
+        .bg(theme::raised())
+        .hover(move |s| s.bg(theme::mix(theme::raised(), theme::paint(colour), 0.3)))
         .focus_visible(|s| s.border_2().border_color(theme::text()))
         .on_click(cx.listener(move |app, _, _, cx| {
             let pad = pad.clone();
@@ -342,13 +313,6 @@ fn letter(bank: u8) -> char {
 
 /// `banks` takes the place of the words, and with `cards` the ready pads are on the page itself.
 fn head(app: &MicApp, width: Width, banks: Option<Div>, cards: bool, cx: &mut Context<MicApp>) -> Div {
-    let going = app.state.pad_status.values().filter(|s| s.active || s.preview).count();
-    let look = if going > 0 { Look::Lit(theme::red()) } else { Look::Quiet };
-    let label = match going {
-        0 if width == Width::Small => "Stop all".to_owned(),
-        0 => "Stop everything".to_owned(),
-        n => format!("Stop all ({n} on)"),
-    };
     let story = match width {
         _ if banks.is_some() => div().flex().items_center().gap_3()
             .children(banks.map(|line| line.flex_1().min_w_0()))
@@ -366,10 +330,20 @@ fn head(app: &MicApp, width: Width, banks: Option<Div>, cards: bool, cx: &mut Co
         .child(title("Pads", 26.))
         .child(story.flex_1().min_w(px(if width == Width::Small { 20. } else { 240. })))
         .when(!cards, |s| s.children(ready_menu(app, cx)))
-        .child(
-            button("stop-pads", Some("square"), label, look, cx, |app, _, _| app.send(Request::PadStopAll))
-                .tooltip(tip("Stops every sound and switches every pad off.")),
-        )
+        .child(stop(app, width == Width::Small, cx))
+}
+
+/// The button that ends all of it.
+pub(crate) fn stop(app: &MicApp, short: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+    let going = app.state.pad_status.values().filter(|s| s.active || s.preview).count();
+    let look = if going > 0 { Look::Lit(theme::red()) } else { Look::Quiet };
+    let label = match going {
+        0 if short => "Stop all".to_owned(),
+        0 => "Stop everything".to_owned(),
+        n => format!("Stop all ({n} on)"),
+    };
+    button("stop-pads", Some("square"), label, look, cx, |app, _, _| app.send(Request::PadStopAll))
+        .tooltip(tip("Stops every sound and switches every pad off."))
 }
 
 /// The channel of the pads in a mix, when they are heard there.
@@ -528,18 +502,14 @@ fn banks(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     line
 }
 
-/// `keys` puts the number on each pad that presses it.
-pub fn grid(app: &MicApp, high: f32, across: u8, keys: bool, cx: &mut Context<MicApp>) -> Div {
-    bank_grid(app, app.bank, high, across, keys, cx)
-}
-
-fn bank_grid(app: &MicApp, bank: u8, high: f32, across: u8, keys: bool, cx: &mut Context<MicApp>) -> Div {
+/// Each pad has the number of its key. With `edits` it can be chosen and changed too.
+pub fn grid(app: &MicApp, high: f32, across: u8, edits: bool, cx: &mut Context<MicApp>) -> Div {
     let mut rows = div().flex().flex_col().gap(px(10.)).p(px(12.)).rounded_xl().bg(theme::well());
     for row in 0..PADS_PER_BANK / across {
         let mut line = div().flex().gap(px(10.));
         for column in 0..across {
             let place = row * across + column;
-            line = line.child(pad(app, bank * PADS_PER_BANK + place, high, keys.then_some(place + 1), cx));
+            line = line.child(pad(app, app.bank * PADS_PER_BANK + place, high, Some(place + 1), edits, cx));
         }
         rows = rows.child(line);
     }
@@ -568,10 +538,12 @@ fn part_of(sound: &PadSound, from: f64, to: f64) -> Vec<f32> {
 }
 
 /// A rubber pad. It lights up in its own colour while it is on.
-fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, cx: &mut Context<MicApp>) -> impl IntoElement + use<> {
+fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, cx: &mut Context<MicApp>) -> impl IntoElement + use<> {
     let slot = app.pads.get(&id);
     let status = app.state.pad_status.get(&id).copied().unwrap_or_default();
-    let selected = key.is_some() && app.selected_pad == id;
+    let selected = edits && app.selected_pad == id;
+    // The place that a ready pad would take.
+    let next = edits && spare(app) == Some(id);
     let colour = slot.map_or(theme::line(), |p| theme::paint(p.colour));
     let on = status.active || status.preview;
     let (top, bottom, text) = match slot {
@@ -592,16 +564,17 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, cx: &mut Context<MicApp
     let span = sample.zip(sound).and_then(|(sample, sound)| ends(sample, sound));
     let broken = sound.is_some_and(|s| s.failed.is_some());
     let story = match slot {
+        None if next => "Next ready one goes here".to_owned(),
         None => "Drop a file or click".to_owned(),
         Some(_) if sample.is_some_and(|s| s.file.as_os_str().is_empty()) => "No file chosen yet".into(),
         Some(_) if broken => "Find the file".into(),
         Some(_) if status.preview => "Only you hear it".into(),
         // The pads on the Mixer page are narrow, and there only the length matters.
-        Some(p) if key.is_none() => match span {
+        Some(p) if !edits => match span {
             Some((from, to)) if on => format!("{} left", clock((to - from) * f64::from(1.0 - status.progress).max(0.0))),
             Some((from, to)) => clock(to - from),
             None if on => "On".into(),
-            None => Kind::of(&p.action).word().into(),
+            None => describe(&p.action),
         },
         Some(p) => match span {
             Some((from, to)) if on => format!("{} left", clock((to - from) * f64::from(1.0 - status.progress).max(0.0))),
@@ -658,7 +631,8 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, cx: &mut Context<MicApp
         .overflow_hidden()
         .rounded_lg()
         .border_2()
-        .border_color(if broken { theme::amber() } else if selected || on { theme::text() } else { colour.opacity(0.55) })
+        .border_color(if broken { theme::amber() } else if on || (selected && slot.is_none()) { theme::text() } else if next { theme::dim() } else { colour.opacity(0.55) })
+        .when(next, |s| s.border_dashed())
         .bg(linear_gradient(180., linear_color_stop(top, 0.), linear_color_stop(bottom, 1.)))
         .text_color(text)
         .cursor_pointer()
@@ -707,16 +681,18 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, cx: &mut Context<MicApp
                 // A low pad has its name on the first line.
                 .child(div().flex_1().min_w_0().when(low, |s| s.child(name(19.))))
                 .when(on && !low, |s| {
-                    s.child(title(if status.preview { "Preview" } else if sample.is_some() { "Playing" } else { "On" }, 17.))
+                    s.child(title(if status.preview { "Preview" } else if sample.is_some() { "Playing" } else { "On" }, 17.).min_w_0().truncate())
                 })
-                .when(slot.is_some() && key.is_some(), |s| {
+                .when(slot.is_some() && edits, |s| {
                     s.child(
                         div()
                             .id("edit")
+                            .flex_none()
                             .p_1()
                             .rounded_sm()
-                            .hover(|s| s.bg(theme::text().opacity(0.2)))
-                            .tooltip(tip("Change this pad without pressing it"))
+                            // Which pad the settings are of. The outline is for what plays.
+                            .map(|s| if selected { s.bg(theme::cream()) } else { s.hover(|s| s.bg(theme::text().opacity(0.2))) })
+                            .tooltip(tip(if selected { "The settings of this pad are shown" } else { "Change this pad without pressing it" }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |app, _, _, cx| {
@@ -726,7 +702,7 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, cx: &mut Context<MicApp
                                     cx.notify();
                                 }),
                             )
-                            .child(icon("pencil", 16., text)),
+                            .child(icon("pencil", 16., if selected { theme::ink() } else { text })),
                     )
                 }),
         )
@@ -765,7 +741,7 @@ impl MicApp {
         let keys = &event.keystroke;
         let place = keys.key.parse::<u8>().ok().filter(|n| (1..=PADS_PER_BANK).contains(n));
         let Some(place) = place.filter(|_| {
-            self.page == Page::Pads
+            (self.page == Page::Pads || self.page == Page::Mixer && mixer_view::shows_pads(self, window))
                 && !keys.modifiers.modified()
                 && self.comparing.is_none()
                 && !self.input_focus.is_focused(window)
@@ -838,15 +814,15 @@ fn describe(action: &PadAction) -> String {
     match action {
         PadAction::Sound(sample) => match sample.play {
             _ if sample.repeat && sample.play != Play::Hold => "On a loop",
-            Play::OneShot => "Once",
-            Play::Toggle => "Toggle",
-            Play::Hold => "Hold",
+            Play::OneShot => "Plays to the end",
+            Play::Toggle => "Again to stop",
+            Play::Hold => "Only while held",
         }
         .into(),
         PadAction::Voice { voice, .. } if !Pedal::ALL.into_iter().any(|p| p.is_on(voice)) => "No effect chosen yet".into(),
         PadAction::Voice { latch: true, .. } => "Voice on/off".into(),
-        PadAction::Voice { .. } => "Hold for effect".into(),
-        PadAction::Mixer { action: MixerAction::Ducking { .. }, .. } => "Duck music".into(),
+        PadAction::Voice { .. } => "Voice while held".into(),
+        PadAction::Mixer { action: MixerAction::Ducking { .. }, .. } => "Lowers the music".into(),
         PadAction::Mixer { action, .. } => mixer_story(action).0.into(),
         PadAction::Midi(midi) => {
             format!("{} {}, ch {}", if midi.note { "Note" } else { "CC" }, midi.number, midi.channel)

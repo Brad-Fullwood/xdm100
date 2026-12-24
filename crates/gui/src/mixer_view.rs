@@ -163,8 +163,13 @@ pub(crate) fn mix_lane(mix: Mix) -> String {
 /// The least that everything but the faders of the mixer needs of the window's height, with the programs under them.
 /// The faders give up what it needs more.
 const AROUND: f32 = 550.0;
-/// The line under a channel that says how it follows the Stream mix. That mix has no such line, so its faders are longer.
+/// The line under a channel that says how it follows the Stream mix. Every mix has it, so nothing moves with the choice.
 const LINK_LINE: f32 = 40.0;
+
+/// What the programs take of that when they stand under the faders.
+const UNDER: f32 = 145.0;
+/// The widest a channel gets where something can stand beside them all.
+const WIDEST: f32 = 236.0;
 
 /// The places on the left and the edges of the page.
 const RAIL: f32 = 124.0;
@@ -195,6 +200,13 @@ struct Fit {
     small: bool,
     /// One line for what a channel is for, so that the programs fit under the faders.
     low: bool,
+    /// Something stands on the right of the mix's own fader.
+    beside: bool,
+}
+
+/// The pads belong to the same show, and a high window has the room for them. Their keys work here too then.
+pub(crate) fn shows_pads(app: &MicApp, window: &Window) -> bool {
+    app.mixer.enabled && page::tall(window) && Width::of(window) != Width::Small
 }
 
 pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Div {
@@ -206,8 +218,9 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let width = Width::of(window);
     let small = width == Width::Small;
     let low = header::low(window) && !small;
-    // The pads belong to the same show, and a high window has the room for them.
-    let tall = high > 1300. && !small;
+    let tall = shows_pads(app, window);
+    // The widest windows have the programs beside the faders, and the faders stay as narrow as a hand finds them.
+    let beside = header::huge(window) && tall;
     let master = match wide {
         w if w < 1450. => 256.,
         w if w < 2500. => 282.,
@@ -215,6 +228,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     };
     let across = if small { 4 } else { app.mixer.channels.len().max(1) };
     let each = (wide - RAIL - if small { 0. } else { master }) / across as f32 - 8.;
+    let each = if beside { each.min(WIDEST) } else { each };
     let form = match each {
         e if e >= 208. => Form::Wide,
         e if e >= ROOMY => Form::Roomy,
@@ -224,15 +238,26 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let lane = if tall { 96. } else if high >= 900. && !small { 52. } else { 0. };
     // All eight in a row where each is still as wide as it is high.
     let row = if wide >= 1800. { 8 } else { 4 };
-    let pad = if header::huge(window) { 240. } else if row == 8 { 190. } else { 130. };
-    let around = AROUND + lane + if tall { 90.0 + pad * (8 / row) as f32 } else { 0.0 };
+    let pad = if beside { 330. } else if row == 8 { 190. } else { 130. };
+    let around = AROUND - if beside { UNDER } else { 0. } + lane + if tall { 90.0 + pad * (8 / row) as f32 } else { 0.0 };
     let shown = (app.state.apps.len(), app.state.listeners.len(), app.mixer.channels.len(), not_on_call_mix(app).is_some());
     let less = app.mixer_fit.less((app.active_mix, shown), window);
-    let fader = if small { 144. } else { (high - around - less).clamp(if low { 96. } else { 148. }, 800.) };
-    let longer = if app.active_mix == Mix::Stream && !small { LINK_LINE } else { 0. };
-    let fit = Fit { fader: fader + longer, form, scale: small || each >= SCALED, master, lane, small, low };
+    let fader = if small { 144. } else { (high - around - less).clamp(if low { 96. } else { 148. }, if beside { 620. } else { 560. }) };
+    let fit = Fit { fader, form, scale: small || each >= SCALED, master, lane, small, low, beside };
+    let programs = programs(app, small || beside, cx);
+    if beside {
+        let side = div().flex().flex_col().flex_1().min_w_0().gap(px(10.)).child(programs.flex_none()).child(every_mix(app).flex_1());
+        return div().size_full().child(
+            page::column("mixer-page", None)
+                .size_full()
+                .track_scroll(&app.mixer_fit.scroll)
+                .child(head(app, false, cx).flex_none())
+                .child(destinations(app, low, small, cx).flex_none())
+                .child(console_beside(app, fit, side, cx).flex_none())
+                .child(pads(app, pad, row, cx)),
+        );
+    }
     let console = div().flex().flex_col().gap(px(10.)).child(destinations(app, low, small, cx)).child(console(app, fit, cx));
-    let programs = programs(app, small, cx);
     if small {
         return page::stack().child(head(app, true, cx)).child(console).child(programs);
     }
@@ -245,8 +270,25 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
             .child(head(app, false, cx).flex_none())
             .child(console.flex_none())
             .child(programs.flex_none())
-            .when(tall, |s| s.child(panel().flex_none().child(title("Pads", 22.)).child(pads_view::grid(app, pad, row, false, cx)))),
+            .when(tall, |s| s.child(pads(app, pad, row, cx))),
     )
+}
+
+fn pads(app: &MicApp, high: f32, across: u8, cx: &mut Context<MicApp>) -> Div {
+    let head = div().flex().items_center().gap_3().child(title("Pads", 22.)).child(note("Keys 1 to 8").max_w_full().flex_1()).child(pads_view::stop(app, false, cx));
+    panel().flex_none().child(head).child(pads_view::grid(app, high, across, false, cx))
+}
+
+/// The last minute of each place the sound goes, under each other: who got the music, and who did not.
+fn every_mix(app: &MicApp) -> Div {
+    let lanes = shown_mixes(&app.mixer).into_iter().filter(|mix| app.mixer.output(*mix).enabled).map(|mix| {
+        let (glyph, colour, _) = mix_look(mix);
+        let dim = if app.mixer.output(mix).muted { 0.35 } else { 1. };
+        let name = div().flex().flex_none().w(px(130.)).items_center().gap_2().child(icon(glyph, 18., colour)).child(title(mix_name(mix), 18.));
+        div().flex().flex_1().min_h(px(56.)).items_center().gap_3().child(name)
+            .child(last_minute(app, format!("every-{mix:?}"), &mix_lane(mix), colour.opacity(dim), 56.).h_full().flex_1().min_w_0())
+    });
+    panel().child(title("What each place got", 22.)).children(lanes)
 }
 
 fn head(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
@@ -351,8 +393,9 @@ fn destination(app: &MicApp, mix: Mix, low: bool, small: bool, cx: &mut Context<
     let soft = if chosen { theme::ink() } else { theme::dim() };
     let names = if output.enabled { hear_it(app, mix) } else { vec![] };
     let missed = (mix == Mix::Chat && output.enabled).then(|| not_on_call_mix(app)).flatten();
+    let put = (missed.is_some() && !small).then(|| give_call_mix(app, "tile-call-mix", false, cx)).flatten();
     let (what, told): (SharedString, Hsla) = match (&missed, names.as_slice()) {
-        (Some(name), _) => (format!("{name} does not use it").into(), if chosen { theme::mix(theme::red(), theme::ink(), 0.35) } else { theme::amber() }),
+        (Some(name), _) => (format!("{name} hears the mic alone").into(), if chosen { theme::mix(theme::red(), theme::ink(), 0.35) } else { theme::amber() }),
         (None, [name]) => (format!("{name} hears it").into(), soft),
         (None, []) if output.enabled && matches!(mix, Mix::Stream | Mix::Chat) => ("No program uses it".into(), soft),
         _ => (what.into(), soft),
@@ -398,6 +441,9 @@ fn destination(app: &MicApp, mix: Mix, low: bool, small: bool, cx: &mut Context<
                 .when(!small, |s| s.child(icon(glyph, 20., if chosen { theme::ink() } else { colour })))
                 .child(title(mix_name(mix), if small { 17. } else { 21. }).flex_1().min_w_0().truncate())
                 .map(|s| match (output.enabled, output.muted) {
+                    // What puts it right stands on the line that says it is wrong.
+                    (true, _) if put.is_some() => s.children(put.map(|put| put.flex_none().h(px(26.)).min_h(px(26.)).my(px(-2.)).py_0().px_2().text_size(px(13.)))),
+                    (true, _) if missed.is_some() => s.child(icon("triangle-alert", 16., theme::amber())),
                     (false, _) => s.child(div().text_size(px(13.)).text_color(soft).child("Off")),
                     (true, true) => s.child(icon("volume-x", 18., if chosen { theme::ink() } else { theme::red() })),
                     // Green only when the sound arrives somewhere.
@@ -426,11 +472,18 @@ fn console(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Div {
     if fit.small {
         row = row.children(add_channel(app, "Add", cx).map(add_box));
     }
-    let master = master(app, fit, cx);
+    // Above the channels in a small window, and low, so that they stay in sight.
+    let master = master(app, if fit.small { Fit { fader: 104., ..fit } } else { fit }, cx);
     if fit.small {
-        return div().flex().flex_col().gap_2().child(row).child(master);
+        return div().flex().flex_col().gap_2().child(master).child(row);
     }
     div().flex().items_stretch().gap_2().child(row).child(master)
+}
+
+/// The same with `side` on the right of it.
+fn console_beside(app: &MicApp, fit: Fit, side: Div, cx: &mut Context<MicApp>) -> Div {
+    let strips = (0..app.mixer.channels.len()).map(|index| strip(app, index, fit, cx)).collect::<Vec<_>>();
+    div().flex().items_stretch().gap_2().children(strips).child(master(app, fit, cx)).child(side)
 }
 
 /// The numbers under a fader: where it stands, and beside it the loudest moment of its meter.
@@ -502,6 +555,12 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
     let value = app.fader(index);
     let (muted, listen) = (channel.muted, channel.listen);
     let removable = source != Source::Xdm100;
+    let playing: Vec<_> = match &source {
+        Source::Virtual(v) => app.state.apps.iter().filter(|a| a.to == Some(*v)).map(|a| a.name.clone()).collect(),
+        _ => Vec::new(),
+    };
+    // Nothing plays into it, so it does not look as if it did anything.
+    let idle = matches!(source, Source::Virtual(_)) && playing.is_empty();
 
     let head = div()
         .flex()
@@ -510,7 +569,7 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
         .px_3()
         .py(px(7.))
         .rounded_t_lg()
-        .bg(if included && !muted { colour } else { theme::faded(colour) })
+        .bg(if included && !muted && !idle { colour } else { theme::faded(colour) })
         .text_color(theme::ink())
         .when(fit.form != Form::Tight, |s| s.child(icon(glyph, 18., theme::ink())))
         .child(title(name.clone(), 20.).flex_1().min_w_0().truncate())
@@ -614,11 +673,7 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
         }))
     });
 
-    let playing: Vec<_> = match &source {
-        Source::Virtual(v) => app.state.apps.iter().filter(|a| a.to == Some(*v)).map(|a| a.name.clone()).collect(),
-        _ => Vec::new(),
-    };
-    let caption = if playing.is_empty() { what.to_owned() } else { playing.join(", ") };
+    let caption = if idle { "No program".to_owned() } else if playing.is_empty() { what.to_owned() } else { playing.join(", ") };
     let caption = div()
         .w_full()
         .text_size(px(13.))
@@ -630,9 +685,9 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
     let stripe = if mix == Mix::Stream { colour } else { mix_look(mix).1 };
     let faders = faders(Control::Fader(index), value, peaks, stripe, fit.scale, fit, cx).when(!included, |s| s.opacity(0.45));
     let numbers = numbers(Control::Fader(index), value, peaks, cx);
-    let link = (mix != Mix::Stream).then(|| match link {
+    let link = Some(match link {
         Some(link) => div().w_full().h(px(LINK_LINE - 8.)).child(link),
-        None => div().w_full().h(px(LINK_LINE - 8.)).flex().items_center().justify_center().text_size(px(13.)).text_color(theme::dim()).child("Left out"),
+        None => div().w_full().h(px(LINK_LINE - 8.)).flex().items_center().justify_center().text_size(px(13.)).text_color(theme::dim()).child(if included { "Sets the others" } else { "Left out" }),
     });
     let body = div().flex().flex_col().gap_2().px(px(if tight { 8. } else { 12. })).py(px(10.));
     let body = body.items_center()
@@ -642,13 +697,14 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
         .child(keys.w_full())
         .children(link)
         .child(div().text_size(px(13.)).line_height(px(15.)).text_color(theme::dim()).child("Goes to"))
-        .child(goes_to(app, index, fit.form, cx))
+        .child(goes_to(app, index, fit, cx))
         .when(fit.lane > 0., |s| s.child(lane(app, index, fit.lane)));
     div()
         .flex_1()
         .flex()
         .flex_col()
         // The last line of many channels does not stretch one over the whole width.
+        .when(fit.beside, |s| s.flex_none().w(px(WIDEST)))
         .map(|s| if fit.small { s.min_w_0() } else { s.min_w(px(if tight { 104. } else { ROOMY })) })
         .rounded_lg()
         .bg(theme::panel())
@@ -657,7 +713,7 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
 }
 
 /// A key with a name for every mix this channel can be in. A click takes it out or puts it back.
-fn goes_to(app: &MicApp, index: usize, form: Form, cx: &mut Context<MicApp>) -> Div {
+fn goes_to(app: &MicApp, index: usize, Fit { form, low, .. }: Fit, cx: &mut Context<MicApp>) -> Div {
     let channel = &app.mixer.channels[index];
     let wide = form == Form::Wide;
     let mixes: Vec<Mix> = shown_mixes(&app.mixer).into_iter().filter(|mix| app.mixer.output(*mix).enabled).collect();
@@ -696,7 +752,12 @@ fn goes_to(app: &MicApp, index: usize, form: Form, cx: &mut Context<MicApp>) -> 
                 .rounded_sm()
                 .overflow_hidden()
                 .cursor_pointer()
-                .bg(if on { theme::mix(theme::raised(), colour, 0.14) } else { theme::well().opacity(0.5) })
+                .bg(match (on, mix == app.active_mix) {
+                    // The mix that is being set stands out from the others.
+                    (true, true) => theme::mix(theme::raised(), colour, 0.42),
+                    (true, false) => theme::raised(),
+                    _ => theme::well().opacity(0.5),
+                })
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .font_family(theme::LABEL)
@@ -726,6 +787,38 @@ fn goes_to(app: &MicApp, index: usize, form: Form, cx: &mut Context<MicApp>) -> 
                 .when(mix == app.active_mix, |s| {
                     s.child(div().absolute().left_0().right_0().bottom_0().h(px(3.)).bg(if on { colour } else { theme::dim() }))
                 }),
+        );
+    }
+    // Most people wonder where the headphones went.
+    if !app.mixer.output(Mix::Headphones1).enabled && form != Form::Tight && !low {
+        let id = format!("send-{index}-headphones-off");
+        keys = keys.child(
+            div()
+                .id(SharedString::from(id.clone()))
+                .debug_selector(move || id)
+                .role(Role::Button)
+                .aria_label("Headphones are off")
+                .tab_index(0)
+                .col_span(2)
+                .h(px(high))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .cursor_pointer()
+                .border_1()
+                .border_dashed()
+                .border_color(theme::line())
+                .text_size(px(13.))
+                .text_color(theme::dim())
+                .hover(|s| s.bg(theme::raised()))
+                .focus_visible(|s| s.bg(theme::raised()))
+                .tooltip(tip("The Headphones mix is off, so nothing goes there. Click to open it."))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.active_mix = Mix::Headphones1;
+                    cx.notify();
+                }))
+                .child("Headphones off"),
         );
     }
     keys
@@ -774,8 +867,8 @@ fn master(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Div {
         tools = tools.child(
             button(
                 "mix-mute",
-                Some(if muted { "volume-x" } else { "volume-2" }),
-                if muted { "Silenced" } else { "Silence" },
+                Some("volume-x"),
+                if muted { "Mix muted" } else { "Mute mix" },
                 if muted { Look::Lit(theme::red()) } else { Look::Quiet },
                 cx,
                 move |app, _, cx| {
