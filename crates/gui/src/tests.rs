@@ -299,7 +299,7 @@ fn a_linked_fader_keeps_its_distance_and_an_unlinked_one_its_level(cx: &mut Test
     let music = Source::Virtual(Virtual::Music);
     let index = Mixer::default().channels.iter().position(|c| c.source == music).unwrap();
     click(cx, "mix-recording");
-    drag(cx, Control::Fader(index), -90.0, Modifiers::default());
+    drag(cx, Control::Fader(index), -180.0, Modifiers::default());
     let mixer = last_mixer(&sent);
     let Send::Linked(offset) = mixer.channels[index].send(Mix::Recording) else {
         panic!("it should stay linked");

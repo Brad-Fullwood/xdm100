@@ -239,6 +239,26 @@ fn together(a: &&Reading, b: &&Reading) -> bool {
     b.at.saturating_duration_since(a.at) < Duration::from_millis(2500)
 }
 
+/// Where the line through some readings goes. A late one stands for all the time since the one before it, and the newest
+/// stands until the next comes, so that neither makes a slope that nobody said.
+fn outline(area: Bounds<Pixels>, readings: &[&Reading], height: impl Fn(&Reading) -> Pixels) -> Vec<Point<Pixels>> {
+    let mut points: Vec<Point<Pixels>> = Vec::with_capacity(readings.len() + 1);
+    for (i, r) in readings.iter().enumerate() {
+        let here = point(across(area, r.at.elapsed().as_secs_f32()), height(r));
+        if i > 0 && r.at.saturating_duration_since(readings[i - 1].at) > Duration::from_millis(250) {
+            points.push(point(points[points.len() - 1].x, here.y));
+        }
+        points.push(here);
+    }
+    if let (Some(last), Some(end)) = (readings.last(), points.last().copied())
+        && end.x < area.right()
+        && last.at.elapsed() < Duration::from_millis(2500)
+    {
+        points.push(point(area.right(), end.y));
+    }
+    points
+}
+
 /// The deepest reading of each moment in which a step did more than 1.5 dB.
 fn caught(readings: &[&Reading], of: impl Fn(&Reading) -> f32) -> Vec<usize> {
     let mut found: Vec<usize> = vec![];
@@ -295,13 +315,10 @@ fn paint_lines(area: Bounds<Pixels>, seen: Bounds<Pixels>, history: &History, vi
     window.with_content_mask(Some(gpui::ContentMask { bounds: seen }), |window| {
         // Where nothing was measured nothing is drawn, instead of a straight line over it.
         for readings in readings.chunk_by(together).filter(|part| part.len() > 1) {
-            let xs: Vec<Pixels> = readings.iter().map(|r| across(area, r.at.elapsed().as_secs_f32())).collect();
-            let line = |which: usize| -> Vec<Point<Pixels>> {
-                let height = |r: &Reading| level_height((view.levels)(r)[which]);
-                readings.iter().zip(&xs).map(|(r, x)| point(*x, area.bottom() - area.size.height * height(r))).collect()
-            };
-            let ground = xs.iter().map(|x| point(*x, area.bottom()));
+            let line = |which: usize| outline(area, readings, |r| area.bottom() - area.size.height * level_height((view.levels)(r)[which]));
         let before = line(0);
+        let ground: Vec<Point<Pixels>> = before.iter().map(|p| point(p.x, area.bottom())).collect();
+        let ground = ground.into_iter();
         ribbon(&before, ground.clone(), theme::text().opacity(if view.on { 0.30 } else { 0.10 }), window);
         stroke(&before, 1.6, theme::text().opacity(if view.on { 0.92 } else { 0.5 }), window);
         if view.on {

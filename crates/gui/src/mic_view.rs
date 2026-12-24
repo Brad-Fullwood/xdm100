@@ -293,7 +293,7 @@ pub fn knob_press(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     };
     panel()
         .child(title("Pressing the knob on the mic", 22.))
-        .child(choices("knob-press", presses, &app.settings.button, theme::phones(), cx, |app, to, cx| app.edit(cx, |s| s.button = to)))
+        .child(choices("knob-press", presses, &app.settings.button, theme::cream(), cx, |app, to, cx| app.edit(cx, |s| s.button = to)))
         .child(note(story))
 }
 
@@ -439,7 +439,7 @@ pub fn hearers(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             Hears::Other(mic) => (format!("Uses {mic}"), theme::amber()),
             _ if !there => ("No mic".into(), theme::amber()),
             _ if muted => ("Hears nothing".into(), theme::red()),
-            _ => ("Hears you now, this loud".into(), theme::live()),
+            _ => ("Hears you now".into(), theme::live()),
         };
         let level = match &first.hears {
             _ if muted || other || !there => 0.0,

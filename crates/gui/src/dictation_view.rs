@@ -11,7 +11,7 @@ use crate::{
     transcript_view::{copy_button, progress_bar},
     when,
 };
-use gpui::{Context, Div, FontWeight, Role, Stateful, Window, canvas, div, prelude::*, px, relative};
+use gpui::{Bounds, Context, Div, FontWeight, Role, Stateful, Window, canvas, div, fill, point, prelude::*, px, relative};
 use std::sync::LazyLock;
 use xdm100_core::{
     ipc::Request,
@@ -34,40 +34,38 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let empty = words.last_words.trim().is_empty() && words.dictation == Dictation::Off && words.earlier.is_empty();
     match Width::of(window) {
         Width::Small => page::stack()
-            .child(dictate(app, true, 56., cx))
+            .child(dictate(app, Width::Small, cx))
             .child(sheet(app, empty, false, window, cx))
-            .child(vocabulary(app, window, cx))
+            .child(vocabulary(app, false, window, cx))
             .child(commands(false))
             .child(shortcut(app, cx)),
         width => {
-            let below = sound_view::voice_below(window);
             let high = f32::from(window.viewport_size().height);
-            // Before the first dictation there is little to read, so the voice gets the room.
-            let level = if empty && !below { (high - 770.).clamp(92., 260.) } else { 92. };
+            let shown = high >= 950.;
+            // The parts on the side share what is left, so that both columns end together.
             let columns = page::columns()
                 .child(
                     page::column("dictate-main", None)
-                        .child(dictate(app, false, level, cx).flex_none())
+                        .child(dictate(app, width, cx).flex_none())
                         .child(filled(sheet(app, empty, true, window, cx))),
                 )
                 .child(
                     page::column("dictate-settings", Some(if width == Width::Large { 440. } else { 360. }))
-                        .child(filled(vocabulary(app, window, cx)))
-                        .child(commands(width == Width::Large && high >= 950.).flex_none())
-                        .child(shortcut(app, cx).flex_none()),
+                        .child(filled(vocabulary(app, shown, window, cx)))
+                        .child(filled(commands(shown)))
+                        .child(filled(shortcut(app, cx))),
                 );
-            if !below {
+            // The voice only stands here while there is no text that needs the room.
+            if !empty || !sound_view::voice_below(window) {
                 return columns;
             }
-            // The voice stands under both columns, larger while there is no text that needs the room.
-            let voice = if empty { (high * 0.42).max(420.) } else { 420. };
             div()
                 .flex()
                 .flex_col()
                 .size_full()
                 .gap(px(16.))
                 .child(columns.h(gpui::Length::Auto).flex_1())
-                .child(editors::voice(app).flex_none().h(px(voice)))
+                .child(editors::voice(app).flex_none().h(px((high * 0.2).clamp(260., 330.))))
         }
     }
 }
@@ -162,7 +160,8 @@ fn what_for() -> Div {
 }
 
 /// Start and stop, what it hears, and where the words go.
-fn dictate(app: &MicApp, small: bool, level: f32, cx: &mut Context<MicApp>) -> Div {
+fn dictate(app: &MicApp, width: Width, cx: &mut Context<MicApp>) -> Div {
+    let small = width == Width::Small;
     let words = &app.state.words;
     let on = matches!(words.dictation, Dictation::Starting | Dictation::Listening);
     let types = app.state.words_settings.type_text;
@@ -222,7 +221,7 @@ fn dictate(app: &MicApp, small: bool, level: f32, cx: &mut Context<MicApp>) -> D
         .flex_none()
         .items_center()
         .gap_3()
-        .child(div().text_color(theme::dim()).child(if small { "Goes to" } else { "Your words go to" }))
+        .child(div().text_color(theme::dim()).child("Your words go to"))
         .child(place(
             div().id("goes-to").child(choices(
                 "type-text",
@@ -236,36 +235,34 @@ fn dictate(app: &MicApp, small: bool, level: f32, cx: &mut Context<MicApp>) -> D
         ));
     let apps = app.hearing();
     let hearing = format!("{} {}", apps.join(" and "), if apps.len() == 1 { "hears" } else { "hear" });
-    panel()
-        .gap_4()
+    let state = div()
+        .flex()
+        .flex_col()
+        .gap_1()
         .child(
             div()
                 .flex()
-                .flex_wrap()
                 .items_center()
-                .gap_x(px(20.))
-                .gap_y(px(12.))
-                .child(start)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w(px(240.))
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .when(on, |s| s.child(lamp(true, theme::red(), 14.)))
-                                .child(title(heading, 28.)),
-                        )
-                        .child(note(story)),
-                )
-                .child(goes),
+                .gap_3()
+                .when(on, |s| s.child(lamp(true, theme::red(), 14.)))
+                .child(title(heading, 28.)),
         )
-        .child(live(app, on, level))
+        .child(note(story));
+    let top = div().flex().flex_wrap().items_center().gap_x(px(20.)).gap_y(px(12.)).child(start);
+    // A wide window has the room for the voice in the same line.
+    let line = if width == Width::Large {
+        div().child(top.flex_nowrap().child(state.gap_2().flex_none().w(px(560.)).child(goes)).child(live(app, on, 92.).flex_1().min_w_0()))
+    } else {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(top.child(state.flex_1().min_w(px(240.))).child(goes))
+            .child(live(app, on, if small { 56. } else { 84. }))
+    };
+    panel()
+        .gap_4()
+        .child(line)
         .map(|s| match &words.notice {
             _ if app.muted() => s.child(muted_warning("You are muted, so nothing you say is heard.", cx)),
             _ if !app.connected => s.child(warning("no-mic", "The mic is not connected.".into())),
@@ -283,28 +280,23 @@ fn live(app: &MicApp, on: bool, height: f32) -> Div {
     let there = app.connected && !app.muted() && app.output.held > SILENT;
     let colour = if on { theme::paint(7) } else { theme::mix(theme::dim(), theme::panel(), 0.35) };
     let view = history::View { levels: |r| [r.input; 2], colour, on: true };
+    let picture = canvas(|_, _, _| (), move |area, (), window, _| history::paint(area, &levels.borrow(), &view, window));
     div()
-        .relative()
-        .flex_none()
-        .h(px(height))
-        .rounded_md()
-        .overflow_hidden()
-        .bg(theme::well())
-        .child(canvas(|_, _, _| (), move |area, (), window, _| history::paint(area, &levels.borrow(), &view, window)).size_full())
+        .flex()
+        .flex_col()
+        .gap(px(5.))
         .child(
             div()
-                .absolute()
-                .top(px(6.))
-                .left(px(10.))
-                .px_1()
-                .rounded_sm()
-                .bg(theme::well().opacity(0.8))
+                .flex()
+                .justify_between()
                 .child(key(colour, match (there, on) {
                     (false, _) => "Hears nothing now",
                     (true, true) => "Writing this down",
                     (true, false) => "Hears you, and writes nothing down",
-                })),
+                }))
+                .child(div().text_size(px(13.)).text_color(theme::dim()).child("Now")),
         )
+        .child(div().flex_none().h(px(height)).rounded_md().overflow_hidden().bg(theme::well()).child(picture.size_full()))
 }
 
 fn soft() -> gpui::Hsla {
@@ -324,12 +316,8 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
         .flex_none()
         .items_center()
         .gap_3()
-        .child(title(if empty { "How it works" } else { "What you said" }, 24.).flex_1())
-        .child(div().text_color(soft()).text_size(px(14.)).child(if roomy {
-            "Kept in memory until you clear it or log out. Never written to disk."
-        } else {
-            "Only in memory, never on disk."
-        }))
+        .child(title("What you said", 24.).flex_1())
+        .child(div().text_color(soft()).text_size(px(14.)).child("Only in memory, until you clear it or log out."))
         .when(!empty, |s| {
             s.child(
                 button("clear-words", Some("trash-2"), "Clear", Look::Ink, cx, |app, _, _| {
@@ -342,9 +330,11 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
     let sheet = div().flex().flex_col().gap_4().p_5().rounded_lg().bg(theme::cream()).text_color(theme::ink()).child(head);
     if empty {
         return sheet
-            .child(steps(app.state.words_settings.type_text, if huge { 1.4 } else if roomy { 1.0 } else { 0.75 }))
+            .when(roomy, |s| s.child(blank(huge)))
             .child(line())
-            .child(example(roomy, if huge { 1.35 } else { 1.0 }).when(roomy, |s| s.flex_1()));
+            .child(steps(app.state.words_settings.type_text, if huge { 1.2 } else { 0.75 }))
+            // A laptop has the height for the paper or for an example of it.
+            .when(!roomy || f32::from(window.viewport_size().height) >= 950., |s| s.child(line()).child(example(roomy, if huge { 1.2 } else { 1.0 })));
     }
     let list = !words.earlier.is_empty();
     let chosen = app.passage.and_then(|at| words.earlier.iter().find(|p| p.at == at));
@@ -383,6 +373,35 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
                     .child(now(app, chosen, if huge { 27. } else { 22. }, cx).max_w(px(if huge { 1150. } else { 860. }))),
             ),
     )
+}
+
+/// The empty paper, with the place where the first word goes.
+fn blank(huge: bool) -> Div {
+    let (size, pitch) = if huge { (30., 56.) } else { (23., 44.) };
+    let rules = canvas(|_, _, _| (), move |area, (), window, _| {
+        let mut y = area.top() + px(pitch);
+        while y < area.bottom() {
+            window.paint_quad(fill(Bounds::new(point(area.left(), y), gpui::size(area.size.width, px(1.))), theme::ink().opacity(0.12)));
+            y += px(pitch);
+        }
+    });
+    div()
+        .relative()
+        .flex_1()
+        .min_h(px(pitch * 2. + 2.))
+        .overflow_hidden()
+        .child(rules.absolute().size_full())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .h(px(pitch))
+                .gap_2()
+                .text_size(px(size))
+                .text_color(soft())
+                .child(div().flex_none().w(px(3.)).h(px(size * 1.2)).rounded_full().bg(theme::mix(theme::paint(7), theme::ink(), 0.25)))
+                .child("Press Start, and your words are written here."),
+        )
 }
 
 /// The passage that is read: the last one, or one from the list.
@@ -601,7 +620,7 @@ fn commands(shown: bool) -> Div {
         .child(note("Full stops, commas and capitals come by themselves. It hears which of 25 languages you speak."))
 }
 
-fn vocabulary(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
+fn vocabulary(app: &MicApp, shown: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let terms = &app.state.words_settings.vocabulary;
     let mut chips = div().flex().flex_wrap().gap_2();
     for (i, term) in terms.iter().enumerate() {
@@ -626,7 +645,7 @@ fn vocabulary(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 .child(button("add-term", Some("plus"), "Add", Look::Quiet, cx, |app, _, cx| app.accept(InputField::Term, cx))),
         )
         .child(chips)
-        .when(terms.is_empty(), |s| {
+        .when(terms.is_empty() || shown, |s| {
             let turns = |heard: &'static str, written: &'static str| {
                 div()
                     .flex()
@@ -636,7 +655,8 @@ fn vocabulary(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                     .child(div().text_color(theme::dim()).child("→"))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(written))
             };
-            s.child(turns("pipe wire", "PipeWire")).child(turns("mobile nav", "MobileNAV")).child(turns("git hub", "GitHub"))
+            s.child(div().text_size(px(13.)).text_color(theme::dim()).child("Without them, and with them"))
+                .child(turns("pipe wire", "PipeWire")).child(turns("mobile nav", "MobileNAV")).child(turns("git hub", "GitHub"))
         })
 }
 

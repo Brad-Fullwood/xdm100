@@ -10,7 +10,7 @@ use crate::{
     when,
     workers::{FirmwareRequest, FirmwareTask, Progress},
 };
-use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Hsla, PathBuilder, SharedString, Stateful, Window, canvas, div, point, prelude::*, px};
 use std::process::Command;
 use xdm100_core::{ipc::Request, protocol::Firmware, recording::recordings_dir, words::Model};
 
@@ -63,12 +63,10 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .unwrap_or_else(|| Firmware::CURRENT.to_string());
     let up_to_date = !update_mode
         && (app.firmware().is_some_and(|f| f >= Firmware::CURRENT) || current.as_ref() == Some(&latest));
-    let small = Width::of(window) == Width::Small;
+    let width = Width::of(window);
+    let small = width == Width::Small;
     let huge = header::huge(window);
-    // A high window has room for the three steps under the keys. The settings are few, so there they take only the
-    // height they need, and both columns end together.
-    let whole = !small && f32::from(window.viewport_size().height) > 1300.;
-    let first = summary(app, current, &latest, up_to_date, update_mode, small, whole, window, cx);
+    let first = summary(app, current, &latest, up_to_date, update_mode, small, window, cx);
     let update = match &app.firmware_check {
         Some(Err(why)) => Some(
             panel()
@@ -77,45 +75,127 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 .child(div().flex().child(again(Look::Quiet, cx))),
         ),
         None => None,
-        // Nobody needs three steps that are done, unless there is room to spare.
-        Some(Ok(_)) if up_to_date && !app.update_tool && !whole && app.firmware_task.is_none() => None,
+        // Nobody needs three steps when there is nothing to update.
+        Some(Ok(_)) if up_to_date && !app.update_tool && app.firmware_task.is_none() => None,
         Some(Ok(_)) => Some(steps(app, &latest, up_to_date, cx)),
     };
     let knob = mic_view::knob_press(app, cx);
     let computer = panel()
-        .child(title("The steps on this computer", 22.))
+        .child(title("Sound processing on this computer", 22.))
         .child(toggle("studio", "De-noise, De-esser, Equaliser and Steady", app.studio.on, on_rack(theme::live()), cx, crate::studio_view::flip_all))
-        .child(note("They run for every app and delay your voice by 0.06 seconds, which nobody notices on a call. Off, apps get the mic as it is."));
+        .child(note("It runs for every app and delays your voice by 0.06 seconds, which nobody notices on a call. Off, apps get the mic as it is."));
     let (kept, speech) = (recordings(app, cx), speech(app, cx));
     let keeping = keeping_up(app);
     let (inside, outside, about) = (keys(), commands(app, cx), about(app, cx));
     if small {
-        return page::stack().child(first).children(update).child(knob).child(computer).child(keeping).child(kept).child(speech).child(outside).child(inside).child(about);
+        return page::stack()
+            .child(first)
+            .children(update)
+            .child(knob)
+            .child(computer)
+            .child(keeping)
+            .child(kept)
+            .child(speech)
+            .child(where_to_speak(window, 260.))
+            .child(outside)
+            .child(inside)
+            .child(about);
     }
-    let pair = |a: Div, b: Div| div().flex().flex_none().gap(px(16.)).child(a.flex_1().min_w_0()).child(b.flex_1().min_w_0());
-    let (update, aside) = if whole && up_to_date { (None, update) } else { (update, None) };
-    let about = if aside.is_some() { about.flex_none() } else { filled(about) };
-    let columns = page::columns()
-        .max_w(px(2200.))
+    let high = f32::from(window.viewport_size().height);
+    let keys = page::column("settings-keys", Some(if huge { 620. } else if width == Width::Large { 440. } else { 380. }));
+    let main = page::column("settings-main", None).child(first.flex_none()).children(update.map(|u| u.flex_none()));
+    if width == Width::Middle {
+        let pair = |a: Div, b: Div| div().flex().flex_none().gap(px(16.)).child(a.flex_1().min_w_0()).child(b.flex_1().min_w_0());
+        let main = main.child(pair(knob, computer)).child(pair(kept, speech));
+        return page::columns()
+            .child(if high > 1200. { main.child(keeping.flex_none()).child(filled(where_to_speak(window, 300.))) } else { main.child(filled(keeping)) })
+            .child(keys.child(inside.flex_none()).child(outside.flex_none()).child(filled(about)));
+    }
+    page::columns()
+        .child(main.child(filled(where_to_speak(window, if huge { 420. } else { 240. }))))
         .child(
-            page::column("settings-main", None)
-                .when(whole, |s| s.h_auto())
-                .child(first.flex_none())
-                .children(update.map(|u| u.flex_none()))
-                .child(pair(knob, computer))
-                .child(pair(kept, speech))
+            page::column("settings-sound", None)
+                .child(knob.flex_none())
+                .child(computer.flex_none())
+                .child(kept.flex_none())
+                .child(speech.flex_none())
                 .child(filled(keeping)),
         )
+        .child(keys.child(inside.flex_none()).child(outside.flex_none()).child(filled(about)))
+}
+
+/// How far from the mic to speak, drawn to scale. The distances and the end to speak into are from RØDE's own guide.
+fn where_to_speak(window: &Window, least: f32) -> Div {
+    /// Centimetres from one side of the picture to the other.
+    const SHOWN: f32 = 42.0;
+    let huge = header::huge(window);
+    let mic = if huge { 300. } else { 190. };
+    let zones = [(5.0, theme::amber()), (15.0, theme::live()), (30.0, theme::phones())];
+    let picture = canvas(|_, _, _| (), move |area, (), window, _| {
+        let scale = f32::from(area.size.width) / SHOWN;
+        let from = point(area.right(), area.center().y);
+        let at = |cm: f32, turn: f32| point(from.x - px(cm * scale * turn.cos()), from.y + px(cm * scale * turn.sin()));
+        // As wide as the height allows for the farthest one, so that no arc is cut.
+        let open = (f32::from(area.size.height) * 0.48 / (30.0 * scale)).clamp(0.1, 0.9).asin();
+        let arc = |cm: f32| (0..=40).map(move |i| at(cm, open * (i as f32 / 20.0 - 1.0)));
+        let mut inner = 0.0;
+        for (outer, colour) in zones {
+            let mut zone = PathBuilder::fill();
+            zone.move_to(at(inner, -open));
+            arc(outer).for_each(|p| zone.line_to(p));
+            arc(inner).collect::<Vec<_>>().into_iter().rev().for_each(|p| zone.line_to(p));
+            zone.close();
+            if let Ok(zone) = zone.build() {
+                window.paint_path(zone, colour.opacity(if outer == 15.0 { 0.42 } else { 0.16 }));
+            }
+            let edge: Vec<_> = arc(outer).collect();
+            crate::history::stroke(&edge, if outer == 15.0 { 3.0 } else { 1.5 }, colour.opacity(0.9), window);
+            inner = outer;
+        }
+    });
+    let mark = |cm: f32, words: &'static str| {
+        div()
+            .absolute()
+            .bottom(px(6.))
+            .right(gpui::relative(cm / SHOWN))
+            .mr(px(-40.))
+            .w(px(80.))
+            .text_center()
+            .text_size(px(13.))
+            .text_color(theme::dim())
+            .child(words)
+    };
+    let zone = |colour: Hsla, name: &'static str, story: &'static str| {
+        div()
+            .flex_1()
+            .min_w(px(150.))
+            .child(div().flex().items_center().gap_2().child(lamp(true, colour, 12.)).child(title(name, 19.)))
+            .child(note(story))
+    };
+    panel()
+        .child(title("Where to speak", 22.))
+        .child(note("Into the end of the mic, not its side. It hears least from behind, so that is the place for the keyboard.").max_w_full())
         .child(
-            page::column("settings-keys", Some(if huge { 620. } else if Width::of(window) == Width::Large { 480. } else { 380. }))
-                .when(whole, |s| s.h_auto())
-                .child(inside.flex_none())
-                .child(outside.flex_none())
-                .child(about)
-                .children(aside.map(filled)),
-        );
-    let page = div().flex().justify_center().size_full();
-    if whole { page.map(|s| if huge { s.items_center() } else { s.items_start() }).child(columns.h_auto().max_h_full()) } else { page.child(columns) }
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(least))
+                .rounded_md()
+                .bg(theme::well())
+                .overflow_hidden()
+                // The front of the mic is a third down its picture, where the arcs begin.
+                .child(hero::portrait(mic, Some(theme::live()), window).absolute().right(px(10.)).top(gpui::relative(0.5)).mt(px(-0.31 * mic * hero::TALL)))
+                .child(div().absolute().top_0().bottom_0().left(px(12.)).right(px(mic + 6.)).child(picture.absolute().size_full()).child(mark(5., "5 cm")).child(mark(15., "15 cm")).child(mark(30., "30 cm"))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_4()
+                .child(zone(theme::phones(), "Further away", "Thinner, and the room and the keys come up."))
+                .child(zone(theme::live(), "A hand's width", "Clear, full and even. The best place."))
+                .child(zone(theme::amber(), "Closer", "Deep and warm, but P and B pop."))
+        )
 }
 
 /// A large number and what it counts.
@@ -127,6 +207,7 @@ fn number(what: impl Into<SharedString>, value: String) -> Div {
 fn keeping_up(app: &MicApp) -> Div {
     let kept = &app.state.keeping_up;
     let time = match kept.minutes {
+        0 => "Under 1 min".to_owned(),
         m if m < 60 => format!("{m} min"),
         m => format!("{} h {} min", m / 60, m % 60),
     };
@@ -136,7 +217,7 @@ fn keeping_up(app: &MicApp) -> Div {
             theme::amber(),
             format!("Last on {} at {}. This computer had too much to do at that moment.", when::date(last), when::clock(last)),
         ),
-        None if kept.minutes == 0 && (!app.studio.on || app.state.listeners.is_empty()) => ("info", theme::dim(), "It counts while an app listens and one of the steps on this computer is on.".to_owned()),
+        None if kept.minutes == 0 && (!app.studio.on || app.state.listeners.is_empty()) => ("info", theme::dim(), "It counts while an app listens and the sound processing on this computer is on.".to_owned()),
         None => ("check", theme::live(), "Not once was this computer too slow for your voice, since it started to listen.".to_owned()),
     };
     panel()
@@ -188,6 +269,11 @@ fn recordings(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                 .children(much.map(|much| number("on your disk", much))),
         )
         .children(place.map(|place| {
+            // The end tells more than the beginning.
+            let place = match place.rsplitn(3, '/').collect::<Vec<_>>().as_slice() {
+                [last, above, _] if place.len() > 44 => format!("…/{above}/{last}"),
+                _ => place,
+            };
             div()
                 .flex()
                 .items_center()
@@ -316,7 +402,7 @@ fn speech(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                         .child(note(format!("25 languages, on this computer only, {SIZE}.")).text_size(px(13.5))),
                 )
                 .child(
-                    button("delete-model", Some("trash-2"), "", Look::Quiet, cx, |app, _, cx| {
+                    button("delete-model", Some("trash-2"), "Delete", Look::Quiet, cx, |app, _, cx| {
                         app.confirm = Some(Confirm::DeleteModel);
                         cx.notify();
                     })
@@ -355,7 +441,6 @@ fn summary(
     up_to_date: bool,
     update_mode: bool,
     small: bool,
-    shown: bool,
     window: &Window,
     cx: &mut Context<MicApp>,
 ) -> Div {
@@ -386,7 +471,7 @@ fn summary(
     let version = |label: &'static str, number: String| {
         div()
             .child(div().text_size(px(14.)).child(label))
-            .child(title(number, if huge { 88. } else { 54. }))
+            .child(title(number, if huge { 72. } else { 54. }))
     };
     let line = if app.state.mic.is_some() { "RØDE XDM-100, connected over USB" } else { "RØDE XDM-100" };
     let buttons = div()
@@ -394,7 +479,7 @@ fn summary(
         .flex_wrap()
         .gap_2()
         .child(again(Look::Ink, cx))
-        .when(up_to_date && !shown && app.firmware_check.as_ref().is_some_and(Result::is_ok), |s| {
+        .when(up_to_date && app.firmware_check.as_ref().is_some_and(Result::is_ok), |s| {
             let (label, open) = if app.update_tool { ("Hide the update tool", false) } else { ("Update tool", true) };
             s.child(
                 button("update-tool", Some("cpu"), label, Look::Ink, cx, move |app, _, cx| {
@@ -410,9 +495,16 @@ fn summary(
         .items_center()
         .gap(px(if small { 14. } else { 24. }))
         .px(px(if small { 18. } else { 30. }))
-        .py(px(if small { 14. } else { 24. }))
+        .py(px(if small || up_to_date { 14. } else { 24. }))
         // The stand goes down to the edge of the plate.
-        .when(!small, |s| s.child(hero::portrait(if shown { 430. } else { 250. }, app.state.mic.is_some().then(theme::live), window).mb(px(-24.)).mt(px(-12.))))
+        .when(!small, |s| {
+            let wide = match (up_to_date, huge) {
+                (true, false) => 170.,
+                (true, true) => 250.,
+                (false, _) => 280.,
+            };
+            s.child(hero::portrait(wide, app.state.mic.is_some().then(theme::live), window).mb(px(if up_to_date { -14. } else { -24. })).mt(px(-8.)))
+        })
         .child(
             div()
                 .flex()
@@ -421,7 +513,7 @@ fn summary(
                 .min_w(px(300.))
                 .gap_2()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(line))
-                .child(title(heading, if huge { 46. } else { 32. }))
+                .child(title(heading, if huge { 42. } else { 30. }))
                 .child(div().max_w(px(560.)).line_height(px(21.)).child(story))
                 .child(buttons.pt_2()),
         )
@@ -545,6 +637,8 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
     let busy = app.firmware_busy();
     let row = || div().flex().flex_wrap().items_center().gap_3();
     let run = |id: &'static str, glyph, label: &'static str, main: bool, task, cx: &mut Context<MicApp>| {
+        // Nothing asks for attention while there is nothing to update.
+        let main = main && !up_to_date;
         if busy {
             return blocked(id, label, "Another step is running");
         }
@@ -589,7 +683,7 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
         );
     }
     let install = if up_to_date {
-        row().child(blocked("fw-install", "Install", "Your mic already has this version"))
+        row().child(blocked("fw-install", "Nothing to install", "Your mic already has this version"))
     } else if sure {
         div()
             .flex()
@@ -638,10 +732,15 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
     panel()
         .gap_6()
         .p_6()
+        .child(div().flex().flex_col().gap_1().child(title("Update tool", 22.)).child(note(if up_to_date {
+            "Your mic already has this version. You can still keep a copy of the update, and see the tool work on a pretend mic."
+        } else {
+            "Three steps, one after the other."
+        })))
         .child(step(
             1,
             "Download",
-            if check.cached { Step::Done } else { Step::Now },
+            if check.cached { Step::Done } else { after(!up_to_date) },
             if check.cached {
                 format!("Version {latest} is on this computer, checked against RØDE's original.")
             } else {
@@ -652,7 +751,7 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
         .child(step(
             2,
             "Test run",
-            if app.rehearsed { Step::Done } else { after(check.cached) },
+            if app.rehearsed { Step::Done } else { after(check.cached && !up_to_date) },
             "Does the whole update on a pretend mic inside this computer. Your mic is not touched. \
              You can skip it."
                 .into(),
@@ -661,7 +760,7 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
         .child(step(
             3,
             "Install",
-            if up_to_date { Step::Done } else { after(check.cached) },
+            after(check.cached && !up_to_date),
             "Writes the new version to the mic, then checks that the mic reports it. If the cable \
              comes out half way, plug it back in and press Install again."
                 .into(),

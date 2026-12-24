@@ -93,3 +93,51 @@ fn a_mixer_pad_says_when_the_mixer_is_off(cx: &mut TestAppContext) {
     assert!(last_mixer(&sent).enabled);
     assert!(!on_screen(cx, "pad-mixer-on"));
 }
+
+/// A window with a call that hears the mic alone while the mixer runs.
+fn on_a_call(app: &Entity<MicApp>, cx: &mut VisualTestContext) {
+    let mut state = app.read_with(cx, |app, _| app.state.clone());
+    state.mixer.enabled = true;
+    state.listeners = [155, 156].map(|id| Listener { id, name: "Teams".into(), hears: Hears::Xdm100 }).to_vec();
+    tell(app, cx, Event::State(state));
+}
+
+#[gpui::test]
+fn a_call_that_hears_the_mic_alone_gets_the_call_mix_with_one_click(cx: &mut TestAppContext) {
+    let both = [155, 156].map(|id| Request::RouteListener { id, to: Some(Mix::Chat) });
+    for (page, press) in [(Page::Pads, "pads-to-call"), (Page::Mixer, "give-call-mix")] {
+        let (app, sent, cx) = open(cx, OLD, page);
+        assert!(!on_screen(cx, press), "nobody listens");
+        on_a_call(&app, cx);
+        if page == Page::Mixer {
+            click(cx, "mix-call");
+        }
+        requests(&sent);
+        click(cx, press);
+        assert_eq!(requests(&sent), both, "every stream of the program");
+        assert!(!on_screen(cx, press), "it hears the mix now");
+    }
+}
+
+#[gpui::test]
+fn a_ready_pad_goes_to_the_next_free_place_from_the_menu(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Pads);
+    click(cx, "ready-0");
+    click(cx, "ready-pads");
+    click(cx, "ready-pads-5");
+    app.read_with(cx, |app, _| assert_eq!((app.pads[&0].name.as_str(), app.pads[&1].name.as_str()), ("Robot", "Bleep")));
+}
+
+#[gpui::test]
+fn the_sounds_are_switched_for_each_place_they_go_to(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Pads);
+    cx.simulate_resize(size(px(1896.), px(1000.)));
+    app.update(cx, |app, cx| app.edit_mixer(cx, |m| m.enabled = true));
+    cx.run_until_parked();
+    let heard = |sent: &Sent| last_mixer(sent).channel(&Source::Pads).unwrap().level_in(Mix::Stream).is_some();
+    let was = app.read_with(cx, |app, _| app.mixer.channel(&Source::Pads).unwrap().level_in(Mix::Stream).is_some());
+    for now in [!was, was] {
+        click(cx, "pads-in-stream");
+        assert_eq!(heard(&sent), now);
+    }
+}

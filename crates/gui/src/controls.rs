@@ -580,9 +580,19 @@ pub fn led_column<const N: usize>(peaks: [[f32; 2]; N], height: f32) -> Div {
     div().p(px(3.)).rounded_sm().bg(theme::well()).child(
         canvas(|_, _, _| (), move |area, (), window, _| {
             const PITCH: f32 = 7.0;
-            let count = (f32::from(area.size.height) / PITCH) as usize;
+            // The same scale as the fader beside it, so the numbers there count for both. Nothing is louder than 0 dB.
+            let place = |db: f32| CAP / 2.0 - 3.0 + (height - CAP) * FADER.position(f64::from(db)) as f32;
+            let count = ((place(0.0) / PITCH) as usize).max(1);
             for (column, [level, held]) in peaks.into_iter().enumerate() {
+                let (level, held) = (place(level), place(held));
                 for i in 0..count {
+                    let (from, to) = (i as f32 * PITCH, (i + 1) as f32 * PITCH);
+                    let colour = match to {
+                        t if t > place(-3.0) => theme::red(),
+                        t if t > place(-6.0) => theme::amber(),
+                        _ => theme::live(),
+                    };
+                    let lit = (level > from && level > place(-59.0)) || (held > from && held <= to && held > place(-59.0));
                     let segment = Bounds::new(
                         point(
                             area.left() + px(column as f32 * 9.0),
@@ -590,7 +600,7 @@ pub fn led_column<const N: usize>(peaks: [[f32; 2]; N], height: f32) -> Div {
                         ),
                         size(px(7.), px(PITCH - 2.)),
                     );
-                    window.paint_quad(fill(segment, led(i, count, level, held)).corner_radii(px(1.)));
+                    window.paint_quad(fill(segment, if lit { colour } else { colour.opacity(0.14) }).corner_radii(px(1.)));
                 }
             }
         })
