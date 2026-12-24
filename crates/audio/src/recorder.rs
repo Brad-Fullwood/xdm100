@@ -99,11 +99,12 @@ impl ActiveSession {
         Self { entry, tx, worker, frames_written }
     }
 
-    /// It may have been renamed since it started.
-    fn keep_name(&mut self) {
-        if let Ok(saved) = load(&self.entry.dir) {
-            self.entry.name = saved.name;
-        }
+}
+
+/// It may have been renamed since it started.
+fn keep_name(entry: &mut RecordingEntry) {
+    if let Ok(saved) = load(&entry.dir) {
+        entry.name = saved.name;
     }
 }
 
@@ -245,7 +246,7 @@ impl Recorder {
             };
             session.entry.markers.push(Marker { time_secs, label });
             // At once, so that a service that stops in the middle keeps it.
-            session.keep_name();
+            keep_name(&mut session.entry);
             if let Err(e) = save_recording_meta(&session.entry) {
                 eprintln!("save a marker: {e:#}");
             }
@@ -258,7 +259,7 @@ impl Recorder {
         let session = self.active.as_mut().context("Nothing is being recorded")?;
         let time_secs = session.frames_written as f64 / SAMPLE_RATE as f64;
         session.entry.markers.push(Marker { time_secs, label: String::new() });
-        session.keep_name();
+        keep_name(&mut session.entry);
         save_recording_meta(&session.entry).context("The mark is not saved yet")
     }
 
@@ -308,7 +309,7 @@ impl Recorder {
         if !session.entry.dir.join("recording.json").exists() {
             return Ok(None);
         }
-        session.keep_name();
+        keep_name(&mut session.entry);
         // With sound missing the length is not what was counted: left at 0, it is taken from the file when that is
         // looked at.
         let counted = session.frames_written as f64 / SAMPLE_RATE as f64;
