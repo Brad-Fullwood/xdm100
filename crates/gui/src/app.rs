@@ -227,6 +227,24 @@ pub enum Assist {
     Done(String),
 }
 
+/// A `recording.json` that a crash or a hand damaged can say anything. The pages draw scales and waves from these
+/// numbers, and a length of 1e300 seconds made them ask for memory without end.
+fn sane(mut entry: RecordingEntry) -> RecordingEntry {
+    /// A week. No recording is longer, and every scale can be drawn for it.
+    const LONGEST: f64 = 7.0 * 24.0 * 3600.0;
+    let within = |secs: f64, most: f64| if secs.is_finite() { secs.clamp(0.0, most) } else { 0.0 };
+    entry.duration_secs = within(entry.duration_secs, LONGEST);
+    for marker in &mut entry.markers {
+        marker.time_secs = within(marker.time_secs, entry.duration_secs);
+    }
+    for peak in &mut entry.peaks {
+        *peak = if peak.is_finite() { peak.clamp(0.0, 1.0) } else { 0.0 };
+    }
+    entry.loudness = entry.loudness.filter(|l| l.is_finite());
+    entry.levelled_db = entry.levelled_db.filter(|l| l.is_finite());
+    entry
+}
+
 pub struct MicApp {
     pub(crate) workers: Workers,
     pub(crate) connected: bool,
@@ -620,6 +638,7 @@ impl MicApp {
                 update_all(&mut self.mix_meters, meters.mixes);
             }
             Update::Service(Event::Recordings(list)) => {
+                let list: Vec<RecordingEntry> = list.into_iter().map(sane).collect();
                 let newest = |list: &[RecordingEntry]| list.first().map(|r| r.dir.clone());
                 let chosen = self.selected_recording.as_ref();
                 // A recording that just finished is the one to look at.

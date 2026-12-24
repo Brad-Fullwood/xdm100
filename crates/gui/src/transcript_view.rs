@@ -72,6 +72,19 @@ impl Row {
     }
 }
 
+/// The text in lower case, and for each of its bytes the letter of the text it came from. A few letters change their
+/// length in lower case, so a place in the one is not the same place in the other, and a mark that does not begin at
+/// a letter makes GPUI panic. `str::to_lowercase` gives no places.
+fn lowered(text: &str) -> (String, Vec<Range<usize>>) {
+    let (mut lower, mut places) = (String::with_capacity(text.len()), Vec::with_capacity(text.len()));
+    for (at, letter) in text.char_indices() {
+        let before = lower.len();
+        lower.extend(letter.to_lowercase());
+        places.resize(places.len() + lower.len() - before, at..at + letter.len_utf8());
+    }
+    (lower, places)
+}
+
 pub struct Reading {
     dir: Option<PathBuf>,
     /// Whether the service has said if there is a transcript.
@@ -212,12 +225,8 @@ impl Reading {
             return;
         }
         for (i, row) in self.rows.iter().enumerate() {
-            let mut text = row.text.to_lowercase();
-            // A few letters change their length in lower case, which would shift the marks.
-            if text.len() != row.text.len() {
-                text = row.text.to_ascii_lowercase();
-            }
-            self.hits.extend(text.match_indices(&wanted).map(|(at, s)| (i, at..at + s.len())));
+            let (text, places) = lowered(&row.text);
+            self.hits.extend(text.match_indices(&wanted).map(|(at, s)| (i, places[at].start..places[at + s.len() - 1].end)));
         }
         self.show_hit();
     }
@@ -807,7 +816,8 @@ fn row(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> Div {
         color: text,
         ..Default::default()
     };
-    let chosen = reading.chosen.filter(|(from, to)| (from.0..=to.0).contains(&index)).map(|(from, to)| {
+    // A paragraph without words has nothing to mark.
+    let chosen = reading.chosen.filter(|(from, to)| (from.0..=to.0).contains(&index) && !words.is_empty()).map(|(from, to)| {
         let first = if index == from.0 { from.1 } else { 0 };
         let last = if index == to.0 { to.1 } else { words.len() - 1 };
         (span(first, last), marked(theme::mix(theme::well(), theme::amber(), 0.38), None))
