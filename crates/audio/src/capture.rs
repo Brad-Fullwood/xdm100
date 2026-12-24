@@ -13,7 +13,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc,
+        mpsc::{self, SyncSender, sync_channel},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -28,8 +28,7 @@ pub struct Capture {
 
 impl Capture {
     /// `target` is the `node.name` or `object.serial` of a microphone or of a program's playback
-    /// stream. `hear` gets mono sound at 48 kHz, on the capture's own thread. It may take its time,
-    /// but must not wait for another program, see `docs/audio.md`.
+    /// stream. `hear` gets mono sound at 48 kHz, on a thread of its own, and may take its time.
     pub fn open(
         name: &str,
         target: &str,
@@ -65,6 +64,52 @@ impl Capture {
     }
 }
 
+/// Sound on its way from PipeWire's real-time thread to the thread that hears it.
+struct Piece {
+    sound: [f32; Piece::LONGEST],
+    len: usize,
+}
+
+impl Piece {
+    const LONGEST: usize = 512;
+    /// How many wait at most, about two seconds. A busy computer can hold up an ordinary thread for a good part of one.
+    const WAITING: usize = 2 * RATE / 480;
+}
+
+/// Passes sound on without memory or waiting, because PipeWire waits for the caller.
+struct Outlet(SyncSender<Piece>);
+
+impl Outlet {
+    /// The other end calls `hear` until the outlet is dropped.
+    fn new(mut hear: impl FnMut(&[f32]) + Send + 'static) -> Result<(Self, JoinHandle<()>)> {
+        let (to, from) = sync_channel::<Piece>(Piece::WAITING);
+        let thread = thread::Builder::new()
+            .name("xdm100-hearing".into())
+            .spawn(move || {
+                crate::priority::early();
+                from.iter().for_each(|piece| hear(&piece.sound[..piece.len]));
+            })
+            .context("start a hearing thread")?;
+        Ok((Self(to), thread))
+    }
+
+    fn pass(&self, sound: impl Iterator<Item = f32>) {
+        let mut piece = Piece { sound: [0.0; Piece::LONGEST], len: 0 };
+        for sample in sound {
+            piece.sound[piece.len] = sample;
+            piece.len += 1;
+            if piece.len == Piece::LONGEST {
+                let full = std::mem::replace(&mut piece, Piece { sound: [0.0; Piece::LONGEST], len: 0 });
+                // Full only when nobody has listened for two seconds.
+                let _ = self.0.try_send(full);
+            }
+        }
+        if piece.len > 0 {
+            let _ = self.0.try_send(piece);
+        }
+    }
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         let _ = self.stop.send(());
@@ -78,7 +123,7 @@ fn listen(
     name: &str,
     target: &str,
     channels: u32,
-    mut hear: impl FnMut(&[f32]) + 'static,
+    hear: impl FnMut(&[f32]) + Send + 'static,
     stopped: pw::channel::Receiver<()>,
     ready: &mpsc::Sender<Result<()>>,
     ended: &Arc<AtomicBool>,
@@ -98,8 +143,8 @@ fn listen(
         "node.latency" => "480/48000",
     };
     let stream = StreamRc::new(core, name, props).context("create a capture stream")?;
-    let mut mono = Vec::new();
-    let _listener = stream
+    let (outlet, hearing) = Outlet::new(hear)?;
+    let listener = stream
         .add_local_listener_with_user_data(())
         .state_changed({
             let (ended, mainloop) = (ended.clone(), mainloop.downgrade());
@@ -120,11 +165,9 @@ fn listen(
             let size = data.chunk().size() as usize;
             let Some(bytes) = data.data() else { return };
             let samples = bytes[..size.min(bytes.len())].as_chunks::<4>().0;
-            mono.clear();
-            mono.extend(samples.chunks_exact(channels as usize).map(|frame| {
+            outlet.pass(samples.chunks_exact(channels as usize).map(|frame| {
                 frame.iter().map(|b| f32::from_le_bytes(*b)).sum::<f32>() / channels as f32
             }));
-            hear(&mono);
         })
         .register()
         .context("register a capture listener")?;
@@ -133,8 +176,9 @@ fn listen(
         .connect(
             Direction::Input,
             None,
-            // Without RT_PROCESS the callback runs on this thread, which may be slow at times.
-            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+            // Without RT_PROCESS the whole node runs on this thread, and each time that wakes late on a busy computer
+            // 10 ms of sound is lost.
+            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
             &mut [Pod::from_bytes(&pod).expect("valid pod")],
         )
         .context("connect a capture stream")?;
@@ -148,6 +192,11 @@ fn listen(
     });
     let _ = ready.send(Ok(()));
     mainloop.run();
+    // The real-time thread is done with the outlet once the stream is disconnected. Then the outlet goes, and the other
+    // thread ends once it has heard what was on its way.
+    let _ = stream.disconnect();
+    drop(listener);
+    let _ = hearing.join();
     Ok(())
 }
 
@@ -199,6 +248,27 @@ pub const RATE: usize = SAMPLE_RATE as usize;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_that_wakes_late_still_hears_everything_in_order() {
+        let (to, from) = mpsc::channel();
+        let mut late = true;
+        let (outlet, hearing) = Outlet::new(move |sound| {
+            if std::mem::take(&mut late) {
+                thread::sleep(Duration::from_millis(300));
+            }
+            to.send(sound.to_vec()).unwrap();
+        })
+        .unwrap();
+        let said: Vec<f32> = (0..RATE).map(|i| i as f32).collect();
+        // Longer than a piece, as some programs deliver it.
+        for part in said.chunks(1200) {
+            outlet.pass(part.iter().copied());
+        }
+        drop(outlet);
+        hearing.join().unwrap();
+        assert!(from.iter().flatten().eq(said));
+    }
 
     #[test]
     fn silence_a_tone_and_noise_are_not_talking() {
