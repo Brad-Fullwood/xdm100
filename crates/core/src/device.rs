@@ -80,9 +80,13 @@ impl Mic {
     /// Send a command and return its reply data.
     pub fn ask(&mut self, command: &Command) -> Result<Vec<u8>> {
         while self.read_report(Duration::ZERO)?.is_some() {}
-        self.file
-            .write_all(command.bytes())
-            .context("write to the mic")?;
+        // Now and then the mic takes nothing for the five seconds the kernel waits, and takes the next one at once.
+        // Asking or setting the same thing twice does no harm.
+        match self.file.write_all(command.bytes()) {
+            Err(e) if e.kind() == ErrorKind::TimedOut => self.file.write_all(command.bytes()),
+            done => done,
+        }
+        .context("write to the mic")?;
         let end = Instant::now() + REPLY_TIMEOUT;
         loop {
             let left = end.saturating_duration_since(Instant::now());
