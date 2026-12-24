@@ -142,6 +142,10 @@ fn a_recording_opened_while_one_is_made_is_shown(cx: &mut TestAppContext) {
     click(cx, "recording-1");
     assert!(on_screen(cx, "wave"), "the click on another recording did nothing");
     assert!(on_screen(cx, "big-record"), "and the new one can still be stopped");
+    requests(&_sent);
+    click(cx, "play");
+    click(cx, "wave");
+    assert!(!requests(&_sent).iter().any(|r| matches!(r, Request::PlayRecording(Some(_)))), "the new recording would hear it");
     recorder(&app, cx, false);
     recorder(&app, cx, true);
     assert!(!on_screen(cx, "wave"), "the next recording is shown again");

@@ -569,10 +569,12 @@ fn analyse_recording(mut entry: RecordingEntry, auto_level: bool) -> Result<()> 
 /// Computes loudness and peaks for listed recordings that lack them, without changing audio.
 /// Runs on one background thread at a time. Recordings that fail are skipped, and the
 /// generation only moves when something was saved, so a broken file cannot cause a loop.
-pub fn backfill_analysis(entries: &[RecordingEntry]) {
+pub fn backfill_analysis(entries: &[RecordingEntry], recording: bool) {
     let missing: Vec<RecordingEntry> = entries
         .iter()
-        .filter(|e| e.loudness.is_none() && !being_written(&e.mix_file))
+        // Only while something records can a file be one that is still written. After a restart, which takes two
+        // seconds, the one that was cut off must not be passed over: nothing lists the recordings again.
+        .filter(|e| e.loudness.is_none() && e.mix_file.exists() && !(recording && being_written(&e.mix_file)))
         .cloned()
         .collect();
     if missing.is_empty() || BACKFILL_RUNNING.swap(true, Ordering::SeqCst) {

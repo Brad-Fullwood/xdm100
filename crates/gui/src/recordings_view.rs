@@ -466,7 +466,10 @@ pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, cx: &mut Contex
             if at > 0.0 { mark.ml(px(-20.)).w(px(40.)).text_center() } else { mark }
         },
     ));
-    let play = if played.is_some() {
+    let play = if app.state.recorder.recording && played.is_none() {
+        // The recording that is being made would hear it.
+        blocked("play", "Play", "Stop the recording first. It would record this too.")
+    } else if played.is_some() {
         button("play", Some("square"), "Stop", Look::Lit(theme::amber()), cx, |app, _, _| {
             app.send(Request::PlayRecording(None))
         })

@@ -327,7 +327,7 @@ impl Service {
         // First, or a recording that is levelled as soon as it stops is not seen as a new one.
         self.sync_words();
         self.words.new_recordings(&list);
-        xdm100_audio::recorder::backfill_analysis(&list);
+        xdm100_audio::recorder::backfill_analysis(&list, self.state.recorder.recording);
         self.broadcast(&Event::Recordings(list), |_| true);
     }
 
