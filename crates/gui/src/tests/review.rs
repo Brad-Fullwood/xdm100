@@ -13,20 +13,19 @@ fn mine(app: &Entity<MicApp>, cx: &mut VisualTestContext) -> Settings {
 
 // REVIEW-PROOF plain
 #[gpui::test]
-#[ignore = "open: hearing the plain mic is sent as the sound, and the service saves it"]
 fn review_proof_hearing_the_plain_mic_is_not_saved_as_the_sound(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
     mine(&app, cx);
     cx.run_until_parked();
     click(cx, "compare-1");
-    // The service saves every `Set` (service.rs, `Request::Set`). The user's own sound is only in the window now.
-    let saved = last_settings(&sent).sound.enabled;
-    assert!(saved.contains(&Effect::Compressor), "a window that dies now leaves {saved:?} in settings.json for good");
+    // The service saves every `Set`, and a window that dies now would leave the plain mic in settings.json for good.
+    let sent = requests(&sent);
+    assert!(sent.iter().any(|r| matches!(r, Request::Try(Some(plain)) if plain.sound.enabled.is_empty())), "{sent:?}");
+    assert!(!sent.iter().any(|r| matches!(r, Request::Set(_) | Request::SetStudio(_))), "{sent:?}");
 }
 
 // REVIEW-PROOF old-sound
 #[gpui::test]
-#[ignore = "open: the window puts the old sound over a finished set-up in a call"]
 fn review_proof_a_finished_set_up_in_a_call_stays_saved(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
     mine(&app, cx);
@@ -47,7 +46,6 @@ fn review_proof_a_finished_set_up_in_a_call_stays_saved(cx: &mut TestAppContext)
 
 // REVIEW-PROOF take-undo
 #[gpui::test]
-#[ignore = "open: Ctrl+Z during a take sends a sound that the service saves"]
 fn review_proof_nothing_changes_the_sound_while_a_take_is_made(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, Firmware::CURRENT, Page::Mic);
     click(cx, "compressor");

@@ -33,6 +33,13 @@ pub struct Setup {
     turn: u64,
 }
 
+impl Setup {
+    /// The settings that come back after the listening.
+    pub fn waiting(&mut self) -> Option<&mut Settings> {
+        self.before.as_mut().filter(|_| self.listening.is_some()).map(|before| &mut before.settings)
+    }
+}
+
 pub struct Tuned {
     turn: u64,
     /// The gain from before, and the new settings.
@@ -98,6 +105,7 @@ impl Service {
             (_, None) => return Err("The audio engine is not running."),
             _ => {}
         }
+        self.try_sound(None);
         let settings = self.state.settings.clone();
         self.setup.before = Some(Before { settings, studio: self.state.studio.clone(), gain_db: None });
         self.setup.listening = Some(what);
@@ -138,6 +146,7 @@ impl Service {
     }
 
     fn use_sound(&mut self, new: Settings, studio: Studio) {
+        self.state.own = None;
         let old = std::mem::replace(&mut self.state.settings, new);
         self.apply(Some(&old));
         self.state.studio = studio;

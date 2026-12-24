@@ -1,5 +1,6 @@
 //! One daemon owns the XDM-100 HID interface, PipeWire virtual mixer, SMART Pads and recorder.
 mod compare;
+mod trial;
 mod tune;
 
 use crate::calls::{self, Before, Do, Muted, News};
@@ -40,6 +41,8 @@ use xdm100_core::{
 /// How often to look for the mic, and to read the button.
 const SLOW: Duration = Duration::from_millis(500);
 const METER_INTERVAL: Duration = Duration::from_millis(50);
+/// How often to look for PipeWire when it has gone.
+const AUDIO_RETRY: Duration = Duration::from_secs(2);
 /// How often the program list is read while a client has meters on.
 const APPS_INTERVAL: Duration = Duration::from_secs(2);
 /// The mic drops its effects 3 to 3.5 seconds after the last heartbeat. It does not bring them back
@@ -78,6 +81,8 @@ struct Service {
     request_error: Option<String>,
     /// Why there is no audio engine.
     audio_error: Option<String>,
+    /// When to look for PipeWire again.
+    audio_retry: Instant,
     peers: Vec<Peer>,
     heartbeat_next: bool,
     /// Wall clock, because `Instant` stands still while the laptop sleeps.
@@ -197,6 +202,7 @@ pub fn run() -> Result<()> {
         mic_error: None,
         request_error: calls_error,
         audio_error: audio_err,
+        audio_retry: Instant::now(),
         peers: vec![],
         heartbeat_next: false,
         last_heartbeat: SystemTime::UNIX_EPOCH,
@@ -238,6 +244,10 @@ pub fn run() -> Result<()> {
         } else {
             service.set_apps(Programs::default());
             // The window that asked for it has closed.
+            if service.state.own.is_some() {
+                service.try_sound(None);
+                service.broadcast(&Event::State(service.state.clone()), |_| true);
+            }
             if let Some(audio) = &service.audio {
                 if service.state.check.is_some() {
                     audio.mic_check(false);
@@ -304,6 +314,30 @@ impl Service {
         }
         if sounds != self.pad_sounds {
             self.send_pad_sounds();
+        }
+    }
+
+    /// An update or a crash of PipeWire ends the engine, and a new one has to be made.
+    fn keep_audio(&mut self) {
+        if self.audio.as_ref().is_some_and(|audio| audio.snapshot().failed.is_none()) {
+            self.audio_error = None;
+            return;
+        }
+        if Instant::now() < self.audio_retry {
+            return;
+        }
+        self.audio_retry = Instant::now() + AUDIO_RETRY;
+        self.tune_gives_way("PipeWire started again, so the listening stopped. Your sound is as it was.");
+        self.compare_with(None);
+        // Its thread has ended, or there was none.
+        self.audio = None;
+        match AudioHandle::start(self.state.mixer.clone(), self.state.pads.clone(), self.state.studio.clone()) {
+            Ok(audio) => {
+                audio.set_hardware(self.state.mic.as_ref().map(|m| m.firmware), self.state.settings.sound.clone());
+                audio.watch(self.watching);
+                self.audio = Some(audio);
+            }
+            Err(e) => self.audio_error = Some(format!("audio engine: {e:#}")),
         }
     }
 
@@ -410,6 +444,7 @@ impl Service {
 
     fn call_started(&mut self) {
         self.tune_gives_way("A call started, so the listening stopped. Your sound is as it was.");
+        self.try_sound(None);
         let wanted = self.state.calls.clone();
         let mut missing = None;
         let preset = wanted.preset.and_then(|name| {
@@ -438,6 +473,7 @@ impl Service {
 
     fn call_ended(&mut self) {
         self.tune_gives_way("The call ended while it listened. Your sound is as it was. Start again.");
+        self.try_sound(None);
         match calls::load_before() {
             Ok(Some(before)) => before.end(&self.state).into_iter().for_each(|r| self.handle(r)),
             Ok(None) => return,
@@ -466,6 +502,7 @@ impl Service {
     /// Find the mic if it is missing, otherwise keep its session alive and read the button.
     fn tick(&mut self) {
         self.sync_audio_state();
+        self.keep_audio();
         if self.mic.is_none() {
             match Mic::open() {
                 Ok(None) => return self.update(None, None),
@@ -684,13 +721,8 @@ impl Service {
             self.request_error = None;
         }
         match request {
-            Request::Set(new) => {
-                let old = std::mem::replace(&mut self.state.settings, new.complete());
-                self.apply(Some(&old));
-                if let Err(e) = settings::save(&self.state.settings) {
-                    self.request_error = Some(format!("{e:#}"));
-                }
-            }
+            Request::Set(new) => self.set(new.complete()),
+            Request::Try(other) => self.try_sound(other),
             Request::Mute(on) => {
                 if let Some(mic) = &mut self.mic {
                     match mic.ask(&Command::set_device(DeviceParam::Muted, on as u8)) {
@@ -768,10 +800,16 @@ impl Service {
                 }
             }
             Request::DeleteRecording(dir) => {
-                if let Err(e) = recording::delete_recording(&dir) {
-                    self.request_error = Some(format!("{e:#}"));
+                let making = self.audio.as_ref().filter(|a| a.snapshot().recorder.dir.as_ref() == Some(&dir));
+                if let Some(audio) = making {
+                    // It ends first, or it would go on without its files. The list goes out when that is done.
+                    audio.record_discard();
+                } else {
+                    if let Err(e) = recording::delete_recording(&dir) {
+                        self.request_error = Some(format!("{e:#}"));
+                    }
+                    self.send_recordings();
                 }
-                self.send_recordings();
             }
             Request::ExportRecording {
                 source,
@@ -866,6 +904,7 @@ impl Service {
                 }
             }
             Request::SetStudio(studio) => {
+                self.try_sound(None);
                 self.state.studio = studio.complete();
                 if let Some(audio) = &self.audio {
                     audio.set_studio(self.state.studio.clone());

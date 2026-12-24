@@ -2,11 +2,11 @@
 
 Linux software for the RØDE XDM-100 USB microphone. It replaces RØDE UNIFY, which runs on Windows and macOS only. Written in Rust, with a [GPUI](https://github.com/zed-industries/gpui) window.
 
-![The Mic page](docs/images/mic.png)
+![The Sound page](docs/images/mic.png)
 
 ## What it does
 
-- **Mic.** Gain, rumble filter, noise gate, compressor, Aural Exciter and Big Bottom. These run inside the microphone, so every program hears the result. Gain assist listens for 8 seconds and sets the gain. Sounds can be saved as presets. Every step has a live picture of what it does to your voice. Drag it, turn a dial, or click a number and type.
+- **Sound.** Gain, rumble filter, noise gate, compressor, Aural Exciter and Big Bottom. These run inside the microphone, so every program hears the result. Gain assist listens for 8 seconds and sets the gain. Sounds can be saved as presets. Every step has a live picture of what it does to your voice. Drag it, turn a dial, or click a number and type.
 - **Set up my voice.** Stay quiet for 3 seconds, then read a few lines aloud. It measures your room and your voice, sets the gain, the filters, the equaliser and the compressor to match, and says what it found. One click puts your old sound back.
 - **Compare.** Say something once and hear that same take through each of your sounds, at the same loudness if you like. The names can be hidden for a blind test. It warns when a sound cuts parts of words away.
 - **Studio sound.** Noise removal ([DeepFilterNet 3](docs/THIRD-PARTY.md)) that takes away typing, fans and other people's noise, an equaliser with a live spectrum, a de-esser and a steady level. It runs on the computer. Programs keep using the ordinary "XDM-100" microphone and hear the result, 62 ms later than the plain microphone. The built-in sound "No typing noise" turns on only the noise removal. The Settings page counts the moments when the computer was too busy to keep up.
@@ -15,7 +15,7 @@ Linux software for the RØDE XDM-100 USB microphone. It replaces RØDE UNIFY, wh
 - **Voice effects.** Reverb, echo, pitch, robot, megaphone and disguise. These run on the computer, so programs hear them through the ordinary microphone too. The window lists the programs that are using a microphone and lets you choose, for each one, the plain XDM-100 or a mix with the effects.
 - **Mixer.** Combines the microphone, programs and pads, with a separate blend for a stream, a call, recordings, speakers and headphones. While it is on, it adds PipeWire devices whose names start with "Mixer:". They go away when it is turned off. The XDM-100 itself stays available as a normal microphone. "The last minute" shows how loud every channel was.
 - **Pads.** 64 buttons that play a sound, change your voice, control the mix or send MIDI. Cut and fade a sound on its picture, and press the pads with the keys 1 to 8.
-- **Recordings.** One WAV file, or one for each channel as well. The volume is set to -16 LUFS when you stop. Copies can be saved at the loudness Spotify, YouTube and other services ask for.
+- **Library.** Your recordings, as one WAV file or one for each channel as well. A very long one goes on in a second part before the file gets too large to open. The volume is set to -16 LUFS when you stop. Copies can be saved at the loudness Spotify, YouTube and other services ask for.
 - **Calls.** Notices when Teams, Zoom or another program you name uses the microphone. It shows who talks and for how long, keeps a history, and can change the sound, pause music and turn voice effects off for the call. Only the times are kept. The sound of a call is kept only after you press "Take notes" in it. While notes run, "Mark this moment" puts a flag there, named afterwards by the words that were being said. For a key of your desktop, use `xdm100d call mark`. Afterwards it lists the promises and requests that were said. It warns you when a call uses another microphone.
 - **Transcripts.** Get the text of a recording, read along while it plays, search in it, and cross out words that saved copies leave out. The recording itself keeps everything.
 - **Find.** Ctrl+K finds a page, a step, a sound, a recording or anything that was said in one, and does things such as mute.
@@ -26,7 +26,7 @@ Linux software for the RØDE XDM-100 USB microphone. It replaces RØDE UNIFY, wh
 
 ![The Calls page](docs/images/calls.png)
 
-![A call's transcript on the Recordings page](docs/images/transcript.png)
+![A call's transcript in the Library](docs/images/transcript.png)
 
 ![The Mixer page](docs/images/mixer.png)
 
@@ -82,6 +82,7 @@ xdm100d firmware update --simulate
 - `crates/cli`: `xdm100d`, the service and command line
 - `crates/gui`: `xdm100-gui`, the window
 - `docs/protocol.md`: how the microphone is controlled over USB
+- `art/mic.py`: the Blender model that the pictures of the microphone are rendered from
 
 Settings are in `~/.config/xdm100/`, recordings in `~/.local/share/xdm100/recordings/` and past calls in `~/.local/share/xdm100/calls.jsonl`.
 

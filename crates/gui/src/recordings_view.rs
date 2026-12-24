@@ -111,12 +111,9 @@ fn recorder(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         .focus_visible(|s| s.border_color(theme::text()))
         .on_click(cx.listener(|app, _, _, _| {
             if app.state.recorder.recording {
-                app.send(Request::RecordStop);
+                app.stop_recording();
             } else {
-                app.send(Request::RecordStart {
-                    tracks: app.tracks,
-                    name: None,
-                });
+                app.start_recording(app.tracks, None);
             }
         }))
         .relative()

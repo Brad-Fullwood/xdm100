@@ -25,6 +25,11 @@ impl Width {
     }
 }
 
+/// A window with room for a second row of panels: a large monitor, or half of one.
+pub fn tall(window: &Window) -> bool {
+    f32::from(window.viewport_size().height) > 1300.0
+}
+
 /// How much a page was too high for its window the last time it was drawn, so that its faders and pictures give that
 /// height up. The words on a page wrap, which only the layout knows: no sum made before it can be right.
 #[derive(Default)]

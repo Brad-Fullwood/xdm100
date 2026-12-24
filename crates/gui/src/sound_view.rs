@@ -418,7 +418,7 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
     let heads = [
         words("Inside the mic"),
         if xdm && !small && !app.studio.on { master() } else { words("On this computer") },
-        words("Going out"),
+        words(if small { "Out" } else { "Going out" }),
     ];
     // A bracket over the steps that run in one place.
     let mut steps = div().flex().gap(px(apart));
@@ -740,7 +740,12 @@ pub fn briefly(step: Step, now: &str) -> (&'static str, String) {
         _ => step.name(),
     };
     // An app's name stands alone.
-    let now = now.trim_end_matches(" hears").replace(" and ", "/");
+    let now = match now {
+        "None listens" => "None".into(),
+        "Call on other mic" => "Other mic".into(),
+        "Hear nothing" => "Silent".into(),
+        _ => now.trim_end_matches(" hears").replace(" and ", "/"),
+    };
     (name, if step == Step::Equaliser { now.trim_end_matches(" dB").into() } else { now })
 }
 

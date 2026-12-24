@@ -42,7 +42,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         width => {
             let high = f32::from(window.viewport_size().height);
             let shown = high >= 950.;
-            let paper = sheet(app, empty, true, window, cx).flex_none();
+            let paper = page::filled(sheet(app, empty, true, window, cx));
             let names = vocabulary(app, shown, window, cx).flex_none();
             let (commands, shortcut) = (commands(shown).flex_none(), shortcut(app, cx).flex_none());
             // Lines as long as a large monitor are hard to read, so the paper stands between two columns there.
@@ -331,11 +331,20 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
         });
     let sheet = div().flex().flex_col().gap_4().p_5().rounded_lg().bg(theme::cream()).text_color(theme::ink()).child(head);
     if empty {
+        let types = app.state.words_settings.type_text;
+        let high = f32::from(window.viewport_size().height);
+        // A laptop has the height for the paper or for an example of it.
+        if roomy && high < 950. {
+            return sheet.child(blank(huge, true)).child(steps(types, 0.75));
+        }
+        // Beside each other, larger steps need the width of a large window too.
+        let (scale, wide) = if roomy && high >= 1200. { (1.3, Width::of(window) == Width::Large) } else { (1.0, false) };
         return sheet
-            .map(|s| s.child(if roomy { blank(huge) } else { line() }))
-            .child(steps(app.state.words_settings.type_text, if huge { 1.0 } else { 0.75 }))
-            // A laptop has the height for the paper or for an example of it.
-            .when(!roomy || f32::from(window.viewport_size().height) >= 950., |s| s.child(line()).child(example(roomy, 1.0)));
+            .child(line())
+            .child(steps(types, if wide { scale } else if roomy { 1.0 } else { 0.75 }))
+            .child(line())
+            .child(example(roomy, scale))
+            .when(roomy, |s| s.child(line()).child(blank(huge, true)));
     }
     let large = if huge { 24. } else if roomy { 21. } else { 18. };
     let on = words.dictation != Dictation::Off;
@@ -352,7 +361,7 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
         day = this;
         list = list.child(passage(app, i, said, if i.is_none() { large } else { large - 2. }, roomy, window, cx));
     }
-    sheet.child(list)
+    sheet.child(list).when(roomy, |s| s.child(blank(huge, false)))
 }
 
 /// The words of a passage that are being put right.
@@ -568,8 +577,8 @@ fn words_to_mend(app: &MicApp, text: &str, mending: &Mending, window: &Window, c
     div().child(line).child(bar)
 }
 
-/// The empty paper, with the place where the first word goes.
-fn blank(huge: bool) -> Div {
+/// The empty paper, down to the end of the page, with the place where the `first` word goes.
+fn blank(huge: bool, first: bool) -> Div {
     let (size, pitch) = if huge { (30., 56.) } else { (23., 44.) };
     let rules = canvas(|_, _, _| (), move |area, (), window, _| {
         let mut y = area.top() + px(pitch);
@@ -581,20 +590,23 @@ fn blank(huge: bool) -> Div {
     div()
         .relative()
         .flex_none()
-        .h(px(pitch * 3. + 2.))
+        .flex_grow_1()
+        .min_h(px(if first { pitch * 3. + 2. } else { 0. }))
         .overflow_hidden()
         .child(rules.absolute().size_full())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .h(px(pitch))
-                .gap_2()
-                .text_size(px(size))
-                .text_color(soft())
-                .child(div().flex_none().w(px(3.)).h(px(size * 1.2)).rounded_full().bg(theme::mix(theme::paint(7), theme::ink(), 0.25)))
-                .child("Your words are written here."),
-        )
+        .when(first, |s| {
+            s.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(pitch))
+                    .gap_2()
+                    .text_size(px(size))
+                    .text_color(soft())
+                    .child(div().flex_none().w(px(3.)).h(px(size * 1.2)).rounded_full().bg(theme::mix(theme::paint(7), theme::ink(), 0.25)))
+                    .child("Your words are written here."),
+            )
+        })
 }
 
 /// What to do, for a page without words.

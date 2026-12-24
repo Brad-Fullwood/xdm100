@@ -694,11 +694,11 @@ fn record(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> 
     if recorder.recording {
         let time = duration(recorder.elapsed_secs);
         let shown = if small { time } else { format!("Stop {time}") };
-        button("record", Some("square"), shown, Look::Lit(theme::red()), cx, |app, _, _| app.send(Request::RecordStop))
+        button("record", Some("square"), shown, Look::Lit(theme::red()), cx, |app, _, _| _ = app.stop_recording())
             .tooltip(tip("Stops and saves the recording."))
     } else {
         button("record", None, "", Look::Quiet, cx, |app, _, _| {
-            app.send(Request::RecordStart { tracks: app.tracks, name: None })
+            app.start_recording(app.tracks, None)
         })
         .aria_label("Record")
         .gap_2()

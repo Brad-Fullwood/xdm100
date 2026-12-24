@@ -175,6 +175,8 @@ fn the_library_is_narrowed_by_kind_and_by_name(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_recording_is_renamed_kept_and_copied_another_way(cx: &mut TestAppContext) {
     let (app, sent, cx) = library(cx, &["one"]);
+    cx.simulate_resize(size(px(1896.), px(1600.)));
+    cx.run_until_parked();
     click(cx, "rename");
     cx.simulate_input("Two");
     click(cx, "rename-save");
@@ -325,10 +327,11 @@ fn the_old_sound_is_still_there_after_the_set_up(cx: &mut TestAppContext) {
     requests(&sent);
     click(cx, "tune-compare-0");
     app.read_with(cx, |app, _| assert!(app.kept.is_some(), "the new sound waits"));
-    assert_eq!(last_studio(&sent).on, old.on);
+    assert_eq!(last_try(&sent).unwrap().studio.unwrap().on, old.on);
     click(cx, "tune-compare-1");
     app.read_with(cx, |app, _| assert!(app.kept.is_none()));
-    assert_eq!(last_studio(&sent), fitted);
+    assert_eq!(last_try(&sent), None);
+    app.read_with(cx, |app, _| assert_eq!(app.studio, fitted));
 }
 
 #[gpui::test]

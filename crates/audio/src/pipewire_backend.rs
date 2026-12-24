@@ -3,7 +3,7 @@
 //! With the mixer off, the mic captures and the Monitor playback stream open only while something
 //! needs them, and close after `DEMAND_HOLD` of quiet.
 use crate::{check::MicCheck, compare::{Player, Playing, TakeRecorder}, dsp::SAMPLE_RATE, engine::MixEngine, keeping::Kept, filter::{FilterSound, Introductions, LINK_GROUP, Linked, PULSE_STARTED, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring, study::Part, taste::Taster, tune::{Heard, Listener}};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use pipewire::{
     self as pw,
     channel::{self, Sender as PwSender},
@@ -93,6 +93,8 @@ enum EngineCmd {
     },
     RecordStop,
     RecordMarker(String),
+    /// Stop, and keep nothing of it.
+    RecordDiscard,
     Audition(Option<AuditionPlayer>),
     SeekRecording(f64),
     MicCheck(bool),
@@ -276,6 +278,10 @@ impl AudioHandle {
 
     pub fn record_marker(&self, label: String) {
         let _ = self.tx.send(EngineCmd::RecordMarker(label));
+    }
+
+    pub fn record_discard(&self) {
+        let _ = self.tx.send(EngineCmd::RecordDiscard);
     }
 
     pub fn play_recording(&self, path: Option<PathBuf>) {
@@ -907,8 +913,22 @@ fn run_pipewire_loop(
 
     // Open the streams once PipeWire has named every device there is.
     let listed = core.sync(0).context("list PipeWire devices")?;
+    let gone = Rc::new(RefCell::new(None));
     let _core_listener = core
         .add_listener_local()
+        .error({
+            let (gone, mainloop) = (gone.clone(), mainloop.downgrade());
+            move |id, _, result, why| {
+                // The core tells of other errors too, and those leave the engine running.
+                if id == pw::core::PW_ID_CORE
+                    && result == -libc::EPIPE
+                    && let Some(mainloop) = mainloop.upgrade()
+                {
+                    gone.borrow_mut().get_or_insert_with(|| why.to_owned());
+                    mainloop.quit();
+                }
+            }
+        })
         .done({
             let state = state.clone();
             let core = core.clone();
@@ -966,6 +986,12 @@ fn run_pipewire_loop(
                     }
                 }
                 EngineCmd::RecordMarker(label) => st.engine.recorder.add_marker(label),
+                EngineCmd::RecordDiscard => {
+                    if let Err(e) = st.engine.recorder.discard() {
+                        err = Some(format!("{e:#}"));
+                    }
+                    crate::recorder::recordings_changed();
+                }
                 EngineCmd::SeekRecording(seconds) => st.engine.recorder.seek(seconds),
                 EngineCmd::MicCheck(on) => {
                     if on != st.engine.check.is_some() {
@@ -1102,6 +1128,12 @@ fn run_pipewire_loop(
             }
 
             let out = st.engine.process(BLOCK_FRAMES, &inputs);
+            if st.engine.recorder.is_full() {
+                let auto_level = st.engine.mixer.auto_level;
+                if let Err(e) = st.engine.recorder.next_part(auto_level, false) {
+                    snapshot.lock().unwrap().error = Some(format!("The recording stopped, because its file is full: {e:#}"));
+                }
+            }
             for (mix, stream) in &st.outputs {
                 if let Some(bus) = out.mixes.get(mix) {
                     stream.ring.lock().unwrap().push_block(bus);
@@ -1138,7 +1170,14 @@ fn run_pipewire_loop(
     timer.update_timer(Some(tick), Some(tick));
 
     mainloop.run();
-    Ok(())
+    let Some(why) = gone.borrow_mut().take() else { return Ok(()) };
+    let mut st = state.borrow_mut();
+    let auto_level = st.engine.mixer.auto_level;
+    // What was recorded until now stays, with its length.
+    if let Err(e) = st.engine.recorder.stop(auto_level) {
+        eprintln!("finish the recording: {e:#}");
+    }
+    bail!("PipeWire has gone: {why}")
 }
 
 /// Enumerate real PipeWire audio input sources and output sinks (excluding UNIFY's own virtual nodes).

@@ -15,6 +15,7 @@ use gpui::{
 use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, channel},
+    time::{Duration, Instant},
 };
 use xdm100_core::{
     calls::{Call, CallSettings, PastCall, Talk},
@@ -133,6 +134,12 @@ fn last_settings(sent: &Sent) -> Settings {
         _ => None,
     });
     sets.last().expect("a Set request")
+}
+
+/// What everyone hears for a while, or `None` for the user's own again.
+fn last_try(sent: &Sent) -> Option<Preset> {
+    let tries = sent.service.try_iter().filter_map(|r| if let Request::Try(other) = r { Some(other) } else { None });
+    tries.last().expect("a Try request")
 }
 
 fn last_mixer(sent: &Sent) -> Mixer {
@@ -1100,13 +1107,30 @@ fn the_plain_mic_is_heard_for_a_moment_and_nothing_is_lost(cx: &mut TestAppConte
     });
     requests(&sent);
     click(cx, "compare-1");
-    assert!(last_settings(&sent).sound.enabled.is_empty());
+    assert!(last_try(&sent).unwrap().sound.enabled.is_empty());
     app.read_with(cx, |app, _| {
         assert!(!app.studio.on);
         assert_eq!(app.sound_name(), ("Mine".into(), false));
     });
     click(cx, "compare-0");
+    assert_eq!(last_try(&sent), None);
     app.read_with(cx, |app, _| assert_eq!((app.settings.sound.clone(), app.studio.clone()), mine));
+    // A dial that is turned while everyone hears the plain mic makes a new sound from there, and that one is saved.
+    click(cx, "compare-1");
+    requests(&sent);
+    click(cx, "compressor");
+    let sent = requests(&sent);
+    assert_eq!(sent.first(), Some(&Request::Try(None)));
+    let saved = sent.iter().rev().find_map(|r| if let Request::Set(s) = r { Some(s.sound.enabled.clone()) } else { None });
+    assert_eq!(saved, Some([Effect::Compressor].into()));
+    app.read_with(cx, |app, _| assert!(app.kept.is_none() && !app.studio.on));
+    // A call that starts ends it too, and the window follows.
+    click(cx, "compare-1");
+    app.update(cx, |app, cx| {
+        (app.edited, app.studio_edited) = (None, None);
+        app.receive(Update::Service(Event::State(State { own: None, ..app.state.clone() })), cx);
+        assert!(app.kept.is_none());
+    });
 }
 
 #[gpui::test]
@@ -1675,7 +1699,8 @@ fn both_sounds_play_from_where_the_land_is_clicked(cx: &mut TestAppContext) {
     assert!(last_taste(&sent).expect("a sound").processed);
     click(cx, "lab-through-2");
     assert_eq!(last_taste(&sent).expect("a sound").through, Through::Laptop);
-    let front = centre(cx, "land") + point(px(0.), px(120.));
+    // The land stands on the lower edge of its picture, over the words.
+    let front = point(centre(cx, "land").x, cx.debug_bounds("land").unwrap().bottom() - px(110.));
     cx.simulate_click(front, Modifiers::default());
     let sought = requests(&sent);
     assert!(matches!(sought.as_slice(), [Request::SeekTaste(at)] if (1.0..11.0).contains(at)), "{sought:?}");
@@ -1737,6 +1762,10 @@ fn without_a_recording_the_voice_is_live_and_a_sample_can_be_made(cx: &mut TestA
         app.receive(Update::Service(Event::State(state)), cx);
     });
     cx.run_until_parked();
+    // The second click of a double click does not end what the first began.
+    click(cx, "lab-stop");
+    assert!(!requests(&sent).contains(&Request::RecordStop));
+    app.update(cx, |app, _| app.recorded_at.set(Instant::now().checked_sub(Duration::from_secs(1))));
     click(cx, "lab-stop");
     assert!(requests(&sent).contains(&Request::RecordStop));
     tell(&app, cx, Event::Recordings(vec![recording("one", 1)]));

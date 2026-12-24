@@ -24,7 +24,7 @@ use gpui::{
     actions, div, prelude::*, px,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     rc::Rc,
@@ -253,9 +253,9 @@ pub struct MicApp {
     pub(crate) connected: bool,
     pub(crate) state: State,
     pub(crate) settings: Settings,
-    edited: Option<Instant>,
+    pub(crate) edited: Option<Instant>,
     pub(crate) studio: Studio,
-    studio_edited: Option<Instant>,
+    pub(crate) studio_edited: Option<Instant>,
     pub(crate) studio_meters: StudioMeters,
     /// The point of the equaliser that the dials turn.
     pub(crate) band: usize,
@@ -303,6 +303,8 @@ pub struct MicApp {
     pub(crate) selected_pad: u8,
     /// The pad under a pressed mouse button.
     pub(crate) held_pad: Option<u8>,
+    /// When this window last asked for a recording.
+    pub(crate) recorded_at: Cell<Option<Instant>>,
     /// The pads that number keys hold down.
     pub(crate) key_pads: BTreeSet<u8>,
     /// What the pads' files hold, by file.
@@ -471,6 +473,7 @@ impl MicApp {
             bank: 0,
             selected_pad: 0,
             held_pad: None,
+            recorded_at: Cell::default(),
             key_pads: BTreeSet::new(),
             pad_sounds: BTreeMap::new(),
             recordings: Vec::new(),
@@ -585,6 +588,10 @@ impl MicApp {
                 }
                 if !recent(self.studio_edited) {
                     self.studio = state.studio.clone();
+                }
+                // Another window, or a call that starts, can end what everyone hears for a while.
+                if !recent(self.edited) && !recent(self.studio_edited) {
+                    self.kept = state.own.clone().map(|own| Whole { sound: own.sound, studio: own.studio.unwrap_or_default() });
                 }
                 if !recent(self.mixer_edited) {
                     self.mixer = state.mixer.clone();
@@ -768,7 +775,7 @@ impl MicApp {
     }
 
     /// Call before a change, so that it can be undone.
-    fn remember(&mut self, cx: &Context<Self>) {
+    fn remember(&mut self, cx: &mut Context<Self>) {
         // A drag is one change, however long it takes.
         if self.changed_at.is_none_or(|at| at.elapsed() > ONE_CHANGE && !cx.has_active_drag()) {
             let now = self.in_use();
@@ -780,18 +787,38 @@ impl MicApp {
             }
         }
         // Turning something while the plain mic is heard makes a new sound from there.
-        self.kept = None;
+        if self.kept.is_some() {
+            self.put(self.whole(), cx);
+        }
         self.redo.clear();
         self.changed_at = Some(Instant::now());
     }
 
+    /// Use this sound from now on, and save it.
     fn put(&mut self, whole: Whole, cx: &mut Context<Self>) {
+        // First, or the service takes one that is the same as what everyone hears for the change of something else.
+        if self.kept.take().is_some() {
+            self.send(Request::Try(None));
+        }
+        self.show(whole, cx);
+        self.send(Request::Set(self.settings.clone()));
+        self.send(Request::SetStudio(self.studio.clone()));
+    }
+
+    /// Everyone hears this for a while, and the user's own stays saved. `None` brings that back.
+    fn lend(&mut self, whole: Option<Whole>, cx: &mut Context<Self>) {
+        let other = whole.clone().map(|whole| Preset { sound: whole.sound, studio: Some(whole.studio) });
+        let own = self.in_use();
+        self.kept = whole.is_some().then(|| own.clone());
+        self.show(whole.unwrap_or(own), cx);
+        self.send(Request::Try(other));
+    }
+
+    fn show(&mut self, whole: Whole, cx: &mut Context<Self>) {
         self.settings.sound = whole.sound;
         self.edited = Some(Instant::now());
-        self.send(Request::Set(self.settings.clone()));
         self.studio = whole.studio;
         self.studio_edited = Some(Instant::now());
-        self.send(Request::SetStudio(self.studio.clone()));
         self.changed_at = None;
         self.find_base();
         cx.notify();
@@ -814,7 +841,11 @@ impl MicApp {
     }
 
     pub(crate) fn go_back(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let now = self.kept.take().unwrap_or_else(|| self.whole());
+        // A set-up and a take listen to the plain mic, and what is changed under them would not be heard.
+        if sound_view::setting_up(self) || self.state.compare.recording.is_some() {
+            return;
+        }
+        let now = self.in_use();
         let (from, to) = if forward { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
         let Some((whole, base)) = from.pop() else { return };
         to.push((now, std::mem::replace(&mut self.base, base)));
@@ -823,29 +854,24 @@ impl MicApp {
 
     /// Let everyone hear the plain mic for a moment, and then the user's sound again.
     pub(crate) fn hear_plain(&mut self, plain: bool, cx: &mut Context<Self>) {
-        match (plain, self.kept.take()) {
-            (true, None) => {
-                let whole = self.whole();
-                let mut plain = whole.clone();
+        match (plain, self.kept.is_some()) {
+            (true, false) => {
+                let mut plain = self.whole();
                 plain.sound.enabled.clear();
                 plain.studio.on = false;
-                self.kept = Some(whole);
-                self.put(plain, cx);
+                self.lend(Some(plain), cx);
             }
-            (false, Some(whole)) => self.put(whole, cx),
-            (_, kept) => self.kept = kept,
+            (false, true) => self.lend(None, cx),
+            _ => {}
         }
     }
 
     /// Hear the sound from before the set-up, or the new one again.
     pub(crate) fn hear_before(&mut self, before: bool, cx: &mut Context<Self>) {
-        match (before, self.kept.take(), self.before_tune.clone()) {
-            (true, None, Some(old)) => {
-                self.kept = Some(self.whole());
-                self.put(old, cx);
-            }
-            (false, Some(new), _) => self.put(new, cx),
-            (_, kept, _) => self.kept = kept,
+        match (before, self.kept.is_some(), self.before_tune.clone()) {
+            (true, false, Some(old)) => self.lend(Some(old), cx),
+            (false, true, _) => self.lend(None, cx),
+            _ => {}
         }
     }
 
@@ -1057,6 +1083,20 @@ impl MicApp {
 
     pub(crate) fn send(&self, request: Request) {
         let _ = self.workers.service.send(request);
+    }
+
+    pub(crate) fn start_recording(&self, tracks: Tracks, name: Option<String>) {
+        self.recorded_at.set(Some(Instant::now()));
+        self.send(Request::RecordStart { tracks, name });
+    }
+
+    /// Stop stands where Record was, so the second click of a double click would end a recording that has just begun.
+    pub(crate) fn stop_recording(&self) -> bool {
+        let done = self.recorded_at.get().is_none_or(|at| at.elapsed() > Duration::from_millis(500));
+        if done {
+            self.send(Request::RecordStop);
+        }
+        done
     }
 
     pub fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {

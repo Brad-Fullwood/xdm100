@@ -40,6 +40,17 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let study = app.lab.study.as_deref().filter(|s| s.error.is_none() && !app.lab.live);
     let records = app.state.recorder.recording;
     let width = Width::of(window);
+    let beside = width == Width::Large && page::tall(window);
+    let under = study.map(|study| {
+        let (sounds, readings) = (sounds(app, beside, cx), readings(app, study, beside && crate::header::huge(window), cx));
+        if beside {
+            // Beside each other, so that the landscape gets the height.
+            let row = div().flex().gap(px(16.));
+            row.child(sounds.flex_none().w(gpui::relative(0.4))).child(readings.flex_1().min_w_0())
+        } else {
+            page::stack().gap(px(16.)).child(sounds).child(readings)
+        }
+    });
     let lab = page::stack()
         .gap(px(16.))
         .child(recordings_view::head(app, app.recording().filter(|_| !app.lab.live), window, cx))
@@ -47,14 +58,13 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .when(records, |s| s.child(script(app, cx)))
         .when(app.lab.live && !records, |s| s.child(invite(app, cx)))
         .children(study.map(|study| transport(app, study, cx)))
-        .children(study.map(|_| sounds(app, window, cx)))
-        .children(study.map(|study| readings(app, study, cx)));
+        .children(under);
     if width == Width::Small {
         return lab;
     }
     page::columns()
         .child(recordings_view::library_column(app, window, cx))
-        .child(page::column("voice-main", None).child(lab.flex_none()))
+        .child(page::column("voice-main", None).child(page::filled(lab)))
 }
 
 /// On a low window the landscape takes at most this part of it, so that Play and the dials under it stay in sight.
@@ -64,7 +74,7 @@ fn stage_height(live: bool, window: f32) -> f32 {
     (if live { TALL_LIVE } else { TALL }).min((window * SHARE).max(230.))
 }
 
-/// The landscape with its switches on top.
+/// The landscape with its switches on top. It takes the height the rest of the page leaves.
 fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let lab = &app.lab;
     let (land, clock, ground) = (lab.land.clone(), app.clock(), [0.070, 0.063, 0.058]);
@@ -112,7 +122,7 @@ fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .bg(theme::chassis())
         .child(side("lab-before", if lab.live { "The mic" } else { "As recorded" }, !lab.processed, before(), false, cx))
         .child(side("lab-after", "With studio sound", lab.processed, after(), true, cx));
-    div()
+    page::filled(div())
         .relative()
         .h(px(stage_height(live && !app.state.recorder.recording, f32::from(window.viewport_size().height))))
         .rounded_lg()
@@ -226,7 +236,7 @@ fn sample(there: bool, cx: &mut Context<MicApp>) -> impl IntoElement {
     button("lab-record", Some("circle"), "Record a sample", Look::Lit(theme::amber()), cx, |app, _, cx| {
         app.play_taste(false, cx);
         app.go_live(true, cx);
-        app.send(Request::RecordStart { tracks: Tracks::Stereo, name: Some("Voice sample".into()) });
+        app.start_recording(Tracks::Stereo, Some("Voice sample".into()));
     })
     .tooltip(tip("Shows a text to read aloud. Stop when you are done, and it opens here."))
 }
@@ -263,8 +273,9 @@ fn script(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                 .child(lamp(true, theme::red(), 16.))
                 .child(title(format!("Recording {}", duration(secs)), 28.).flex_1())
                 .child(button("lab-stop", Some("square"), "Stop and look at it", Look::Lit(theme::red()), cx, |app, _, cx| {
-                    app.send(Request::RecordStop);
-                    app.go_live(false, cx);
+                    if app.stop_recording() {
+                        app.go_live(false, cx);
+                    }
                 })),
         )
         .child(note("Read this aloud the way you talk on calls, or say anything you like for 20 seconds."))
@@ -551,7 +562,7 @@ fn strip(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> impl IntoElem
 }
 
 /// The studio sound that is tried on the recording.
-fn sounds(app: &MicApp, _: &Window, cx: &mut Context<MicApp>) -> Div {
+fn sounds(app: &MicApp, beside: bool, cx: &mut Context<MicApp>) -> Div {
     let lab = &app.lab;
     let study = lab.study.as_deref();
     let fitted = study.and_then(|s| s.fitted.clone());
@@ -564,7 +575,7 @@ fn sounds(app: &MicApp, _: &Window, cx: &mut Context<MicApp>) -> Div {
     };
     let band = |i: usize| (Control::TryBand(i), if lab.studio.eq.on { lab.studio.eq.bands[i].gain } else { 0.0 });
     let dials = [module(Module::Clean), module(Module::Deess), band(0), band(1), band(2), band(3), band(4), module(Module::Steady)]
-        .map(|(control, value)| dial(control, Some(value), 58., skin, cx));
+        .map(|(control, value)| dial(control, Some(value), if beside { 96. } else { 58. }, skin, cx));
     let chosen = |on: bool| if on { Look::InkChosen } else { Look::Ink };
     let mut row = div().flex().flex_wrap().items_center().gap_2().child(
         button("try-mine", None, "What everyone hears now", chosen(lab.origin == Origin::Mine), cx, |app, _, cx| {
@@ -614,7 +625,14 @@ fn sounds(app: &MicApp, _: &Window, cx: &mut Context<MicApp>) -> Div {
                 }),
         )
         .child(row)
-        .child(div().flex().flex_wrap().justify_between().gap_2().children(dials))
+        .child(if beside {
+            // Two rows of four, spread over the height of the readings beside them.
+            let mut dials = dials.into_iter();
+            let rows = [(); 2].map(|()| div().flex().children(dials.by_ref().take(4).map(|d| div().flex_1().flex().justify_center().child(d))));
+            page::filled(div()).flex().flex_col().justify_around().gap_4().children(rows)
+        } else {
+            div().flex().flex_wrap().justify_between().gap_2().children(dials)
+        })
 }
 
 struct Reading {
@@ -738,7 +756,7 @@ fn list(study: &Study) -> Vec<Reading> {
     list
 }
 
-fn readings(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> Div {
+fn readings(app: &MicApp, study: &Study, huge: bool, cx: &mut Context<MicApp>) -> Div {
     let there = app.connected && app.state.mic.is_some();
     let list = list(study);
     let heard = study.portrait.speech;
@@ -766,6 +784,8 @@ fn readings(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> Div {
         .when(transcribes, |s| s.child(write_words(app, study, cx)))
         .child(sample(there, cx));
     let odd = list.len() % 2 == 1;
+    // Two beside each other on every window that has room for two.
+    let least = if huge { 560. } else { 420. };
     if list.is_empty() {
         return panel().p_5().child(head).child(note("No voice was found in this part of the recording."));
     }
@@ -779,9 +799,9 @@ fn readings(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> Div {
                 .flex()
                 .flex_wrap()
                 .gap_x(px(48.))
-                .children(list.into_iter().map(line))
+                .children(list.into_iter().map(|reading| line(reading, least)))
                 // Keeps the last one as wide as the others.
-                .when(odd, |s| s.child(div().flex_1().min_w(px(420.)))),
+                .when(odd, |s| s.child(div().flex_1().min_w(px(least)))),
         )
         .when(!study.change.tone.is_empty(), |s| s.child(tone(study)))
 }
@@ -800,7 +820,7 @@ fn write_words(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> Div {
     })
 }
 
-fn line(reading: Reading) -> Div {
+fn line(reading: Reading, least: f32) -> Div {
     let Reading { name, says, marks, range, ends, early } = reading;
     let scale = canvas(|_, _, _| (), move |area, (), window, _| {
         let middle = area.center().y;
@@ -824,7 +844,7 @@ fn line(reading: Reading) -> Div {
     let end = |text: &'static str| div().text_size(px(13.)).text_color(theme::dim()).child(text);
     div()
         .flex_1()
-        .min_w(px(420.))
+        .min_w(px(least))
         .py_3()
         .when(early, |s| s.opacity(0.62))
         .child(

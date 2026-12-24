@@ -6,7 +6,7 @@ use crate::{
     protocol::Firmware,
     recording::{ExportFormat, ExportPreset, RecorderState, RecordingEntry},
     said::{Found, Query},
-    settings::Settings,
+    settings::{Preset, Settings},
     studio::{Studio, StudioMeters, Tune, TuneStep},
     study::{Study, StudyRequest, Taste},
     words::{TextFormat, Transcript, WordsSettings, WordsState},
@@ -28,6 +28,9 @@ pub enum Request {
     Get,
     /// Send the settings to the mic and save them.
     Set(Settings),
+    /// Let everyone hear another sound for a while. `None` brings the user's own back, which is what stays saved. It
+    /// ends by itself with a change of the sound, with a call that starts or ends, and when no client has meters on.
+    Try(Option<Preset>),
     Mute(bool),
     /// Start or stop [`Event::Meters`] for this client.
     Meters(bool),
@@ -296,6 +299,8 @@ pub struct State {
     /// `None` while the mic check is off.
     pub check: Option<CheckState>,
     pub studio: Studio,
+    /// The user's own sound, while everyone hears another one for a while.
+    pub own: Option<Preset>,
     /// `None` while the mic is not being set up.
     pub tune: Option<Tune>,
     pub compare: CompareState,

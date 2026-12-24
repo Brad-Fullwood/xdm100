@@ -142,8 +142,8 @@ impl Camera {
         // A live one has a scale at both sides, clear of the hills, which stay as large in a narrow picture.
         let (wide, centre) = if eye.stretch > 1.0 { (w - 192.0, w / 2.0 - 20.0) } else { (w * 0.87, w * 0.475) };
         let (across, up) = (wide.max(60.0) / (right - left), (h - words - if eye.stretch > 1.0 { TITLE } else { 0.0 }).max(40.0) * 0.97 / (bottom - top));
-        // A strip may be drawn taller than true too, so that it fills a high picture.
-        let up = up.min(if eye.stretch > 1.0 { across * 2.0 } else { across });
+        // It may be drawn taller than true too, so that it fills a high picture.
+        let up = up.min(across * if eye.stretch > 1.0 { 2.0 } else { 1.5 });
         camera.zoom = [across.min(up * eye.stretch), up];
         camera.middle = [
             centre - camera.zoom[0] * (left + right) / 2.0,

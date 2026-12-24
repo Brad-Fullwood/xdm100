@@ -457,7 +457,13 @@ impl Calls {
             let (slots, second) = (live.slots, live.slots.is_multiple_of(10));
             if second {
                 live.listen();
+                if live.recorder.as_ref().is_some_and(Recorder::is_full)
+                    && let Err(e) = self.next_notes()
+                {
+                    self.tell(News::Error(format!("The notes of this call stopped: {e:#}")));
+                }
             }
+            let Some(live) = &mut self.live else { return };
             if !live.is_call && now - live.since >= START {
                 live.is_call = true;
                 self.begin();
@@ -544,6 +550,19 @@ impl Calls {
         self.save();
         self.tell(News::Recording(dir));
         Ok(())
+    }
+
+    /// Eight hours of notes fill a file. The call then keeps the link to the last of them.
+    fn next_notes(&mut self) -> Result<()> {
+        let Some(live) = &mut self.live else { return Ok(()) };
+        let Some(recorder) = &mut live.recorder else { return Ok(()) };
+        let next = recorder.next_part(true, true);
+        live.saved.notes = recorder.dir().map(Into::into);
+        live.recorder.take_if(|_| next.is_err());
+        let dir = live.saved.notes.clone();
+        self.save();
+        self.tell(News::Recording(dir));
+        next
     }
 
     fn mark(&mut self) -> Result<()> {

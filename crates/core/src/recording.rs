@@ -152,6 +152,8 @@ pub struct RecorderState {
     pub name: String,
     pub elapsed_secs: f64,
     pub markers: Vec<Marker>,
+    /// Where it is being saved.
+    pub dir: Option<PathBuf>,
     pub playing: Option<String>,
     pub play_position_secs: f64,
     pub play_duration_secs: f64,

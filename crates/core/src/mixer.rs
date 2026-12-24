@@ -49,7 +49,7 @@ impl Virtual {
             Self::Game => "Game",
             Self::Music => "Music",
             Self::Browser => "Browser",
-            Self::Chat => "Chat",
+            Self::Chat => "Callers",
             Self::Virtual1 => "Virtual 1",
             Self::Virtual2 => "Virtual 2",
         }
@@ -145,9 +145,9 @@ impl Mix {
     pub fn label(self) -> &'static str {
         match self {
             Self::Stream => "Stream",
-            Self::Chat => "Chat",
+            Self::Chat => "Call",
             Self::Recording => "Recording",
-            Self::Monitor => "Monitor",
+            Self::Monitor => "Speakers",
             Self::Headphones1 => "Headphones 1",
             Self::Headphones2 => "Headphones 2",
             Self::Headphones3 => "Headphones 3",

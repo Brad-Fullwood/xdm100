@@ -145,6 +145,8 @@ fn ready() -> Vec<(&'static str, u8, Pad)> {
 const AROUND: f32 = 420.0;
 /// Pads higher than this only hold more of nothing.
 const HIGHEST: f32 = 190.0;
+/// What the pads of the other banks take under them on a large monitor.
+const OTHERS: f32 = 330.0;
 
 pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Div {
     let width = Width::of(window);
@@ -154,12 +156,15 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     // Every kind of pad has its own settings under the pads.
     let shown = app.pads.get(&app.selected_pad).map(|p| Kind::of(&p.action) as u8);
     let less = app.pads_fit.less((shown, app.confirm.is_some()), window);
-    let room = f32::from(window.viewport_size().height) - AROUND - less;
+    let tall = page::tall(window);
+    let big = tall && width == Width::Large;
+    let banks_below = big && (0..BANKS).any(|bank| bank != app.bank && used(app, bank));
+    let room = f32::from(window.viewport_size().height) - AROUND - less - if banks_below { OTHERS } else { 0. };
     // A sound is easy to cut in a picture of this height. The pads get the rest, in two rows.
-    let picture = if small { 110. } else { (room * 0.3).clamp(if low { 70. } else { 84. }, 230.) };
-    let huge = header::huge(window);
-    let high = if small { 96. } else { ((room - picture) / 2.0).clamp(if low { 72. } else { 76. }, if huge { 220. } else { HIGHEST }) };
-    let cards = width == Width::Large || (width == Width::Middle && tall(window));
+    let picture = if small { if tall { 140. } else { 110. } } else { (room * 0.3).clamp(if low { 70. } else { 84. }, 230.) };
+    let high = if small { if tall { 140. } else { 96. } } else { ((room - picture) / 2.0).clamp(if low { 72. } else { 76. }, if big { 360. } else { HIGHEST }) };
+    // There is room for the ready pads on the page. A lower window has them in a menu.
+    let cards = width == Width::Large || tall;
     let mut top = vec![head(app, width, low.then(|| banks(app, false, cx)), cards, cx)];
     if !low {
         top.push(banks(app, small, cx));
@@ -169,11 +174,11 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     match width {
         Width::Small => {
             let mut top = top.into_iter();
-            page::stack().children(top.next()).child(heard(app, true, cx)).children(top).children(main)
+            let page = page::stack().children(top.next()).child(heard(app, true, cx)).children(top).children(main);
+            page.when(cards, |s| s.child(ready_cards(app, Cards::Columns, cx)))
         }
         Width::Middle => {
             let page = page().children(top.into_iter().map(|part| part.flex_none())).children(main.map(|part| part.flex_none())).child(heard(app, true, cx).flex_none());
-            // A window as high as this has the room for them, and a lower one has them in a menu.
             page::columns().child(page.when(cards, |s| s.child(ready_cards(app, Cards::Columns, cx).flex_none())))
         }
         Width::Large => page::columns()
@@ -181,18 +186,14 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
                 page()
                     .children(top.into_iter().map(|part| part.flex_none()))
                     .children(main.map(|part| part.flex_none()))
-                    .when(huge, |s| s.children(others(app, cx).map(|part| part.flex_none()))),
+                    .when(big, |s| s.children(others(app, cx).map(|part| part.flex_none()))),
             )
             .child(
-                page::column("pads-side", Some(if huge { 460. } else { 380. }))
+                page::column("pads-side", Some(if big { 460. } else { 380. }))
                     .child(heard(app, false, cx).flex_none())
-                    .child(ready_cards(app, if huge { Cards::Tiles } else { Cards::Rows }, cx).flex_none()),
+                    .child(if big { page::filled(ready_cards(app, Cards::Tiles, cx)) } else { ready_cards(app, Cards::Rows, cx).flex_none() }),
             ),
     }
-}
-
-fn tall(window: &Window) -> bool {
-    f32::from(window.viewport_size().height) > 1300.0
 }
 
 fn used(app: &MicApp, bank: u8) -> bool {
@@ -243,7 +244,11 @@ fn ready_cards(app: &MicApp, shape: Cards, cx: &mut Context<MicApp>) -> Div {
     let rows = match shape {
         Cards::Rows => div().flex().flex_col().gap(px(6.)).children(all_ready.map(|(i, one)| ready_pad(id, i, one, true, cx))),
         Cards::Columns => div().grid().grid_cols(2).gap(px(8.)).children(all_ready.map(|(i, one)| ready_pad(id, i, one, true, cx))),
-        Cards::Tiles => div().grid().grid_cols(2).gap(px(10.)).children(all_ready.map(|(i, one)| ready_tile(id, i, one, cx))),
+        Cards::Tiles => {
+            let mut tiles = all_ready.map(|(i, one)| ready_tile(id, i, one, cx));
+            let rows = [(); 4].map(|()| page::filled(div().flex().gap(px(10.))).max_h(px(230.)).children(tiles.by_ref().take(2)));
+            page::filled(div().flex().flex_col().gap(px(10.))).children(rows)
+        }
     };
     all.child(note(format!("One click puts it on pad {}{}.", letter(id / PADS_PER_BANK), id % PADS_PER_BANK + 1))).child(rows)
 }
@@ -291,13 +296,14 @@ fn ready_key(id: u8, i: usize, (_, colour, pad): (&'static str, u8, Pad), cx: &m
 fn ready_tile(id: u8, i: usize, one: (&'static str, u8, Pad), cx: &mut Context<MicApp>) -> Stateful<Div> {
     let (glyph, colour, name) = (one.0, theme::paint(one.1), one.2.name.clone());
     ready_key(id, i, one, cx)
+        .flex_1()
         .min_w_0()
-        .h(px(118.))
+        .min_h(px(118.))
         .flex_col()
         .p_3()
         .border_1()
         .border_color(colour.opacity(0.6))
-        .child(div().flex().flex_1().w_full().items_center().justify_center().child(icon(glyph, 34., colour)))
+        .child(div().flex().flex_1().w_full().items_center().justify_center().child(icon(glyph, 44., colour)))
         .child(div().w_full().child(title(name, 19.).truncate()).child(div().text_size(px(13.5)).line_height(px(18.)).text_color(theme::text().opacity(0.75)).child(READY[i])))
 }
 

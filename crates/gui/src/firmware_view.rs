@@ -270,7 +270,14 @@ fn health(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
         2 => "Twice".to_owned(),
         n => format!("{n} times"),
     };
-    let when = kept.last.map(|last| format!(", last on {} at {}", when::date(last), when::clock(last))).unwrap_or_default();
+    let when = kept.last.map(|last| {
+        let day = match when::short_date(last) {
+            day if day == "Today" || day == "Yesterday" => day.to_lowercase(),
+            day => format!("on {day}"),
+        };
+        format!(", last {day} at {}", when::clock(last))
+    });
+    let when = when.unwrap_or_default();
     let (state, told) = match (kept.breaks, kept.noisy) {
         (0, 0) if kept.minutes == 0 && app.studio.on && !ours.is_empty() => (good, "None so far.".to_owned()),
         (0, 0) if kept.minutes == 0 => (quiet, "None. They are counted while an app listens and the sound processing is on.".to_owned()),

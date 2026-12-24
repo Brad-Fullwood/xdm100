@@ -264,8 +264,8 @@ impl MicApp {
         window.focus(&self.ground, cx);
         match act {
             Act::Mute(on) => self.send(Request::Mute(on)),
-            Act::Record(true) => self.send(Request::RecordStart { tracks: self.tracks, name: None }),
-            Act::Record(false) => self.send(Request::RecordStop),
+            Act::Record(true) => self.start_recording(self.tracks, None),
+            Act::Record(false) => _ = self.stop_recording(),
             Act::Hear(on) => {
                 self.open_sound(cx);
                 self.send(Request::MicCheck(on));
@@ -378,7 +378,7 @@ fn deeds(app: &MicApp) -> [Vec<Row>; 2] {
 
 fn sounds(app: &MicApp, all: bool) -> Vec<Row> {
     // The page does not let the sound be changed then either.
-    if sound_view::setting_up(app) {
+    if sound_view::setting_up(app) || app.state.compare.recording.is_some() {
         return vec![];
     }
     let (now, changed) = app.sound_name();
