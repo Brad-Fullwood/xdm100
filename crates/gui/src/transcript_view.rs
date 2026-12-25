@@ -885,7 +885,8 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
             .children(who.map(|(name, colour)| {
                 div().flex_none().w(px(44.)).font_weight(FontWeight::SEMIBOLD).text_color(colour).child(name)
             }));
-        said = said.flex_1().min_w_0().max_w(px(if huge { 1200. } else { 860. }));
+        // Clear of the scrollbar.
+        said = said.flex_1().min_w_0().mr(px(14.)).max_w(px(if huge { 1200. } else { 860. }));
     }
     // The eye must not cross the whole monitor from one speaker to the other.
     let line = if chat { line.max_w(px(1000.)) } else { line };

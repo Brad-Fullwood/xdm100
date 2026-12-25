@@ -212,8 +212,11 @@ fn scale(area: Bounds<Pixels>, live: bool, window: &mut Window, cx: &mut App) {
     let (left, wide) = (f32::from(area.left()), f32::from(area.size.width));
     let mut taken: Vec<[f32; 2]> = Vec::new();
     let good = (-18.0, "good", theme::live());
+    // Where the word would push out the numbers at both ends of the green part, the numbers say more.
+    let short = wide < 330.0;
     let marks = [(LOWEST, "-60"), (0.0, "0 dB"), (-36.0, "-36"), (-12.0, "-12"), (-24.0, "-24"), (-48.0, "-48"), (-6.0, "-6")];
-    for (db, words, colour) in live.then_some(good).into_iter().chain(marks.map(|(db, words)| (db, words, theme::dim()))) {
+    let ends = GOOD.map(|db| (db, if db == GOOD[0] { "-24" } else { "-6" }, theme::live()));
+    for (db, words, colour) in ends.into_iter().filter(|_| live && short).chain((live && !short).then_some(good)).chain(marks.map(|(db, words)| (db, words, theme::dim()))) {
         let words = SharedString::from(words);
         let long = text_width(&words, POINTS, window);
         let from = (wide * along(db) - long / 2.0).clamp(0.0, (wide - long).max(0.0));
@@ -265,7 +268,7 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
                 )
             }),
         )
-        .child(div().flex().justify_between().mt(px(3.)).child(words("Your level, a minute ago")).when(wide > 400.0, |s| s.child(words("30 seconds ago"))).child(words("Now")))
+        .child(div().flex().justify_between().mt(px(3.)).child(words("Last minute")).when(wide > 400.0, |s| s.child(words("30 seconds ago"))).child(words("Now")))
 }
 
 /// Its page, picture and name, and whether it is open. What goes on there now stands in the strip.
@@ -444,7 +447,8 @@ fn state(app: &MicApp, there: bool, small: bool, cx: &mut Context<MicApp>) -> St
                 .cursor_pointer()
                 .hover(|s| s.border_color(theme::text()))
                 .focus_visible(|s| s.border_2().border_color(theme::text()))
-                .tooltip(tip(if muted { "Every app hears you again. Ctrl+M" } else { "Mutes the mic for every app. Ctrl+M" }))
+                // Right after a click it would lie over the way back, which the words on the button say already.
+                .when(!muted, |s| s.tooltip(tip("Mutes the mic for every app. Ctrl+M")))
                 .on_click(cx.listener(move |app, _, _, _| app.send(Request::Mute(!muted))))
         })
         .child(if muted {
@@ -645,7 +649,15 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
                             .text_color(if muted { theme::text() } else { theme::dim() })
                             .whitespace_nowrap()
                             .child(detail),
-                    ),
+                    )
+                    .children(call.filter(|_| !small && share <= 0.0).and_then(|c| c.talk.your_share()).map(|yours| {
+                        div()
+                            .flex()
+                            .gap(px(2.))
+                            .h(px(3.))
+                            .child(div().h_full().w(relative(yours as f32)).bg(crate::calls_view::you()))
+                            .child(div().h_full().flex_1().bg(crate::calls_view::them()))
+                    })),
             )
         })
         // How the talking is divided so far, where there is room for it.
@@ -713,7 +725,12 @@ fn sound(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
                     .line_height(px(14.))
                     .text_color(if app.muted() { theme::text() } else { theme::dim() })
                     .when(changed, |s| s.text_color(theme::amber()))
-                    .child(if changed { "Not saved yet" } else { "Sound in use" }),
+                    .child(match changed {
+                        // The set-up made it, and asks on its own page what is to become of it.
+                        true if app.before_tune.is_some() => "New sound ready",
+                        true => "Not saved yet",
+                        false => "Sound in use",
+                    }),
             )
         })
         .child(menu_and(app, "sound-menu", if changed { format!("{name} *") } else { name.clone() }, items, more, cx, move |app, i, window, cx| {

@@ -88,6 +88,15 @@ const VERBS: &[&str] = &[
     "is", "are", "was", "were", "do", "does", "did", "can", "could", "will", "would", "should", "shall", "has", "have",
 ];
 
+/// What a request to somebody begins with: "Send me the picture." Words that open other sentences as often are not in it:
+/// "Do it on Friday", "Have that ready", "Look, it is late", "Get well soon".
+const ORDERS: &[&str] = &[
+    "add", "arrange", "ask", "book", "bring", "call", "change", "check", "chase", "confirm", "copy", "draft", "email",
+    "forward", "invite", "message", "move", "order", "prepare", "print", "put", "raise", "remind", "ring", "schedule",
+    "send", "share", "tell", "update", "write",
+];
+const REQUESTS: &[&str] = &["let me know", "let us know", "make sure", "don't forget", "do not forget"];
+
 /// Asked in every call, and answered in it. One more word may follow, as in "How are you today?"
 const SMALL_TALK: &[&str] = &[
     "can you hear me", "can you see me", "can you see my screen", "can you see it", "how are you", "how are things",
@@ -158,7 +167,8 @@ pub fn follow_up(transcript: &Transcript) -> FollowUp {
                 found.promised.push(Sentence { said, words });
             } else if part.who == Some(Who::Them) && heard.promises() {
                 found.offered.push(Sentence { said, words });
-            } else if part.who != Some(Who::You) && heard.asks() {
+            // Without two sides it may be a talk that tells its listeners what to click.
+            } else if part.who != Some(Who::You) && heard.asks() || part.who == Some(Who::Them) && heard.requests() {
                 found.asked.push(Sentence { said, words });
             }
         }
@@ -310,6 +320,10 @@ impl Heard {
         QUESTIONS.iter().any(|(first, then)| self.one_of(0, first) && (then.is_empty() || self.one_of(1, then)))
     }
 
+    fn requests(&self) -> bool {
+        self.count > TAG_WORDS && (self.one_of(0, ORDERS) || REQUESTS.iter().any(|request| self.has(0, request)))
+    }
+
     fn asks(&self) -> bool {
         let small_talk = SMALL_TALK.iter().any(|s| self.has(0, s) && self.words.len() <= s.split(' ').count() + 1);
         self.count > TAG_WORDS && !small_talk && (self.question_mark || self.opens_as_question())
@@ -398,6 +412,21 @@ mod tests {
         ] {
             assert!(!asks(text), "{text}");
         }
+    }
+
+    #[test]
+    fn what_they_tell_you_to_do_is_a_request() {
+        for text in [
+            "Fine. Send me the picture when it is done.", "Put it on the same order number.", "Please check the label.",
+            "Let me know when it is there.", "So make sure the door is shut.", "Don't forget the keys.",
+        ] {
+            assert!(asks(text), "{text}");
+        }
+        for text in ["Send it.", "Sort of a green one.", "Checks are done.", "Look, it is late.", "They send a van."] {
+            assert!(!asks(text), "{text}");
+        }
+        let one_track = Transcript { said: vec![said(None, 0.0, "Move the slider to the right.")], cuts: vec![] };
+        assert!(follow_up(&one_track).asked.is_empty());
     }
 
     #[test]

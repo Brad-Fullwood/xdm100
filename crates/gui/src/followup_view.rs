@@ -57,14 +57,17 @@ impl Shown {
     }
 }
 
+/// So many sentences in the longer list stand there without scrolling.
+const FEW: usize = 11;
+
 /// How wide the column with these lists is beside a text. On a large monitor the text needs no more than its own width.
 pub fn beside_width(window: &Window) -> f32 {
     if header::huge(window) { 1080. } else { 440. }
 }
 
 /// Both lists at once, beside the whole text. Nothing when the transcript has neither a promise nor a question, or when
-/// the window has no room for it.
-pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Context<MicApp>) -> Option<Div> {
+/// the window has no room for it. True when it is as high as its sentences and leaves the rest of the column free.
+pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Context<MicApp>) -> Option<(Div, bool)> {
     let (reading, large) = (&app.reading, header::huge(window));
     let transcript = reading.transcript.as_ref().filter(|_| page::grand(window))?;
     let found = &reading.follow_up;
@@ -74,6 +77,7 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
         (Shown::Offered, &found.offered, "back-offered"),
     ];
     // Wide enough for the lists beside each other: what is yours to do on the left, what is theirs on the right.
+    let (mut rows, mut other) = (0, 0);
     let mut mine = div().flex().flex_col().gap_1();
     let mut theirs = div().flex().flex_col().gap_1();
     for (kind, sentences, id) in kinds.into_iter().filter(|(_, sentences, _)| !sentences.is_empty()) {
@@ -133,9 +137,15 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
             );
         }
         if !lines.is_empty() {
+            let count = lines.len();
             let head = title(format!("{} ({})", kind.label(found.call), lines.len()), 19.);
-            let add = |list: Div| list.child(head.text_color(colour).pt_2()).children(lines);
-            if large && kind != Shown::Promised { theirs = add(theirs) } else { mine = add(mine) }
+            if large && kind != Shown::Promised {
+                other += count;
+                theirs = theirs.child(head.text_color(colour).pt_2()).children(lines);
+            } else {
+                rows += count;
+                mine = mine.child(head.text_color(colour).pt_2()).children(lines);
+            }
         }
     }
     if found.promised.is_empty() && found.asked.is_empty() && found.offered.is_empty() {
@@ -154,6 +164,9 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
             .join("\n")
     });
     let head = div().flex().flex_none().items_center().justify_between().child(title("To come back to", 22.)).child(copy);
+    if rows.max(other) <= FEW {
+        return Some((panel().flex_none().child(head).child(lists.font_weight(FontWeight::NORMAL)), true));
+    }
     // The list scrolls inside the height that the column has left. It fades out where more of it follows.
     let scroll = &reading.back;
     let more = scroll.max_offset().y + scroll.offset().y > px(4.);
@@ -169,7 +182,7 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
                 .scrolls_with("back-list", scroll),
         )
         .when(more, |s| s.child(div().absolute().left_0().right_0().bottom_0().h(px(56.)).bg(fade)));
-    Some(page::filled(panel().child(head).child(area)))
+    Some((page::filled(panel().child(head).child(area)), false))
 }
 
 /// Nothing when the transcript has neither a promise nor a question, or when `card` shows them.

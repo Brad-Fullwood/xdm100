@@ -215,7 +215,7 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
         Step::Gate => app.needles.gate,
         _ => app.needles.compressor,
     };
-    let meter = (levels && in_mic).then(|| Meter { face: needle(on.then_some(taken)), words: "Turned down, now" }.fit(window));
+    let meter = (levels && in_mic).then(|| Meter { face: needle(on.then_some(taken)), words: if on { "Turned down, now" } else { "Off, so nothing" } }.fit(window));
     let picture = if levels {
         div()
             .flex()
@@ -278,8 +278,8 @@ fn square(app: &MicApp, window: &Window) -> f32 {
     high.min((width - 860.0) * 0.42).clamp(230.0, 420.0)
 }
 
-/// The height of what a step came to, as three numbers over each other.
-const SUMS: f32 = 236.0;
+/// The least height of what a step came to: three numbers and how often each loudness was there.
+const SUMS: f32 = 264.0;
 
 /// Whether those stand under the picture of the rule.
 fn stacked(app: &MicApp, window: &Window) -> bool {
@@ -300,29 +300,65 @@ fn sums(app: &MicApp, step: Step) -> Div {
     fn pair(r: &history::Reading, step: Step) -> [f32; 2] {
         if step == Step::Gate { r.gate } else { r.compressor }.unwrap_or([r.input; 2])
     }
-    let rows = match step {
-        Step::Gate => [
-            ("Your room, before", db(past.under(0.1, |r| pair(r, step)[0]))),
-            ("Your room, after", db(past.under(0.1, |r| pair(r, step)[1]).map(|db| db.max(FLOOR)))),
-        ],
-        _ => [
-            ("Your words, before", db(past.words(|r| pair(r, step)[0]))),
-            ("Your words, after", db(past.words(|r| pair(r, step)[1]))),
-        ],
+    let (what, before, after) = match step {
+        Step::Gate => (
+            "Your room, last 8 s",
+            past.under(0.1, |r| pair(r, step)[0]),
+            past.under(0.1, |r| pair(r, step)[1]).map(|db| db.max(FLOOR)),
+        ),
+        _ => ("Your words, last 8 s", past.words(|r| pair(r, step)[0]), past.words(|r| pair(r, step)[1])),
     };
-    let most = ("The most it cut", db(Some(past.deepest(|r| history::taken(pair(r, step))))));
+    let most = Some(past.deepest(|r| history::taken(pair(r, step))));
+    let shares = [0, 1].map(|i| if heard { past.shares(|r| pair(r, step)[i]) } else { vec![] });
+    let colour = step.colour();
+    let plot = canvas(|_, _, _| (), move |area, (), window, _| {
+        for (levels, colour, width) in [(&shares[0], theme::text().opacity(0.6), 1.5), (&shares[1], colour, 2.5)] {
+            let count = levels.len();
+            let line: Vec<_> = levels
+                .iter()
+                .enumerate()
+                .map(|(i, part)| {
+                    let across = level_height(FLOOR * (1.0 - (i as f32 + 0.5) / count as f32));
+                    point(area.left() + area.size.width * across, area.bottom() - area.size.height * *part * 0.94)
+                })
+                .collect();
+            history::stroke(&line, width, colour, window);
+        }
+    });
+    let picture = Frame {
+        keys: vec![(theme::text().opacity(0.6), "Before".into()), (colour, "After".into())],
+        corner: None,
+        rows: vec![Row { plot: Some(plot.absolute().inset_0().into_any_element()), left: vec![(0.96, "Often".into()), (0.03, "Never".into())], ..Row::default() }],
+        below: vec![(level_height(-48.0), "-48".into()), (level_height(-24.0), "-24".into()), (1.0, "0 dB".into())],
+    };
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h(px(SUMS - 12.0))
-        .justify_between()
-        .p_3()
-        .rounded_md()
-        .bg(theme::well())
-        .text_color(theme::text())
-        .child(title("The last 8 seconds", 18.))
-        .children(rows.into_iter().chain([most]).map(|(name, value)| div().child(title(value, 27.)).child(note(name))))
+        .gap_3()
+        .child(
+            div()
+                .flex_none()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(theme::well())
+                .text_color(theme::text())
+                .child(title(what, 18.))
+                .child(div().flex().gap_2().children([("Before", before), ("After", after), ("Most cut", most)].map(|(name, value)| {
+                    div().flex_1().min_w_0().child(title(db(value), 24.)).child(note(name))
+                }))),
+        )
+        .child(
+            div()
+                .id("shares")
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .tooltip(tip("How often you had each loudness. A narrow hill is an even voice, and a hill further right is a louder one."))
+                .child(picture.build().flex_1().min_w_0()),
+        )
 }
 
 /// What all the steps together did to the voice: a name, before and after, and what that means.
@@ -344,9 +380,14 @@ pub fn outcome(app: &MicApp) -> [(&'static str, String, String); 3] {
     };
     let words = say(two(&|i| past.words(|r| r.ends()[i])), "louder", "quieter");
     let room = say(two(&|i| past.under(0.1, |r| r.ends()[i])), "more room noise", "less room noise");
-    // Closer together is what a listener wants, so the other way names the step that does it.
+    // Closer together is what a listener wants, so the other way names the step that does it. A few seconds move it by
+    // a dB or two on their own, and advice that comes and goes helps nobody.
     let apart = if Step::Steady.is_on(app) { "wider. Turn Steady up" } else { "wider. Turn Steady on" };
-    let even = say(two(&|i| past.spread(|r| r.ends()[i])), apart, "closer, which is good");
+    let spread = two(&|i| past.spread(|r| r.ends()[i]));
+    let mut even = say(spread, apart, "closer, which is good");
+    if spread.is_some_and(|[a, b]| (b.round() - a.round()).abs() < 3.0) {
+        even.1 = "About the same.".into();
+    }
     [("Your words", words.0, words.1), ("Between words", room.0, room.1), ("Loud to soft words", even.0, even.1)]
 }
 
@@ -810,7 +851,7 @@ pub fn rumble(app: &MicApp) -> Option<Div> {
             .bg(theme::well().opacity(0.62))
             .border_r_1()
             .border_color(theme::text().opacity(0.55))
-            .child(mark(format!("Rumble cut, under {freq:.0} Hz")).left(px(8.)).bottom(px(24.)).w(px(76.))),
+            .child(mark(format!("Rumble cut, under {freq:.0} Hz")).left(px(6.)).top(px(6.)).w(px(76.))),
     )
 }
 
@@ -1034,7 +1075,7 @@ fn out(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -> 
                                 .flex_1()
                                 .min_w_0()
                                 .child(title("Apps that hear you", if small { 21. } else { 28. }))
-                                .child(div().flex().items_center().gap_2().child(lamp(muted || peak > 0.12, lit, 12.)).child(note(words))),
+                                .child(div().flex().items_center().gap_2().pt(px(4.)).child(lamp(muted || peak > 0.12, lit, 12.)).child(note(words))),
                         )
                         .child(
                             button("record-sample", Some("audio-waveform"), "Study your voice", Look::Quiet, cx, to(crate::app::Page::Voice))

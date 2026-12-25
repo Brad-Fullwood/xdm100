@@ -409,10 +409,12 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
         let group = place_of(i) as f32;
         (left + wide * (i as f32 + 0.5) + close * (i as f32 - group) + apart * group) / whole
     };
+    // The set-up measures the mic itself, before the steps on this computer.
+    let listens = setting_up(app);
     let stops = Step::ALL
         .into_iter()
         .enumerate()
-        .map(|(i, step)| Stop { at: place(i), colour: (there && step.is_on(app)).then(|| light::rgb(step.colour())) })
+        .map(|(i, step)| Stop { at: place(i), colour: (there && step.is_on(app) && !(listens && (4..8).contains(&i))).then(|| light::rgb(step.colour())) })
         .collect();
     let mic_height = mic * hero::TALL;
     let front = (!small).then_some(Front {
@@ -563,7 +565,7 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
             .child(blocked("tune", if small { "Set up" } else { "Set up my voice" }, why))
     } else if app.confirm == Some(Confirm::TuneInCall) && !busy {
         let who = app.hearing().join(" and ");
-        let words = if small { format!("{who} will hear this.") } else { format!("{who} will hear this, the plain mic first. Mute yourself there before you start, not here.") };
+        let words = if small { format!("{who} will hear this.") } else { format!("{who} will hear you during the set-up. Mute yourself in {who}, but leave this mic live.") };
         return row
             .px_3()
             .py(px(5.))
@@ -608,9 +610,7 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
             .child(format!("Last change: {what}"))
     });
     // The two that go back stand at the end of the row at every size, also during a check.
-    // The page of the apps has the same choice for each of them.
-    let twice = app.step == Step::Out && app.kept.is_none() && !small && !app.hearing().is_empty() && app.mixer.enabled;
-    row.when(!busy && !twice, |s| {
+    row.when(!busy, |s| {
         let compare = compare(app, small, cx);
         // It keeps its place while there is nothing to compare.
         s.child(match silent.filter(|_| app.kept.is_none()) {
@@ -937,7 +937,7 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
         })
         .child(if small { list } else { list.scrolls("sounds") })
         // On a laptop the tiles over it say the same, and the list needs the height.
-        .when(xdm && if small { f32::from(window.viewport_size().height) > 1380.0 } else { !header::low(window) }, |s| s.child(inside(app, &base, cx)))
+        .when(xdm && if small { f32::from(window.viewport_size().height) > 1380.0 } else { !header::low(window) }, |s| s.child(inside(app, &base, !small && left > 620.0, cx)))
         .when(xdm && !small && left > 520.0 && app.step != Step::Out, |s| s.child(does(app)))
 }
 
@@ -961,7 +961,7 @@ fn does(app: &MicApp) -> Div {
 }
 
 /// Every step of the sound in use and what it is set to. A lamp marks what is not as it was saved.
-fn inside(app: &MicApp, name: &str, cx: &mut Context<MicApp>) -> Div {
+fn inside(app: &MicApp, name: &str, roomy: bool, cx: &mut Context<MicApp>) -> Div {
     // The set-up turns steps off while it listens. The sound is still the one from before.
     let now = app.before_tune.clone().filter(|_| setting_up(app)).unwrap_or_else(|| app.in_use());
     let saved = app.saved(name);
@@ -982,7 +982,7 @@ fn inside(app: &MicApp, name: &str, cx: &mut Context<MicApp>) -> Div {
             .gap_2()
             .flex_1()
             .min_h(px(22.))
-            .max_h(px(52.))
+            .max_h(px(if roomy { 36. } else { 52. }))
             .px(px(8.))
             .rounded_sm()
             .cursor_pointer()
@@ -1029,6 +1029,24 @@ fn inside(app: &MicApp, name: &str, cx: &mut Context<MicApp>) -> Div {
         .border_color(theme::line())
         .child(title(heading, 18.).flex_none().px(px(8.)).pb(px(4.)))
         .children(rows)
+        // A high window has room for the shape of the tone too.
+        .when(roomy && Step::Equaliser.set_to(&now).is_some(), |s| {
+            s.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(110.))
+                    .max_h(px(220.))
+                    .mx(px(8.))
+                    .mt_3()
+                    .p_3()
+                    .rounded_md()
+                    .bg(theme::well())
+                    .child(div().text_size(px(13.)).text_color(theme::dim()).child("Tone it adds, from low to high notes"))
+                    .child(studio_view::small_curve(None, now.studio.eq.bands).flex_1().min_h_0()),
+            )
+        })
 }
 
 /// When to use a sound, for the menu of the strip.

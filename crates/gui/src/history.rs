@@ -154,6 +154,19 @@ impl History {
         Some(at(9)? - at(1)?)
     }
 
+    /// How much of the time on screen every level had, in steps of 2 dB from the floor up, the most common one as 1.
+    pub fn shares(&self, of: impl Fn(&Reading) -> f32) -> Vec<f32> {
+        let mut counts = vec![0.0f32; (-FLOOR / 2.0) as usize];
+        let top = counts.len() - 1;
+        for r in &self.readings {
+            counts[(((of(r) - FLOOR) / 2.0).max(0.0) as usize).min(top)] += 1.0;
+        }
+        // A lone reading beside an empty step would look like a comb.
+        let soft: Vec<f32> = (0..=top).map(|i| counts[i.saturating_sub(1)] + 2.0 * counts[i] + counts[(i + 1).min(top)]).collect();
+        let most = soft.iter().copied().fold(1.0, f32::max);
+        soft.into_iter().map(|c| c / most).collect()
+    }
+
     /// How many times a step went over 1.5 dB in the seconds on screen, as many as there are dots in the picture.
     pub fn catches(&self, of: impl Fn(&Reading) -> f32) -> usize {
         let shown: Vec<&Reading> = self.readings.iter().filter(|r| r.at.elapsed().as_secs_f32() < SPAN + LATE).collect();
@@ -216,9 +229,11 @@ fn ribbon(top: &[Point<Pixels>], bottom: impl DoubleEndedIterator<Item = Point<P
 }
 
 pub fn stroke(points: &[Point<Pixels>], width: f32, colour: Hsla, window: &mut Window) {
+    // Nothing was heard yet, so there is no line.
+    let [first, rest @ ..] = points else { return };
     let mut path = PathBuilder::stroke(px(width));
-    path.move_to(points[0]);
-    points[1..].iter().for_each(|p| path.line_to(*p));
+    path.move_to(*first);
+    rest.iter().for_each(|p| path.line_to(*p));
     if let Ok(path) = path.build() {
         window.paint_path(path, colour);
     }

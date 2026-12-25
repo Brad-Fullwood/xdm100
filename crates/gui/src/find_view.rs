@@ -2,7 +2,7 @@
 use crate::{
     bar::Scrolls,
     app::{Confirm, Find, GoTo, InputField, MicApp, Page, Tab, TabBack},
-    controls::{icon, note, tip},
+    controls::{duration, icon, note, tip},
     header, said_view,
     sound_view::{self, Step},
     theme, tune_view, when,
@@ -458,16 +458,19 @@ fn steps(app: &MicApp) -> Vec<Row> {
     rows
 }
 
-/// With an empty box.
-fn open_recording(entry: &RecordingEntry) -> Row {
-    Row::new(Act::Recording(entry.dir.clone()), "audio-lines", entry.name.clone(), "Recording", "")
-        .lead("Open")
-        .detail(when::short_date(entry.created_unix))
+fn open_recording(app: &MicApp, entry: &RecordingEntry) -> Row {
+    // Calls of one day differ by the minute only, so how long it is and how the talk begins tell them apart.
+    let mut detail = format!("{}, {}", when::short_date(entry.created_unix), duration(entry.duration_secs));
+    if let Some(words) = app.openings.get(&entry.dir) {
+        detail = format!("{detail}: {words}");
+    }
+    Row::new(Act::Recording(entry.dir.clone()), "audio-lines", entry.name.clone(), "Recording", "").lead("Open").detail(detail)
 }
 
+/// With an empty box.
 fn at_once(app: &MicApp, few: usize) -> Vec<Row> {
     let [first, later] = deeds(app);
-    let recent: Vec<Row> = app.recordings.iter().take(RECENT).map(open_recording).collect();
+    let recent: Vec<Row> = app.recordings.iter().take(RECENT).map(|entry| open_recording(app, entry)).collect();
     let mut sounds = sounds(app, false);
     // The deeds and the recordings are fewer, and all of them show.
     sounds.truncate(few.saturating_sub(first.len() + later.len() + recent.len()).clamp(2, SOUNDS));
@@ -502,7 +505,7 @@ fn fitting(app: &MicApp, find: &Finder) -> Vec<Row> {
     rows.sort_by_key(|(place, _)| *place);
     let mut rows: Vec<Row> = rows.into_iter().map(|(_, row)| row).collect();
     let named = |name: &str| fits(&find.typed, name, "open recording");
-    let recordings = app.recordings.iter().filter(|entry| named(&entry.name).is_some()).take(RECORDINGS).map(open_recording);
+    let recordings = app.recordings.iter().filter(|entry| named(&entry.name).is_some()).take(RECORDINGS).map(|entry| open_recording(app, entry));
     // Before the sounds: Enter on a word that names both must open something, not change the voice in a call.
     let sounds = rows.iter().position(|row| matches!(row.act, Act::Sound(_))).unwrap_or(rows.len());
     rows.splice(sounds..sounds, recordings);
@@ -550,6 +553,9 @@ pub fn layer(app: &mut MicApp, window: &mut Window, cx: &mut Context<MicApp>) ->
     let looks = said_view::enough(&find.typed) && find.found.is_none() && app.connected && !app.recordings.is_empty();
     let more = find.found.as_ref().is_some_and(|found| found.others > 0 || found.places.iter().any(|place| place.more > 0));
     let nothing = rows.is_empty().then_some(if looks { "Looking in what was said" } else { "Nothing fits. Try fewer letters, or another word." });
+    // With an empty box only the first sounds show.
+    let listed = rows.iter().filter(|row| matches!(row.act, Act::Sound(_))).count();
+    let sounds_left = !typed && sounds(app, false).len() > listed;
     let quiet = |words: &'static str| note(words).flex_none().px_3().py(px(8.));
     let list = div()
         .id("find-list")
@@ -624,7 +630,7 @@ pub fn layer(app: &mut MicApp, window: &mut Window, cx: &mut Context<MicApp>) ->
                 }),
         )
         .child(list)
-        .when(high, |s| s.child(keys()));
+        .when(high, |s| s.child(keys().when(sounds_left, |s| s.child(div().flex_1()).child("Type to find more sounds"))));
     Some(
         div()
             .absolute()

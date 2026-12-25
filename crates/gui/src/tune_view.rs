@@ -178,7 +178,11 @@ fn where_to_speak(zoned: bool, alone: bool, window: &Window) -> Div {
         zone(theme::live(), "A hand's width", "Clear, full and even. The best place."),
         zone(theme::amber(), "Closer", "Deep and warm, but P and B pop."),
     ];
-    let intro = "Into the end of the mic, not its side. It hears least from behind, so that is the place for the keyboard.";
+    let intro = if tight && crate::header::low(window) {
+        "Into the end of the mic. The keyboard goes behind it."
+    } else {
+        "Into the end of the mic, not its side. It hears least from behind, so that is the place for the keyboard."
+    };
     let picture = div()
         .relative()
         .h(px(if short { 100. } else { 150. }))
@@ -285,7 +289,7 @@ fn overheard(app: &MicApp) -> Option<Div> {
             .text_color(theme::amber())
             .child(icon("triangle-alert", 20., theme::amber()))
             .child(title(who, 19.))
-            .child(div().flex_1().min_w_0().text_color(theme::text()).child("In a call? Mute yourself in that app first, not here.")),
+            .child(div().flex_1().min_w_0().text_color(theme::text()).child(if apps.len() == 1 { format!("Mute yourself in {}, not here.", apps[0]) } else { "Mute yourself in those apps, not here.".into() })),
     )
 }
 
@@ -366,7 +370,16 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
         .flex_wrap()
         .items_center()
         .gap_3()
-        .children(keep(app, cx))
+        .children(keep(app, wide, cx))
+        .when(report.can_undo, |s| {
+            s.child(
+                button("tune-undo", Some("undo-2"), if wide { "Discard the new sound" } else { "Discard" }, Look::Ink, cx, |app, _, cx| {
+                    app.hear_before(false, cx);
+                    app.send(Request::Tune(TuneStep::Undo));
+                })
+                .tooltip(tip("Your old sound and gain come back, as if nothing had happened.")),
+            )
+        })
         // What helps to decide stands apart from the decision.
         .child(div().flex_1())
         .when(app.state.check.is_none(), |s| {
@@ -393,12 +406,6 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
                 .id("tune-compare")
                 .tooltip(tip("Switches between your old sound and the new one, at the new gain. Everyone hears the one that is lit.")),
             )
-        })
-        .when(report.can_undo, |s| {
-            s.child(button("tune-undo", Some("undo-2"), "Put my old sound back", Look::Ink, cx, |app, _, cx| {
-                app.hear_before(false, cx);
-                app.send(Request::Tune(TuneStep::Undo));
-            }))
         });
     // What to do next stands above the findings, so that no window cuts it off.
     sheet(2, small, wide, cx)
@@ -444,7 +451,7 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
 }
 
 /// The new sound goes into the one that was in use, or gets a name of its own. A built-in sound cannot be changed.
-fn keep(app: &MicApp, cx: &mut Context<MicApp>) -> Vec<gpui::Stateful<Div>> {
+fn keep(app: &MicApp, wide: bool, cx: &mut Context<MicApp>) -> Vec<gpui::Stateful<Div>> {
     fn close(app: &mut MicApp, cx: &mut Context<MicApp>) {
         app.hear_before(false, cx);
         app.before_tune = None;
@@ -452,13 +459,13 @@ fn keep(app: &MicApp, cx: &mut Context<MicApp>) -> Vec<gpui::Stateful<Div>> {
     }
     let own = app.base.clone().filter(|name| app.presets.contains_key(name));
     let look = if own.is_some() { Look::Ink } else { Look::Lit(theme::amber()) };
-    let new = button("tune-keep-new", Some("plus"), "Keep it as a new sound", look, cx, |app, window, cx| {
+    let new = button("tune-keep-new", Some("plus"), if wide { "Keep it as a new sound" } else { "Save as new" }, look, cx, |app, window, cx| {
         close(app, cx);
         app.naming = Some(String::new());
         app.type_into(InputField::PresetName, window, cx);
     });
     let into = own.map(|name| {
-        button("tune-keep", Some("check"), format!("Keep it in \"{name}\""), Look::Lit(theme::amber()), cx, move |app, _, cx| {
+        button("tune-keep", Some("check"), if wide { format!("Keep it in \"{name}\"") } else { format!("Keep in \"{name}\"") }, Look::Lit(theme::amber()), cx, move |app, _, cx| {
             close(app, cx);
             app.save_sound(name.clone(), cx);
         })
@@ -471,6 +478,8 @@ fn card(app: &MicApp, found: &Finding) -> Div {
         Grade::Good => (theme::live(), "Good"),
         // What the new sound takes care of asks nothing of anyone.
         Grade::Fair if matches!(found.what.as_str(), "Noise" | "Tone" | "S sounds") => (theme::live(), "Fixed"),
+        // The computer makes up what little is missing, and the lamp beside the gain is green for it too.
+        Grade::Fair if found.what == "Level" && found.heard.starts_with("Loud enough") => (theme::live(), "Good"),
         Grade::Fair => (theme::amber(), "Could be better"),
         Grade::Poor => (theme::red(), "Needs you"),
     };

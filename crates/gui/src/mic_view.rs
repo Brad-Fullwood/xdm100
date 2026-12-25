@@ -462,7 +462,7 @@ pub fn hearers(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             .flex_1()
             .min_w(px(270.))
             // The choice belongs to the name, so it stays near it on a wide page.
-            .max_w(px(520.))
+            .when(programs.len() > 1, |s| s.max_w(px(520.)))
             .items_center()
             .gap_2()
             .px_3()
@@ -551,6 +551,10 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
         Shape::Tall { dial, .. } => dial,
     };
     let on = pedal.is_on(voice);
+    let does = match voice.pitch {
+        Some(p) if pedal == Pedal::Pitch && p.abs() < 0.05 => "No change at 0. Turn it down or up.",
+        _ => pedal.about(),
+    };
     let colour = paint_of(pedal);
     let id = format!(
         "{}-{}",
@@ -568,7 +572,6 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
         };
         dials = dials.child(dial_in(wide, control, param.get(voice), size, on_plate().lit(on), cx));
     }
-    let mut dials = dials.when(!on, |s| s.opacity(0.82));
     let mut kind = match pedal {
         Pedal::Disguise => {
             // It has no strength of its own: it takes the pitch, and 5 semitones down without one.
@@ -639,7 +642,7 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
                     .children(kind)
                     .child(switch),
             )
-            .child(about(pedal.about()))
+            .child(about(does))
             .map(|s| {
                 let few = pedal.params().len() <= 2;
                 let dials = (!bare).then(|| dials.flex_none().gap(px(18.)));
@@ -657,7 +660,7 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
     }
     if line {
         // Five dials leave room for a few words.
-        let words = about(if pedal == Pedal::Echo { "Repeats what you say." } else { pedal.about() });
+        let words = about(if pedal == Pedal::Echo { "Repeats what you say." } else { does });
         // Without dials its choice stands where they are.
         let (kind, choice) = if pedal.params().is_empty() { (None, kind) } else { (kind, None) };
         return plate
@@ -696,7 +699,7 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
                     .items_center()
                     .gap_2()
                     // Three dials or more take the width.
-                    .when(count < 3, |s| s.child(about(pedal.about()).flex_1().min_w_0()))
+                    .when(count < 3, |s| s.child(about(does).flex_1().min_w_0()))
                     .children(kind)
                     .when(count > 0, |s| s.child(dials.when(count < 3, |s| s.flex_none().gap_2()))),
             );
@@ -714,9 +717,9 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
                 .items_center()
                 .gap_3()
                 .child(title(pedal.label(), 22.).when(!strip, |s| s.flex_1().min_w_0()))
-                .when(strip, |s| s.child(about(pedal.about()).flex_1().min_w_0()))
+                .when(strip, |s| s.child(about(does).flex_1().min_w_0()))
                 .children(kind)
                 .child(switch),
         )
-        .when(!strip, |s| s.child(about(pedal.about())).child(dials))
+        .when(!strip, |s| s.child(about(does)).child(dials))
 }

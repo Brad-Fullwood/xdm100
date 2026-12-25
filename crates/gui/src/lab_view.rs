@@ -45,7 +45,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     // the landscape stays in sight while a dial is turned.
     let turns = width == Width::Small || !page::tall(window);
     let under = study.map(|study| {
-        let measured = |cx: &mut Context<MicApp>| readings(app, study, if crate::header::huge(window) { 560. } else if turns { 340. } else { 420. }, cx);
+        let measured = |cx: &mut Context<MicApp>| readings(app, study, if crate::header::huge(window) { 460. } else if turns { 340. } else { 420. }, cx);
         let stack = page::stack().gap(px(if turns { 12. } else { 16. }));
         if !turns {
             let huge = crate::header::huge(window);
@@ -64,7 +64,12 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     });
     let (source, sides) = switches(app, window, cx);
     // One row for all switches where it is wide enough for them.
-    let (between, bar) = if width == Width::Large { (vec![source, sides], None) } else { (vec![], Some((source, sides))) };
+    // With something to play, the two sounds stand beside Play: they are switched while it plays.
+    let (between, bar, sides) = match width {
+        Width::Large if study.is_some() => (vec![source], None, Some(sides)),
+        Width::Large => (vec![source, sides], None, None),
+        _ => (vec![], Some((source, sides)), None),
+    };
     let lab = page::stack()
         .gap(px(16.))
         .child(recordings_view::head(app, app.recording().filter(|_| !app.lab.live), between, window, cx))
@@ -73,7 +78,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .child(stage(app, window, cx))
         .when(records, |s| s.child(script(app, cx)))
         .when(app.lab.live && !records, |s| s.child(invite(app, cx)))
-        .children(study.map(|study| transport(app, study, cx)))
+        .children(study.map(|study| transport(app, study, sides, cx)))
         .children(under);
     if width == Width::Small {
         return lab;
@@ -90,7 +95,13 @@ const SHARE: f32 = 0.42;
 /// Less on a laptop with a recording, so that the first measurements are in sight too.
 const SHARE_LOW: f32 = 0.25;
 
-fn stage_height(live: bool, window: f32) -> f32 {
+/// On half of a large monitor, where the dials and the measurements stand under it in one narrow column.
+const HALF: f32 = 380.;
+
+fn stage_height(live: bool, half: bool, window: f32) -> f32 {
+    if half && !live {
+        return HALF;
+    }
     let share = if live || window > 1300. { SHARE } else { SHARE_LOW };
     (if live { TALL_LIVE } else { TALL }).min((window * share).max(196.))
 }
@@ -120,7 +131,7 @@ fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     
     page::filled(div())
         .relative()
-        .h(px(stage_height(live && !app.state.recorder.recording, f32::from(window.viewport_size().height))))
+        .h(px(stage_height(live && !app.state.recorder.recording, page::tall(window) && Width::of(window) == Width::Middle, f32::from(window.viewport_size().height))))
         .rounded_lg()
         .overflow_hidden()
         .bg(theme::well())
@@ -435,6 +446,24 @@ fn scale_left(land: &Land, camera: crate::landscape::Camera) -> f32 {
     (front + 14.0).min(f32::from(land.area.size.width) - 92.0)
 }
 
+/// Where words begin that want their middles at these places, given as `(middle, width)`, inside `room`. Nothing when
+/// they do not fit beside each other.
+fn spread(words: &[(f32, f32)], gap: f32, room: [f32; 2]) -> Option<Vec<f32>> {
+    let mut places = vec![];
+    let mut free = room[0];
+    for (middle, wide) in words {
+        let x = (middle - wide / 2.0).max(free);
+        places.push(x);
+        free = x + wide + gap;
+    }
+    let mut end = room[1];
+    for (x, (_, wide)) in places.iter_mut().zip(words).rev() {
+        *x = x.min(end - wide);
+        end = *x - gap;
+    }
+    places.first().is_some_and(|x| *x >= room[0] - 0.5).then_some(places)
+}
+
 /// Words along the front edge, and what the edges mean.
 fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from: f64, secs: f64, window: &mut Window, cx: &mut App) {
     let Some(camera) = land.camera else { return };
@@ -498,31 +527,23 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from
     }
     let edge = f32::from(land.area.right()) - 8.0;
     let points = 16.0;
+    let gap = 6.0;
     let front = |t: f32| on(t / secs as f32, 1.0, 0.0);
     let colour = |start, end| theme::mix(theme::dim(), gpui::white(), land.lit(start, end));
-    let mut places = Vec::new();
-    let mut taken = f32::MIN;
-    for (text, start, end) in words {
-        let wide = text_width(text, points, window);
-        let x = (front((start + end) / 2.0)[0] - wide / 2.0).max(left + 8.0).min(edge - wide);
-        if x < taken + 6.0 {
-            break;
-        }
-        places.push(x);
-        taken = x + wide;
-    }
-    if places.len() == words.len() {
-        for ((text, start, end), x) in words.iter().zip(places) {
-            paint_text(text.clone(), points, colour(*start, *end), [x, front(*end)[1] + 4.0], window, cx);
-        }
-        return;
-    }
-    // Without room for each word above its own sound, every phrase stands where it starts and breaks off with dots.
+    // Each word stands under its own sound, or as near to it as its neighbours let it. A phrase without room for all
+    // its words stands where it starts and breaks off with dots.
     let phrases: Vec<_> = words.chunk_by(|a, b| b.1 - a.2 < PAUSE).collect();
     for (i, phrase) in phrases.iter().enumerate() {
         let [x, y] = front(phrase[0].1);
         let x = x.max(left + 8.0);
         let end = phrases.get(i + 1).map_or(edge, |next| front(next[0].1)[0] - 14.0);
+        let wide: Vec<_> = phrase.iter().map(|w| (front((w.1 + w.2) / 2.0)[0], text_width(&w.0, points, window))).collect();
+        if let Some(places) = spread(&wide, gap, [x, end]) {
+            for ((text, start, end), x) in phrase.iter().zip(places) {
+                paint_text(text.clone(), points, colour(*start, *end), [x, y + 4.0], window, cx);
+            }
+            continue;
+        }
         let Some(text) = (1..=phrase.len()).rev().find_map(|count| {
             let said: Vec<_> = phrase[..count].iter().map(|w| w.0.as_ref()).collect();
             let text = SharedString::from(said.join(" ") + if count < phrase.len() { "…" } else { "" });
@@ -535,7 +556,7 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from
 }
 
 /// Play, the whole recording, and what it is heard through.
-fn transport(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> Div {
+fn transport(app: &MicApp, study: &Study, sides: Option<Div>, cx: &mut Context<MicApp>) -> Div {
     let on = app.lab.playing;
     let play = div()
         .id("lab-play")
@@ -562,7 +583,7 @@ fn transport(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> Div {
         (Through::Phone, "A phone".into()),
     ];
     let about = match app.lab.through {
-        _ if on && app.lab.through == Through::Plain => "Switch between the two sounds above. Both are equally loud.",
+        _ if on && app.lab.through == Through::Plain => "Switch between the two sounds. Both are equally loud.",
         Through::Plain => "Play, or click the landscape to hear that place. Drag to turn it.",
         Through::Call => "As a call in a browser sends it, to good headphones.",
         Through::Laptop => "A call on small speakers, which have no low notes.",
@@ -574,6 +595,7 @@ fn transport(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> Div {
         .items_center()
         .gap_5()
         .child(play)
+        .children(sides.map(Styled::flex_none))
         .when(study.total > study.secs + 1.0, |s| s.child(strip(app, study, cx)))
         .child(
             div()
@@ -651,7 +673,8 @@ fn sounds(app: &MicApp, small: bool, huge: bool, side: f32, cx: &mut Context<Mic
     let band = |i: usize| (Control::TryBand(i), if lab.studio.on && lab.studio.eq.on { lab.studio.eq.bands[i].gain } else { 0.0 });
     let dials = [module(Module::Clean), module(Module::Deess), band(0), band(1), band(2), band(3), band(4), module(Module::Steady)]
         .map(|(control, value)| dial_in(side.max(DIAL_WIDTH), control, Some(value), side, skin, cx));
-    let chosen = |on: bool| if on { Look::InkChosen } else { Look::Ink };
+    // As recorded, none of them is heard.
+    let chosen = |on: bool| if on && lab.processed { Look::InkChosen } else { Look::Ink };
     let mut row = div().flex().flex_wrap().items_center().gap_2().child(
         button("try-mine", None, "What everyone hears now", chosen(lab.origin == Origin::Mine), cx, |app, _, cx| {
             app.try_sound(app.studio.clone(), Origin::Mine, cx)
@@ -670,7 +693,7 @@ fn sounds(app: &MicApp, small: bool, huge: bool, side: f32, cx: &mut Context<Mic
                 .text_color(theme::ink().opacity(0.72)),
         ),
     };
-    for (i, (name, studio)) in presets.into_iter().take(6).enumerate() {
+    for (i, (name, studio)) in presets.into_iter().take(if small { 6 } else { 12 }).enumerate() {
         let origin = Origin::Preset(name.clone());
         let look = chosen(lab.origin == origin);
         row = row.child(button(format!("try-preset-{i}"), None, name, look, cx, move |app, _, cx| {
@@ -678,7 +701,7 @@ fn sounds(app: &MicApp, small: bool, huge: bool, side: f32, cx: &mut Context<Mic
         }));
     }
     let surface = if lab.processed { after() } else { theme::faded(after()) };
-    let deck = grouped(dials, small).when(!lab.processed, |s| s.opacity(0.85));
+    let deck = grouped(dials, small);
     if huge {
         return plate(surface)
             .p(px(20.))
@@ -911,7 +934,6 @@ fn readings(app: &MicApp, study: &Study, least: f32, cx: &mut Context<MicApp>) -
         .child(title(if theirs { "What this says about their voice" } else { "What this says about your voice" }, 26.).flex_1())
         .when(transcribes, |s| s.child(write_words(app, study, cx)))
         .child(sample(there, cx));
-    let odd = list.len() % 2 == 1;
     if list.is_empty() {
         return panel().p_5().child(head).child(note("No voice was found in this part of the recording."));
     }
@@ -926,8 +948,8 @@ fn readings(app: &MicApp, study: &Study, least: f32, cx: &mut Context<MicApp>) -
                 .flex_wrap()
                 .gap_x(px(48.))
                 .children(list.into_iter().map(|reading| line(reading, least)))
-                // Keeps the last one as wide as the others.
-                .when(odd, |s| s.child(div().flex_1().min_w(px(least)))),
+                // They keep the last ones as wide as the others. On a row of their own they have no height.
+                .children((0..4).map(|_| div().flex_1().min_w(px(least)))),
         )
         .when(!study.change.tone.is_empty(), |s| s.child(tone(study, theirs)))
 }
@@ -1081,4 +1103,18 @@ fn key(name: &'static str, colour: Hsla, high: f32) -> Div {
         .text_size(px(14.))
         .child(div().w(px(18.)).h(px(high)).rounded(px(2.)).bg(colour))
         .child(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spread;
+
+    #[test]
+    fn words_stand_under_their_sounds_and_never_on_each_other() {
+        assert_eq!(spread(&[(50.0, 20.0), (100.0, 20.0)], 6.0, [0.0, 200.0]), Some(vec![40.0, 90.0]));
+        // The second gives way to the first, and the last to the end of the room.
+        assert_eq!(spread(&[(50.0, 20.0), (55.0, 20.0)], 6.0, [0.0, 200.0]), Some(vec![40.0, 66.0]));
+        assert_eq!(spread(&[(50.0, 20.0), (95.0, 20.0)], 6.0, [0.0, 100.0]), Some(vec![40.0, 80.0]));
+        assert_eq!(spread(&[(50.0, 60.0), (60.0, 60.0)], 6.0, [0.0, 100.0]), None);
+    }
 }

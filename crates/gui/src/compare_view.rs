@@ -427,9 +427,14 @@ fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicAp
         .rounded_full()
         .cursor_pointer()
         .bg(theme::amber())
+        .when(ready.is_none(), |s| s.opacity(0.45))
         .hover(|s| s.opacity(0.88))
         .focus_visible(|s| s.border_2().border_color(theme::text()))
-        .tooltip(tip(if on { "Pause (Space)" } else { "Play (Space)" }))
+        .tooltip(tip(match on {
+            _ if ready.is_none() => "This sound is still being worked out. It plays when it is ready.",
+            true => "Pause (Space)",
+            false => "Play (Space)",
+        }))
         .on_click(cx.listener(|app, _, window, cx| {
             window.focus(&app.ground, cx);
             app.change_compare(cx, |c| c.playing ^= true)
@@ -511,7 +516,8 @@ fn options(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<Mic
             toggle("compare-equal", "Same loudness", compare.equal, on_rack(theme::live()), cx, |app, cx| {
                 app.change_compare(cx, |c| c.equal ^= true)
             })
-            .tooltip(tip("The louder of two sounds seems the better one. On: all play equally loud. Off: as loud as callers get them.")),
+            .tooltip(tip("The louder of two sounds seems the better one. On: all play equally loud. Off: as loud as callers get them. \
+             The numbers on the cards are how loud callers get them, in both cases.")),
         )
         .child(div().flex_1())
         .when(!small && there, |s| {
@@ -584,7 +590,7 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
     let foot = div().flex().flex_none().items_center().gap_3().h(px(30.)).child(
         div().flex().flex_1().min_w_0().items_center().gap_3().text_size(px(13.)).children(heard.filter(|_| !hidden).map(|h| {
             let used = app.state.compare.ready.get(&app.sound_name().0).map(|h| h.lufs);
-            facts(h, small, used.filter(|_| !in_use), quietest(app) == Some(name.as_str()))
+            facts(h, small, crate::editors::wide(window), used.filter(|_| !in_use), quietest(app) == Some(name.as_str()))
         })),
     );
     let pick = name.clone();
@@ -641,7 +647,22 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
         }))
         .child(head)
         .when(!small && !hidden, |s| s.child(div().flex_none().text_size(px(14.)).line_height(px(18.)).truncate().opacity(0.88).child(what)))
-        .when(there, |s| s.child(picture).child(foot))
+        .when(there, |s| {
+            let tone = (crate::editors::wide(window) && !hidden).then(|| {
+                let eq = &whole.studio.eq;
+                let bands = if whole.studio.on && eq.on { eq.bands } else { xdm100_core::studio::Eq::default().bands };
+                div()
+                    .id("tone")
+                    .flex_none()
+                    .w(px(110.))
+                    .rounded_sm()
+                    .bg(theme::well())
+                    .p(px(5.))
+                    .tooltip(tip("What its equaliser does to the tone, from low notes on the left to high ones on the right."))
+                    .child(crate::studio_view::small_curve(None, bands).size_full())
+            });
+            s.child(div().flex().flex_1().min_h(px(30.)).gap(px(6.)).child(picture.min_w_0()).children(tone)).child(foot)
+        })
         .when(!there && !small, |s| s.child(settings(whole, window)))
 }
 
@@ -679,7 +700,7 @@ fn quietest(app: &MicApp) -> Option<&str> {
 }
 
 /// What the ear should notice, in numbers. `used` is how loud the sound in use is, for all others.
-fn facts(heard: &Heard, small: bool, used: Option<f32>, best: bool) -> Stateful<Div> {
+fn facts(heard: &Heard, small: bool, wide: bool, used: Option<f32>, best: bool) -> Stateful<Div> {
     let cuts = heard.lost > CUTS;
     let under = heard.lufs - heard.room;
     let words = if cuts {
@@ -697,6 +718,8 @@ fn facts(heard: &Heard, small: bool, used: Option<f32>, best: bool) -> Stateful<
         .when(!cuts || !small, |s| {
             let more = used.map(|used| (heard.lufs.round() - used.round()) as i32);
             let words = match more {
+                Some(0) if wide => format!("Voice {:.0} dB, as loud as now", heard.lufs),
+                Some(more) if wide => format!("Voice {:.0} dB, {} dB {}", heard.lufs, more.abs(), if more > 0 { "louder" } else { "quieter" }),
                 Some(0) => "Voice as loud as now".to_owned(),
                 Some(more) => format!("Voice {} dB {}", more.abs(), if more > 0 { "louder" } else { "quieter" }),
                 None => format!("Voice {:.0} dB", heard.lufs),

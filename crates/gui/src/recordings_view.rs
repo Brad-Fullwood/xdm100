@@ -37,14 +37,21 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let entry = app.recording();
     let making = app.state.recorder.recording && !(app.beside_take && entry.is_some());
     if let Some(entry) = entry.filter(|_| page::grand(window) && !making && !app.reading.is_bare()) {
+        let huge = crate::header::huge(window);
         // The wave over the whole width, and under it the text with what belongs to it.
-        let wave = panel().gap_4().child(head(app, Some(entry), vec![], window, cx)).child(listen(app, entry, 170., cx));
+        let wave = panel().gap_4().child(head(app, Some(entry), vec![], window, cx)).child(listen(app, entry, if huge { 280. } else { 170. }, cx));
         let text = panel().child(
             transcript_view::render(app, entry, window, cx).pt_0().border_0().id("what-was-said").anchor_scroll(Some(app.finding.text.clone())),
         );
         let share = (!app.state.recorder.recording || app.beside_take).then(|| share(app, entry, false, cx).flex_none());
-        let after = followup_view::card(app, entry, window, cx);
-        let side = after.into_iter().chain(share).chain([about(entry, cx).flex_none()]);
+        let after = followup_view::card(app, entry, window, cx).map(|(card, _)| filled(card));
+        let about = about(entry, cx).flex_none();
+        let side: Vec<Div> = if huge {
+            let pair = div().flex().flex_none().gap(px(16.)).children(share.map(|s| s.flex_1().min_w_0())).child(about.flex_1().min_w_0());
+            after.into_iter().chain([pair]).collect()
+        } else {
+            after.into_iter().chain(share).chain([about]).collect()
+        };
         return page::columns().child(library_column(app, window, cx)).child(
             page::column("library-main", None)
                 .child(wave.flex_none())
@@ -536,8 +543,18 @@ pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, cx: &mut Contex
             app.send(Request::PlayRecording(Some(sound.clone())))
         })
     };
+    let still = app.state.recorder.recording && played.is_none();
+    let now = played.map_or(0.0, |p| p as f64 * length);
+    let hop = |id: &'static str, name: &'static str, by: f64, what: &'static str, cx: &mut Context<MicApp>| {
+        button(id, None, name, Look::Quiet, cx, move |app, _, _| app.play_from((now + by).clamp(0.0, (length - 0.1).max(0.0)))).tooltip(tip(what))
+    };
+    let hops = (!still && length > 20.0).then(|| {
+        div().flex().gap_1()
+            .child(hop("play-back", "-10 s", -10.0, "Ten seconds back", cx))
+            .child(hop("play-on", "+10 s", 10.0, "Ten seconds on", cx))
+    });
     let time = format!("{} / {}", duration(played.map_or(0.0, |p| p as f64 * length)), duration(length));
-    let mut row = div().flex().flex_wrap().items_center().gap_2().child(play.min_h(px(36.)).px(px(16.))).child(title(time, 21.).mx_2());
+    let mut row = div().flex().flex_wrap().items_center().gap_2().child(play.min_h(px(36.)).px(px(16.))).children(hops).child(title(time, 21.).mx_2());
     for (i, marker) in entry.markers.iter().enumerate() {
         let at = marker.time_secs;
         let marks::Named { label, from } = marks::name(marker, i, app.reading.transcript.as_ref());
@@ -555,7 +572,11 @@ pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, cx: &mut Contex
         .gap_2()
         .child(wave)
         .child(ruler)
-        .child(row.child(div().flex_1()).child(div().text_color(theme::dim()).children(describe_loudness(entry))))
+        .child(row.child(div().flex_1()).child(div().text_color(theme::dim()).children(describe_loudness(entry).map(|words| {
+            // What to do about it stands on the same page.
+            let louder = entry.loudness.is_some_and(|l| l > -60.0 && l < -20.0 && app.export_target().loudness().0 > l + 2.0);
+            if louder { format!("{words}. Save a copy makes it louder.") } else { words }
+        }))))
 }
 
 fn service(preset: ExportPreset) -> &'static str {

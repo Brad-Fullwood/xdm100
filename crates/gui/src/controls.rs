@@ -440,12 +440,13 @@ pub fn dial_in(
         .items_center()
         .w(px(if wide < DIAL_WIDTH { wide } else { (diameter + 20.0).max(wide) }))
         .py_1()
-        .when(value.is_none(), |s| s.opacity(0.85))
         .child(
+            // Only the dial is dimmed: its words stay as easy to read as any others.
             canvas(|_, _, _| (), move |area, (), window, _| {
                 paint_dial(area, position, from, skin, window)
             })
-            .size(px(diameter)),
+            .size(px(diameter))
+            .when(value.is_none(), |s| s.opacity(0.85)),
         )
         .child(
             div()
@@ -630,6 +631,25 @@ pub fn led_row(level: f32, held: f32) -> Div {
                     size(px(PITCH - 2.), area.size.height),
                 );
                 window.paint_quad(fill(segment, led(i, count, level, held)).corner_radii(px(1.)));
+            }
+        })
+        .w_full()
+        .h(px(9.)),
+    )
+}
+
+/// The same in one colour, where two people have a meter each and the colour says who it is. Too loud is still red.
+pub fn led_row_in(colour: Hsla, level: f32) -> Div {
+    div().w_full().p(px(3.)).rounded_sm().bg(theme::well()).child(
+        canvas(|_, _, _| (), move |area, (), window, _| {
+            const PITCH: f32 = 8.0;
+            let count = (f32::from(area.size.width) / PITCH) as usize;
+            for i in 0..count {
+                let from = -60.0 + 60.0 * i as f32 / count as f32;
+                let shade = if from > -3.0 { theme::red() } else { colour };
+                let segment =
+                    Bounds::new(point(area.left() + px(i as f32 * PITCH), area.top()), size(px(PITCH - 2.), area.size.height));
+                window.paint_quad(fill(segment, shade.opacity(if level > from { 1.0 } else { 0.14 })).corner_radii(px(1.)));
             }
         })
         .w_full()
