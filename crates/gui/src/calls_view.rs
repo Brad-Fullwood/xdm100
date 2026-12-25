@@ -189,10 +189,11 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let history = &app.finding.call_history;
     let more = history.max_offset().y + history.offset().y > px(4.);
     let fade = gpui::linear_gradient(180., gpui::linear_color_stop(theme::panel().opacity(0.), 0.), gpui::linear_color_stop(theme::panel(), 1.));
-    // The settings stand in place of the list, under the button that opens them, so that the call stays as it was.
+    // The settings stand at the top of the list column, so that the call stays as it was. The list goes on under them
+    // where there is room for both.
     let (mut setup, mut list) = (setup, list);
     if !empty && let Some(setup) = setup.take() {
-        list = setup.flex_none();
+        list = if tall { filled(div().flex().flex_col().gap_4()).child(setup.flex_none()).child(list) } else { setup.flex_none() };
     }
     let list = div().relative().flex_none().w(px(left)).h_full()
         .child(page::column("calls-list", Some(left))
@@ -507,7 +508,7 @@ fn keeping(call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div {
                 .when(!small, |s| s.child(div().min_w_0().child(title(match call.notes_from {
                     Some(from) => format!("Recording {}", duration((call.secs - from).max(0.))),
                     None => "Recording".into(),
-                }, 18.))))
+                }, 18.)).child(div().text_size(px(13.)).child("To play and read after the call"))))
                 .tooltip(tip("The sound of this call is being kept. When the call ends, you can play and read it here, with you and them as separate files.")),
         )
         .child(
@@ -878,7 +879,7 @@ fn history(app: &MicApp, small: bool, compact: bool, tall: bool, cx: &mut Contex
                 .when(!small && !matches!(shown(app), Shown::Nothing), |s| s.child(settings_button(app, false, cx)))
                 .when(!app.past_calls.is_empty() && app.confirm != Some(Confirm::ClearCalls), |s| {
                     s.child(
-                        button("calls-clear", Some("trash-2"), "", Look::Quiet, cx, |app, _, cx| {
+                        button("calls-clear", Some("trash-2"), "Clear", Look::Quiet, cx, |app, _, cx| {
                             app.confirm = Some(Confirm::ClearCalls);
                             cx.notify();
                         })

@@ -508,7 +508,7 @@ fn line(app: &MicApp, found: &Finding, small: bool) -> Div {
                 .child(div().flex_1().min_w_0().text_size(px(14.)).line_height(px(21.)).child(found.heard.clone()))
                 .child(div().flex_none().text_size(px(13.5)).line_height(px(21.)).text_color(colour).child(grade)),
         )
-        .when(found.grade == Grade::Poor || colour == theme::amber(), |s| {
+        .when(matches!(grade, "Needs you" | "Could be better"), |s| {
             s.child(div().pl(px(if small { 85. } else { 97. })).pb_1().text_size(px(14.)).line_height(px(18.)).text_color(theme::dim()).child(found.advice.clone()))
         })
         .when(found.what == "Tone" && app.in_use().studio.eq.on, |s| s.child(old_and_new(app, 32.)))
@@ -519,7 +519,9 @@ fn judged(found: &Finding, waits: bool) -> (Hsla, &'static str) {
     match found.grade {
         Grade::Good => (theme::live(), "Good"),
         // What the new sound takes care of asks nothing of anyone.
-        Grade::Fair if matches!(found.what.as_str(), "Noise" | "Tone" | "S sounds") => (theme::live(), if waits { "Will fix" } else { "Fixed" }),
+        Grade::Fair if matches!(found.what.as_str(), "Noise" | "Tone" | "S sounds") => {
+            if waits { (theme::amber(), "Will fix") } else { (theme::live(), "Fixed") }
+        },
         // The computer makes up what little is missing, and the lamp beside the gain is green for it too.
         Grade::Fair if found.what == "Level" && found.heard.starts_with("Loud enough") => (theme::live(), "Good"),
         Grade::Fair => (theme::amber(), "Could be better"),

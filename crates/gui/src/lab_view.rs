@@ -118,6 +118,7 @@ fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let (land, clock, ground) = (lab.land.clone(), app.clock(), [0.070, 0.063, 0.058]);
     let there = lab.live || lab.study.as_ref().is_some_and(|s| s.error.is_none());
     let words = if lab.live { vec![] } else { words(app) };
+    let others = if lab.live { None } else { others(app) };
     let hover = lab.hover.filter(|_| there);
     let live = lab.live;
     let secs = lab.study.as_ref().map_or(PART, |s| s.secs);
@@ -126,7 +127,7 @@ fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         let mut land = land.borrow_mut();
         land.paint(area, clock, ground, window);
         if there {
-            paint_words(&land, &words, live, from, secs, window, cx);
+            paint_words(&land, &words, others.as_ref(), live, [from, secs], window, cx);
         }
         if let Some([x, y]) = hover.and_then(|at| land.surface(at)) {
             let centre = area.origin + point(px(x), px(y));
@@ -389,6 +390,20 @@ fn place(app: &MicApp, [time, note]: [f32; 2]) -> Div {
         .children(change.map(|c| div().text_size(px(15.)).text_color(theme::dim()).child(c)))
 }
 
+/// Seconds without a word of the side that is heard, before the picture says who talks there.
+const QUIET: f32 = 2.0;
+
+/// What to call the other side of a call, and when it says something in the part on screen.
+type Others = (SharedString, Vec<[f32; 2]>);
+
+fn others(app: &MicApp) -> Option<Others> {
+    let (study, transcript) = (app.lab.study.as_ref()?, app.reading.transcript.as_ref()?);
+    let heard = study.speaker?;
+    let told = if heard == Who::You { "They talk" } else { "You talk" };
+    let said = transcript.said.iter().filter(|said| said.who.is_some_and(|who| who != heard)).flat_map(|said| &said.words);
+    Some((told.into(), said.map(|w| [(w.start - study.from) as f32, (w.end - study.from) as f32]).collect()))
+}
+
 /// The words said in the part on screen: text, start and end in seconds of the part.
 fn words(app: &MicApp) -> Vec<(SharedString, f32, f32)> {
     let (Some(study), Some(transcript)) = (&app.lab.study, &app.reading.transcript) else { return vec![] };
@@ -445,7 +460,7 @@ pub fn paint_edges(land: &Land, part: Option<(Hsla, [f64; 2])>, window: &mut Win
             window.paint_quad(fill(line, colour.opacity(0.8)));
         }
     }
-    paint_words(land, &[], true, 0.0, 1.0, window, cx);
+    paint_words(land, &[], None, true, [0.0, 1.0], window, cx);
 }
 
 /// Where the names of the pitches start, from the left of the picture: clear of the hills in front.
@@ -473,7 +488,7 @@ fn spread(words: &[(f32, f32)], gap: f32, room: [f32; 2]) -> Option<Vec<f32>> {
 }
 
 /// Words along the front edge, and what the edges mean.
-fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from: f64, secs: f64, window: &mut Window, cx: &mut App) {
+fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], others: Option<&Others>, live: bool, [from, secs]: [f64; 2], window: &mut Window, cx: &mut App) {
     let Some(camera) = land.camera else { return };
     let (left, top) = (f32::from(land.area.left()), f32::from(land.area.top()));
     let on = |time: f32, note: f32, height: f32| {
@@ -544,7 +559,16 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], live: bool, from
     for (i, phrase) in phrases.iter().enumerate() {
         let [x, y] = front(phrase[0].1);
         let x = x.max(left + 8.0);
-        let end = phrases.get(i + 1).map_or(edge, |next| front(next[0].1)[0] - 14.0);
+        let next = phrases.get(i + 1).map(|next| next[0].1);
+        let mut end = next.map_or(edge, |next| front(next)[0] - 14.0);
+        // A long gap in one side of a call is the other side talking.
+        let quiet = phrase[phrase.len() - 1].2;
+        if let (Some(next), Some((told, said))) = (next, others) && next - quiet > QUIET && said.iter().any(|[a, b]| *a < next && *b > quiet) {
+            let wide = text_width(told, 14.5, window);
+            let [middle, low] = front((quiet + next) / 2.0);
+            paint_text(told.clone(), 14.5, theme::dim(), [middle - wide / 2.0, low + 5.0], window, cx);
+            end = middle - wide / 2.0 - 14.0;
+        }
         let wide: Vec<_> = phrase.iter().map(|w| (front((w.1 + w.2) / 2.0)[0], text_width(&w.0, points, window))).collect();
         if let Some(places) = spread(&wide, gap, [x, end]) {
             for ((text, start, end), x) in phrase.iter().zip(places) {

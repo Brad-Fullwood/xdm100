@@ -587,12 +587,15 @@ pub fn render(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Co
                 "Get the text of this recording, to read along, search in, and cut words out of \
                  the copies you share. It is made on this computer and nothing is sent anywhere."
             };
+            let grand = crate::page::grand(window) && app.page == Page::Recordings;
             let make = if empty.is_some() { "Try again" } else { "Make a transcript" };
-            section
-                .child(title("What was said", 21.))
-                .child(note(story))
-                .children(failed)
-                .child(if ready {
+            // The rest of a large page is this offer, in the place where the text will stand.
+            let section = if grand {
+                filled(section).child(title("What was said", 21.)).children(failed)
+            } else {
+                section.child(title("What was said", 21.)).child(note(story)).children(failed)
+            };
+            let offer = if ready {
                     div().flex().flex_wrap().items_center().gap_4()
                         .child(button("transcribe", Some("captions"), make, Look::Lit(theme::live()), cx, move |app, _, _| {
                             app.send(Request::Transcribe(dir.clone()))
@@ -608,7 +611,17 @@ pub fn render(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Co
                             app.open_page(Page::Dictation, cx)
                         }))
                         .child(note(more))
-                })
+                };
+            if !grand {
+                return section.child(offer);
+            }
+            section.child(
+                filled(div().debug_selector(|| "offer-transcript".into()).flex().flex_col().items_center().justify_center().gap_5().p_6().rounded_md().bg(theme::well()))
+                    .child(icon("captions", 56., theme::live()))
+                    .child(title(if empty.is_some() { "No words were found" } else { "Read what you said" }, 34.))
+                    .child(div().max_w(px(620.)).text_center().text_size(px(17.)).line_height(px(26.)).text_color(theme::dim()).child(story))
+                    .child(offer.justify_center()),
+            )
         }
     }
 }
@@ -620,12 +633,13 @@ pub fn always(app: &MicApp, id: &'static str, cx: &mut Context<MicApp>) -> gpui:
     })
 }
 
-/// Whether the whole text has room in the Library of a large monitor, under the wave.
+/// Whether the whole text has room in the Library of a large monitor, under the wave, and leaves a good part of it. A
+/// text that nearly fills it gets a box to the foot of the window.
 pub fn fits(app: &MicApp, window: &Window) -> bool {
     crate::page::grand(window)
         && app.page == Page::Recordings
         && app.reading.height > 0.
-        && app.reading.height < f32::from(window.viewport_size().height) - if crate::header::huge(window) { 750. } else { 640. }
+        && app.reading.height < f32::from(window.viewport_size().height) - if crate::header::huge(window) { 950. } else { 840. }
 }
 
 fn pane(
@@ -717,7 +731,7 @@ fn tools(app: &MicApp, transcript: &Transcript, length: f64, cx: &mut Context<Mi
     let count = chosen.iter().map(|w| w.len()).sum::<usize>();
     let any = |cut: bool| chosen.iter().copied().flatten().any(|w| is_cut(&transcript.cuts, w) == cut);
     let selection = if count == 0 {
-        line().child(note("Click or drag over words to leave them out of the copies you save. While it plays, a click jumps to that word."))
+        line().child(note("Click or drag over words to leave them out of copies. While it plays, a click jumps there."))
     } else {
         line()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(counted(count, "word chosen", "words chosen")))

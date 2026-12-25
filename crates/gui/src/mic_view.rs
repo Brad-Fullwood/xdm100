@@ -97,7 +97,8 @@ pub fn input(app: &MicApp, xdm: bool, small: bool, low: bool, tall: bool, cx: &m
                 .tooltip(tip("Removes the low rumble of desks, fans and traffic below this pitch. Voices start above it."))
                 .child("Cut rumble"),
         )
-        .child(rumble_choice(app, cx));
+        // The set-up turns it off to hear the plain mic, and it comes back by itself.
+        .child(if setting_up && app.before_tune.is_some() { div().child(on_paint(blocked("rumble-later", "Paused", "The set-up listens to the plain mic. Your choice comes back by itself"))) } else { rumble_choice(app, cx) });
     let plate = plate(theme::cream()).px(px(18.)).py(px(if small { 10. } else { 14. })).gap(px(if small { 6. } else { 10. }));
     if small {
         // One row, so that the open step follows at once. The rumble has a card of its own.

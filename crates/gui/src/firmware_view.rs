@@ -105,11 +105,11 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let computer = panel()
         .child(title("Sound processing on this computer", 22.))
         .child(toggle("studio", "Process microphone for all apps", app.studio.on, on_rack(theme::live()), cx, crate::studio_view::flip_all))
-        .child(note("The steps De-noise, De-esser, Equaliser and Steady. Off, only these steps stop. The steps inside the mic still run.").max_w_full())
+        .child(note("The steps De-noise, De-esser, Equaliser and Steady. Turning this off stops only these steps. The steps inside the mic still run.").max_w_full())
         .child(note("It delays your voice by 62 milliseconds, too little to notice in a call.").max_w_full());
     let tall = page::tall(window);
     let shows_log = !small && (tall || width == Width::Large);
-    let log = (!shows_log && app.show_log).then(|| lately(app, false, cx));
+    let log = (!shows_log && app.show_log).then(|| lately(app, false, false, cx));
     let state = std::iter::once(first).chain(update).chain([health(app, small, !shows_log, cx)]).chain(log);
     let sound = [computer, knob, recordings(app, cx), speech(app, cx)];
     // Folded, one card stands for both kinds of keys.
@@ -123,19 +123,25 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     // Every panel is as high as what it holds. Only the log takes the room that is left.
     let stand = |id: &'static str, width: Option<f32>, parts: Vec<Div>| page::column(id, width).children(parts.into_iter().map(|p| p.flex_none()));
     if tall {
-        let column = |parts: Vec<Div>| div().flex().flex_col().flex_1().min_w_0().gap_4().children(parts.into_iter().map(|p| p.flex_none()));
+        // The last card of a short column runs on to the foot of the longest one.
+        let column = |mut parts: Vec<Div>| {
+            let last = parts.pop().map(page::filled);
+            div().flex().flex_col().flex_1().min_w_0().gap_4().children(parts.into_iter().map(|p| p.flex_none())).children(last)
+        };
         let [keys, commands, about] = help;
         // How it is, what is set, and what is only read. Half a monitor has the keys under how it is.
         let columns = if width == Width::Large {
-            vec![column(state.chain(about).collect()), column(sound.into()), column(keys.into_iter().chain(commands).collect())]
+            let [computer, knob, recordings, speech] = sound;
+            let set = [computer, knob, recordings].into_iter().chain(about).collect();
+            vec![column(state.chain([speech]).collect()), column(set), column(keys.into_iter().chain(commands).collect())]
         } else {
             vec![column(state.chain(keys).collect()), column(sound.into_iter().chain(commands).chain(about).collect())]
         };
         // The log stands under them and takes the height that is left.
         return div().size_full().flex().justify_center().child(
             page::column("settings-main", None).max_w(px(2400.))
-                .child(div().flex().flex_none().items_start().gap_4().children(columns))
-                .child(lately(app, true, cx)).scrolls("settings-main"),
+                .child(div().flex().flex_none().gap_4().children(columns))
+                .child(lately(app, true, width == Width::Large, cx)).scrolls("settings-main"),
         );
     }
     if width == Width::Middle {
@@ -147,7 +153,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .child(stand("settings-main", None, left).scrolls("settings-main"))
             .child(stand("settings-keys", Some(500.), right).scrolls("settings-keys"));
     }
-    let state = stand("settings-main", None, state.collect()).child(lately(app, true, cx)).scrolls("settings-main");
+    let state = stand("settings-main", None, state.collect()).child(lately(app, true, false, cx)).scrolls("settings-main");
     let [keys_card, commands_card, about_card] = help;
     let middle = sound.into_iter().chain(about_card).collect();
     page::columns()
@@ -225,13 +231,18 @@ const NEWEST: usize = 60;
 
 /// What the program in the background wrote down, newest first. Problems alone take only the height they need.
 /// The rest `fills` the height that is left, or has one of its own among other cards.
-fn lately(app: &MicApp, fills: bool, cx: &mut Context<MicApp>) -> Div {
+/// With `abreast` the days stand beside each other, as a line of the log is short.
+fn lately(app: &MicApp, fills: bool, abreast: bool, cx: &mut Context<MicApp>) -> Div {
     let problems = app.log_problems;
-    let mut rows = Vec::new();
+    let mut days: Vec<Vec<Div>> = vec![vec![]];
     let mut last_day = String::new();
     for (i, (when, says)) in app.facts.lately.iter().enumerate().filter(|(i, (_, says))| if problems { is_problem(says) } else { *i < NEWEST }) {
         let (day, clock) = log_day_time(when);
         if !day.is_empty() && day != last_day {
+            if abreast && !last_day.is_empty() {
+                days.push(vec![]);
+            }
+            let rows = days.last_mut().expect("starts with one");
             rows.push(
                 div()
                     .flex_none()
@@ -245,7 +256,7 @@ fn lately(app: &MicApp, fills: bool, cx: &mut Context<MicApp>) -> Div {
             last_day = day;
         }
         let warn = is_problem(says);
-        rows.push(
+        days.last_mut().expect("starts with one").push(
             div()
                 .debug_selector(move || format!("log-line-{i}"))
                 .flex()
@@ -268,7 +279,7 @@ fn lately(app: &MicApp, fills: bool, cx: &mut Context<MicApp>) -> Div {
         app.log_problems = !problems;
         cx.notify();
     });
-    let empty = rows.is_empty();
+    let empty = days.iter().all(Vec::is_empty);
     let whole = !problems && fills;
     let list = div()
         .id("lately")
@@ -280,7 +291,10 @@ fn lately(app: &MicApp, fills: bool, cx: &mut Context<MicApp>) -> Div {
         .px_3()
         .pt_1()
         .text_size(px(14.5))
-        .children(rows)
+        .map(|s| {
+            let columns = days.into_iter().map(|rows| div().flex().flex_col().flex_1().min_w_0().children(rows));
+            s.child(div().flex().flex_none().gap(px(36.)).children(columns))
+        })
         .when(empty, |s| s.child(div().py_2().child(note(empty_note))))
         .scrolls("lately");
     let fade = div()
@@ -371,8 +385,8 @@ fn health(app: &MicApp, small: bool, with_log: bool, cx: &mut Context<MicApp>) -
         m => format!("{} h {} min", m / 60, m % 60),
     };
     let times = |n: u32| match n {
-        1 => "Once".to_owned(),
-        2 => "Twice".to_owned(),
+        1 => "once".to_owned(),
+        2 => "twice".to_owned(),
         n => format!("{n} times"),
     };
     let when = kept.last.map(|last| {
@@ -387,8 +401,8 @@ fn health(app: &MicApp, small: bool, with_log: bool, cx: &mut Context<MicApp>) -
         (0, 0) if kept.minutes == 0 && app.studio.on && !ours.is_empty() => (good, "None so far.".to_owned()),
         (0, 0) if kept.minutes == 0 => (quiet, "None. They are counted while an app listens and the sound processing is on.".to_owned()),
         (0, 0) => (good, format!("None in {time} of listening.")),
-        (0, noisy) => (bad, format!("{} in {time} some noise got through{when}, because this computer was too busy. Your voice was never cut.", times(noisy))),
-        (breaks, _) => (bad, format!("{} in {time} your voice was cut{when}. This computer was too busy.", times(breaks))),
+        (0, noisy) => (bad, format!("Some noise got through {} in {time}{when}, because this computer was too busy. Your voice was never cut.", times(noisy))),
+        (breaks, _) => (bad, format!("Your voice cut out {} in {time}{when}. This computer was too busy.", times(breaks))),
     };
     // What takes the most work can be turned down or off, which is the one thing to do about it here.
     let lighter = (state == bad && app.studio.on && app.studio.clean.on).then(|| {

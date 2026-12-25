@@ -345,7 +345,7 @@ fn a_point_of_the_equaliser_is_picked_by_name_and_its_picture_is_widened(cx: &mu
     click(cx, "pick-band-3");
     app.read_with(cx, |app, _| assert_eq!(app.band, 3));
     let far = app.read_with(cx, |app, _| app.eq_far);
-    click(cx, "eq-reach");
+    click(cx, if far { "eq-reach-0" } else { "eq-reach-1" });
     app.read_with(cx, |app, _| assert!(app.eq_far != far));
 }
 

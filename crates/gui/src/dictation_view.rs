@@ -109,7 +109,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 // The tools stand under the paper instead of beside a lot of nothing.
                 return div().size_full().flex().justify_center().child(
                     div().flex().flex_col().gap_4().w_full().h_full().max_w(px(1960.))
-                        .child(start.flex_grow_1().max_h(px(660.)))
+                        .child(start)
                         .child(paper(sheet(app, empty, true, window, cx)))
                         .child(
                             div().flex().flex_none().gap_4()
@@ -126,7 +126,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             // Keep Start and Stop in reach while the passage history scrolls.
             let side = if width == Width::Large { 516. } else if header::tight(window) { 390. } else { 424. };
             let main = div().flex().flex_col().gap_4().flex_1().min_w_0().min_h_0()
-                .child(start.flex_grow_1().max_h(px(420.)))
+                .child(start)
                 .child(paper);
             div().size_full().flex().justify_center().child(
                 page::columns()
@@ -145,9 +145,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     }
 }
 
-/// It ends where its words end, and scrolls when they need more than the window has. The live picture takes the rest.
+/// All the height that the buttons leave. It scrolls when the words need more.
 fn paper(sheet: Div) -> Stateful<Div> {
-    div().id("dictate-main").flex().flex_col().flex_initial().min_h_0().child(sheet.flex_none()).scrolls("dictate-main")
+    div().id("dictate-main").flex().flex_col().flex_1().min_h_0().child(page::filled(sheet)).scrolls("dictate-main")
 }
 
 fn module(name: &'static str, story: &'static str) -> Div {
@@ -465,7 +465,7 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
             .child(line())
             .child(steps(types, header::low(window), if header::tight(window) { 0.75 } else if Width::of(window) == Width::Middle { 0.9 } else { scale }))
             .child(line())
-            .child(example(!compact, scale))
+            .child(example(!compact, scale).flex_grow_1())
             .child(div().text_size(px(14.)).text_color(soft()).child("Punctuation and capitals are automatic in 25 languages. What you say takes the place of this page, the newest first."));
     }
     let find = if on {
@@ -683,7 +683,7 @@ fn passage(app: &MicApp, i: Option<usize>, said: &Passage, size: f32, roomy: boo
             body.child(marked)
         }
     };
-    // Never wider than a line that is easy to read, with the buttons at its end.
+    // Never wider than a line that is easy to read.
     let body = body.max_w(px(1240.)).when(live, |s| s.child(hearing_you(app, size)));
     div()
         .debug_selector(move || row)
@@ -692,7 +692,7 @@ fn passage(app: &MicApp, i: Option<usize>, said: &Passage, size: f32, roomy: boo
         .border_t_1()
         .border_color(theme::mix(theme::cream(), theme::ink(), 0.2))
         .map(|s| if roomy {
-            s.gap_4().child(time).child(body).child(tools)
+            s.gap_4().child(time).child(div().flex_1().min_w_0().child(body)).child(tools)
         } else {
             s.flex_col().gap_2().child(div().flex().items_center().child(time.flex_1()).child(tools)).child(body.flex_none())
         })
@@ -845,13 +845,13 @@ fn example(roomy: bool, scale: f32) -> Div {
     div()
         .flex()
         .flex_wrap()
-        .items_start()
         .debug_selector(|| "dictate-example".into())
         .gap(px(24.))
         .child(side("You say").child(said))
         .child(
             side("It writes").child(
                 words(written)
+                    .flex_1()
                     .p(px(18. * scale))
                     .rounded_md()
                     .bg(theme::mix(theme::cream(), gpui::white(), 0.6))
@@ -876,7 +876,7 @@ fn commands() -> Div {
         .child(title("Say it while you dictate", 22.))
         .child(say("new line", "Goes to the next line"))
         .child(say("new paragraph", "Leaves an empty line"))
-        .child(note("Punctuation and capitals are automatic in 25 languages."))
+        .child(note("Punctuation and capitals are automatic in 25 languages. To take something back, press Fix or the bin beside it."))
 }
 
 fn vocabulary(app: &MicApp, shown: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {

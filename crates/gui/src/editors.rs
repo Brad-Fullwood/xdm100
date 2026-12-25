@@ -390,6 +390,11 @@ fn sums(app: &MicApp, step: Step) -> Div {
                 .flex_1()
                 .min_h_0()
                 .tooltip(tip("How often you had each loudness. A narrow hill is an even voice, and a hill further right is a louder one."))
+                .flex_col()
+                .rounded_md()
+                .bg(theme::well())
+                .text_color(theme::text())
+                .child(title("How often you were this loud", 18.).flex_none().px_3().pt_2())
                 .child(picture.build().flex_1().min_w_0()),
         )
 }
@@ -419,7 +424,7 @@ pub fn outcome(app: &MicApp) -> [(&'static str, String, String); 3] {
     let spread = two(&|i| past.spread(|r| r.ends()[i]));
     let mut even = say(spread, apart, "closer, which is good");
     if spread.is_some_and(|[a, b]| (b.round() - a.round()).abs() < 3.0) {
-        even.1 = "About the same. Smaller is more even.".into();
+        even.1 = "Smaller is more even.".into();
     }
     [("Your words", words.0, words.1), ("Between words", room.0, room.1), ("Gap, loud to soft words", even.0, even.1)]
 }
@@ -683,7 +688,7 @@ pub fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &
     // Small changes get the whole height, until a large one needs it.
     let cut = |of: fn(&history::Reading) -> f32, bottom: f32| {
         let bottom = if app.history.borrow().deepest(of) < -bottom / 2.0 - 0.5 { bottom / 2.0 } else { bottom };
-        Change { of, top: 0.0, bottom, colour, marks: false }
+        Change { of: Box::new(of), top: 0.0, bottom, colour, marks: false }
     };
     // The computer measures the voice before its first step and after its last, so what a step in
     // between leaves is worked out from what it says it does.
@@ -697,9 +702,19 @@ pub fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &
                 let [plain, heard] = r.ends();
                 if plain < FLOOR { 0.0 } else { (heard.max(FLOOR) - plain).clamp(-24.0, 24.0) }
             };
-            (view(history::Reading::ends), Change { of, top: 24.0, bottom: -24.0, colour, marks: false })
+            (view(history::Reading::ends), Change { of: Box::new(of), top: 24.0, bottom: -24.0, colour, marks: false })
         }
-        _ => (view(|r| [r.studio[1] - r.steady, r.studio[1]]), Change { of: |r| r.steady, top: 12.0, bottom: -12.0, colour, marks: false }),
+        _ => (view(|r| [r.studio[1] - r.steady, r.studio[1]]), Change { of: Box::new(|r| r.steady), top: 12.0, bottom: -12.0, colour, marks: false }),
+    };
+    // What a gate that is off would take, at the threshold it has now.
+    let would = (step == Step::Gate && !on).then(|| app.sound().get(GateThreshold) as f32);
+    let change = match would {
+        Some(under) => {
+            let range = app.sound().get(GateRange) as f32;
+            let of = move |r: &history::Reading| if r.input > FLOOR && r.input < under { -range } else { 0.0 };
+            Change { of: Box::new(of), top: 0.0, bottom: if range < 17.5 { -18.0 } else { -36.0 }, colour: colour.opacity(0.6), marks: false }
+        }
+        None => change,
     };
     let threshold = match step {
         Step::Gate => Some((GateThreshold, "Closes below")),
@@ -731,8 +746,6 @@ pub fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &
         .map(|db| (place(db), if db == 0.0 { "0 dB".into() } else { format!("{}{db:.0}", if db > 0.0 { "+" } else { "" }).into() }))
         .collect();
     let there = app.state.mic.is_some();
-    // What a gate that is off would take, at the threshold it has now.
-    let would = (step == Step::Gate && !on).then(|| app.sound().get(GateThreshold) as f32);
     // Without a mic the last voice does not stay on the screen as if it were heard.
     let past: Shared<history::History> = if there { app.history.clone() } else { Shared::default() };
     let (levels, changes) = (past.clone(), past);
@@ -796,7 +809,7 @@ pub fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &
         }))
         .into_any_element();
     let below = canvas(|_, _, _| (), move |area, (), window, _| {
-        if on {
+        if on || would.is_some() {
             history::paint_change(area, &changes.borrow(), &change, window)
         }
     })
@@ -852,7 +865,6 @@ fn rule_plot(app: &MicApp, step: Step) -> Stateful<Div> {
         (if step == Step::Gate { get(GateThreshold) } else { get(CompressorThreshold) }, get(CompressorRatio), get(CompressorGain), get(GateRange));
     let (gate, on) = (step == Step::Gate, step.is_on(app));
     let out = move |db: f32| match db {
-        _ if !on => db,
         _ if gate && db < threshold => db - range,
         _ if gate => db,
         _ if db > threshold => threshold + (db - threshold) / ratio + gain,
@@ -865,7 +877,7 @@ fn rule_plot(app: &MicApp, step: Step) -> Stateful<Div> {
         .inset_0()
         .into_any_element();
     let frame = Frame {
-        keys: vec![(colour, if on { "Loudness in and out" } else { "Off: out as it came in" }.into())],
+        keys: vec![(colour, if on { "Loudness in and out" } else { "What it does when it is on" }.into())],
         corner: None,
         rows: vec![Row { left: level_marks(false), plot: Some(plot), ..Row::default() }],
         below: vec![(level_height(-48.0), "-48".into()), (level_height(-24.0), "-24".into()), (1.0, "In, dB".into())],

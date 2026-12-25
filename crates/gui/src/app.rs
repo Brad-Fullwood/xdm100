@@ -262,6 +262,8 @@ pub struct MicApp {
     pub(crate) studio: Studio,
     pub(crate) studio_edited: Option<Instant>,
     pub(crate) studio_meters: StudioMeters,
+    /// The pitches of the last ten seconds or so of talking, which stay in a pause.
+    pub(crate) usual: Vec<f32>,
     /// The point of the equaliser that the dials turn.
     pub(crate) band: usize,
     pub(crate) trail: Shared<Trail>,
@@ -462,6 +464,7 @@ impl MicApp {
             studio: Studio::default(),
             studio_edited: None,
             studio_meters: StudioMeters::default(),
+            usual: Vec::new(),
             band: 1,
             trail: Rc::new(RefCell::new(Trail::new())),
             way: hero::screen(),
@@ -686,6 +689,14 @@ impl MicApp {
                 self.follow_solo();
                 self.compare_played = meters.compare;
                 self.studio_meters = meters.studio;
+                let now = &self.studio_meters;
+                if now.peaks[1] > -36.0 && now.voice > 0.5 || now.peaks[1] > -24.0 {
+                    if self.usual.len() == now.after.len() {
+                        self.usual.iter_mut().zip(&now.after).for_each(|(usual, db)| *usual += (db - *usual) * 0.005);
+                    } else {
+                        self.usual = now.after.clone();
+                    }
+                }
                 {
                     let mut lanes = self.lanes.borrow_mut();
                     let mixes = || meters.mixes.iter().map(|(mix, peaks)| (crate::mixer_view::mix_lane(*mix), peaks));

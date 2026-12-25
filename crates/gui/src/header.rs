@@ -215,6 +215,8 @@ fn scale(area: Bounds<Pixels>, live: bool, window: &mut Window, cx: &mut App) {
     // In a short one the ends of the green part come first, and the word stands between them.
     let short = wide < 330.0;
     let marks = [(LOWEST, "-60"), (0.0, "0 dB"), (-36.0, "-36"), (-12.0, "-12"), (-24.0, "-24"), (-48.0, "-48"), (-6.0, "-6")];
+    // Halfway between them, it touches neither.
+    let good = if short { (-14.0, good.1, good.2) } else { good };
     let ends = GOOD.map(|db| (db, if db == GOOD[0] { "-24" } else { "-6" }, theme::live()));
     for (db, words, colour) in ends.into_iter().filter(|_| live && short).chain(live.then_some(good)).chain(marks.map(|(db, words)| (db, words, theme::dim()))) {
         let words = SharedString::from(words);
@@ -231,6 +233,15 @@ fn scale(area: Bounds<Pixels>, live: bool, window: &mut Window, cx: &mut App) {
 /// How loud the last minute was, for a glance at whether you are too quiet or too loud in this call.
 fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
     let levels = app.history.borrow().minute();
+    // In a narrow one the state of the talking stands in place of what the colours mean.
+    let talked: Vec<f32> = levels.iter().copied().filter(|db| *db > GOOD[0]).collect();
+    let part = |over: f32| talked.iter().filter(|db| **db > over).count() as f32 / talked.len().max(1) as f32;
+    let state = match () {
+        _ if !there || talked.len() < 4 => None,
+        _ if part(-1.0) > 0.05 => Some((theme::red(), "too loud")),
+        _ if part(GOOD[1]) > 0.3 => Some((theme::amber(), "close to too loud")),
+        _ => Some((theme::live(), "right")),
+    };
     let words = |text: &'static str| div().text_size(px(11.5)).line_height(px(14.)).text_color(theme::dim()).child(text);
     div()
         .id("minute")
@@ -273,7 +284,8 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
                 s.children([(theme::live(), "right"), (theme::amber(), "close to too loud"), (theme::red(), "distorts")].map(|(colour, name)| {
                     div().flex().items_center().gap_1().child(div().size(px(7.)).rounded_sm().bg(colour)).child(words(name))
                 }))
-            }),
+            })
+            .when_some(state.filter(|_| wide <= 400.0), |s, (colour, name)| s.child(words(name).text_color(colour))),
         ).when(wide > 400.0, |s| s.child(words("30 seconds ago"))).child(words("Now")))
 }
 

@@ -577,14 +577,22 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
             (Some(take), Some(heard)) => {
                 shape(Some(take.heard.shape.clone()), Some(heard.shape.clone()), colour(place), heard.cuts.clone(), None, 3.0).into_any_element()
             }
-            (take, _) => div()
+            // The words are known, only not yet how they come out.
+            (Some(take), None) => div()
+                .size_full()
+                .relative()
+                .child(shape(Some(take.heard.shape.clone()), None, colour(place), vec![], None, 3.0))
+                .child(
+                    div().absolute().inset_0().flex().items_center().justify_center().child(
+                        div().px(px(8.)).rounded_sm().bg(theme::well()).text_color(theme::text()).text_size(px(13.)).child("Working it out"),
+                    ),
+                )
+                .into_any_element(),
+            _ => div()
                 .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(theme::dim())
-                .text_size(px(13.))
-                .when(take.is_some(), |s| s.child("Working it out"))
                 .into_any_element(),
         });
     let foot = div().flex().flex_none().items_center().gap_3().h(px(30.)).child(
@@ -740,12 +748,12 @@ fn facts(heard: &Heard, small: bool, wide: bool, used: Option<f32>, best: bool, 
         .when(!cuts || !small, |s| {
             let more = used.map(|used| (heard.lufs.round() - used.round()) as i32);
             // With the same loudness for all, the numbers are not what the ear hears.
-            let was = if equal { "Voice was" } else { "Voice" };
             let words = match more {
                 Some(0) if wide => format!("Voice {:.0} dB, as loud as now", heard.lufs),
-                Some(more) if wide => format!("{was} {:.0} dB, {} dB {}", heard.lufs, more.abs(), if more > 0 { "louder" } else { "quieter" }),
+                Some(more) if equal && wide => format!("Before matching: {} dB {}", more.abs(), if more > 0 { "louder" } else { "quieter" }),
+                Some(more) if wide => format!("Voice {:.0} dB, {} dB {}", heard.lufs, more.abs(), if more > 0 { "louder" } else { "quieter" }),
                 Some(0) => "Voice as loud as now".to_owned(),
-                Some(more) => format!("{was} {} dB {}", more.abs(), if more > 0 { "louder" } else { "quieter" }),
+                Some(more) => format!("{} {} dB {}", if equal { "Was" } else { "Voice" }, more.abs(), if more > 0 { "louder" } else { "quieter" }),
                 None => format!("Voice {:.0} dB", heard.lufs),
             };
             s.child(div().whitespace_nowrap().child(words))

@@ -402,8 +402,25 @@ fn off(cx: &mut Context<MicApp>) -> Div {
         )
 }
 
-/// The mixes to choose from.
+/// The mixes to choose from, and over the faders of the Call mix whether the call hears them at all.
 fn destinations(app: &MicApp, low: bool, small: bool, cx: &mut Context<MicApp>) -> Div {
+    let unheard = not_on_call_mix(app).filter(|_| !low && app.active_mix == Mix::Chat && app.mixer.output(Mix::Chat).enabled);
+    let unheard = unheard.map(|name| {
+        div()
+            .debug_selector(|| "call-unheard-mix".into())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_3()
+            .gap_y_2()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(theme::mix(theme::panel(), theme::amber(), 0.16))
+            .child(icon("triangle-alert", 20., theme::amber()).flex_none())
+            .child(div().flex_1().min_w(px(200.)).font_weight(FontWeight::SEMIBOLD).child(format!("{name} hears your mic alone, without this mix.")))
+            .children(give_call_mix(app, "give-call-mix", |name| format!("Use this mix in {name}"), cx))
+    });
     let next = EXTRA.into_iter().find(|m| !app.mixer.output(*m).enabled);
     let more = next.filter(|_| app.mixer.output(Mix::Headphones1).enabled).map(|next| {
         button("add-headphones", Some("plus"), "", Look::Quiet, cx, move |app, _, cx| {
@@ -415,7 +432,8 @@ fn destinations(app: &MicApp, low: bool, small: bool, cx: &mut Context<MicApp>) 
         .tooltip(tip("Another pair of headphones on another device, such as a guest's, with a mix of its own."))
     });
     let mixes = shown_mixes(&app.mixer).into_iter().map(|mix| destination(app, mix, low, small, cx).into_any_element());
-    div().flex().flex_wrap().gap_2().children(mixes.collect::<Vec<AnyElement>>()).children(more)
+    let tiles = div().flex().flex_wrap().gap_2().children(mixes.collect::<Vec<AnyElement>>()).children(more);
+    div().flex().flex_col().gap(px(10.)).child(tiles).children(unheard)
 }
 
 fn destination(app: &MicApp, mix: Mix, low: bool, small: bool, cx: &mut Context<MicApp>) -> impl IntoElement {
@@ -1011,7 +1029,7 @@ fn master(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Div {
                 details = details.child(playback_device(app, mix, cx)).child(hears(app, mix, cx));
             }
             if matches!(mix, Mix::Chat | Mix::Stream) {
-                details = details.child(heard_by(app, mix, cx));
+                details = details.child(heard_by(app, mix, fit.low, cx));
             }
             if mix == Mix::Recording {
                 details = details.child(
@@ -1053,7 +1071,7 @@ fn master(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Div {
                 tools = tools.child(playback_device(app, mix, cx)).child(hears(app, mix, cx));
             }
             if matches!(mix, Mix::Chat | Mix::Stream) {
-                tools = tools.child(heard_by(app, mix, cx));
+                tools = tools.child(heard_by(app, mix, fit.low, cx));
             }
             if mix == Mix::Recording {
                 tools = tools.child(
@@ -1099,7 +1117,7 @@ fn master(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Div {
             extras = extras.child(playback_device(app, mix, cx)).child(hears(app, mix, cx));
         }
         if matches!(mix, Mix::Chat | Mix::Stream) {
-            extras = extras.child(heard_by(app, mix, cx));
+            extras = extras.child(heard_by(app, mix, fit.low, cx));
         }
         if mix == Mix::Recording {
             extras = extras.child(
@@ -1156,7 +1174,7 @@ fn master(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Div {
 }
 
 /// Who gets a mix that programs pick as their microphone.
-fn heard_by(app: &MicApp, mix: Mix, cx: &mut Context<MicApp>) -> Div {
+fn heard_by(app: &MicApp, mix: Mix, low: bool, cx: &mut Context<MicApp>) -> Div {
     let names = hear_it(app, mix);
     let small = |words: String| div().text_size(px(13.5)).line_height(px(18.)).text_color(theme::dim()).child(words);
     let block = div().flex().flex_col().items_start().gap_2().child(div().text_size(px(13.)).text_color(theme::dim()).child("Heard by"));
@@ -1170,7 +1188,8 @@ fn heard_by(app: &MicApp, mix: Mix, cx: &mut Context<MicApp>) -> Div {
     match (mix, missed) {
         (Mix::Chat, Some(name)) => div().flex().flex_col().items_start().gap_2()
             .child(small(format!("{name} hears your mic alone.")))
-            .children(give_call_mix(app, "give-call-mix", |name| format!("Use in {name}"), cx).map(|s| s.px_2().text_size(px(13.)))),
+            // On a higher window it stands over the faders.
+            .children(low.then(|| give_call_mix(app, "give-call-mix", |name| format!("Use in {name}"), cx)).flatten().map(|s| s.px_2().text_size(px(13.)))),
         (Mix::Chat, None) => block.child(nobody()).child(small("In the call's settings, choose \"Mixer: Call microphone\".".into())),
         _ => block.child(nobody()).child(small("In OBS, choose \"Mixer: Stream microphone\".".into())),
     }

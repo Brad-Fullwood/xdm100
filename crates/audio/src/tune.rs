@@ -436,7 +436,7 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
             if needed > gain::MAX_DB + 1.5 { Grade::Fair } else { Grade::Good },
             "Level",
             "Loud enough, with no gain left.".into(),
-            format!("{set_gain} Stay at least this close. A hand's width is best."),
+            format!("{set_gain} Stay a hand's width away."),
         )
     } else if needed > gain::MAX_DB - 6.0 {
         finding(
@@ -566,13 +566,13 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
         Grade::Good,
         "Loudness",
         format!("Your loud and normal words are {swing:.0} dB apart."),
-        "The compressor evens out words. Steady level keeps you as loud when you lean back.",
+        "The compressor evens out words. Steady keeps you as loud.",
     ));
     findings.push(finding(
         Grade::Good,
         "Steps",
         format!("On: Compressor, De-noise, {}Equaliser and Steady.", if studio.deess.on { "De-esser, " } else { "" }),
-        "Off: Gate, Exciter and Big Bottom. They are a matter of taste, so add them yourself.",
+        "Off: Gate, Exciter and Big Bottom.",
     ));
     Ok(Advice { gain_db: gain_to, sound: sound.complete(), studio: studio.complete(), findings })
 }

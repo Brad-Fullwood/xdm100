@@ -2,7 +2,7 @@
 use crate::{
     app::MicApp,
     chart::{Frame, PITCHES, Row, pitches},
-    controls::{
+    controls::{choices, 
         Control, Look, about, blocked, button, dial, format, on_plate, tip, title, toggle,
     },
     editors::Choice,
@@ -142,10 +142,11 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
         .child(if eq.bands.iter().any(|b| b.gain.abs() > NEAR) {
             blocked("eq-reach", "Scale: 12 dB", "A point is further than 6 dB, so the picture shows all")
         } else {
-            button("eq-reach", None, format!("Scale: {:.0} dB", reach(app)), Look::Ink, cx, |app, _, cx| {
-                app.eq_far ^= true;
+            choices("eq-reach", [(false, "6 dB".into()), (true, "12 dB".into())], &app.eq_far, theme::cream(), cx, |app, far, cx| {
+                app.eq_far = far;
                 cx.notify();
             })
+            .id("eq-reach")
             .tooltip(tip("How much the picture shows up and down: 6 dB to set small changes with care, or all 12."))
         });
     let row = || div().flex().flex_none().items_center().gap_5();
@@ -257,6 +258,8 @@ fn screen(app: &MicApp, on: bool, small: bool, tight: bool, cx: &mut Context<Mic
     let bands = app.studio.eq.bands;
     let (before, after) = (app.studio_meters.before.clone(), app.studio_meters.after.clone());
     let (selected, tube, reach) = (app.band, app.tube.clone(), reach(app));
+    let usual: Vec<f32> = app.usual.iter().map(|db| spectrum_height(*db).clamp(0.0, 1.0)).collect();
+    let known = !usual.is_empty() && !small;
     let mut plot = div()
         .id("equaliser-plot")
         .debug_selector(|| "equaliser-plot".into())
@@ -274,6 +277,9 @@ fn screen(app: &MicApp, on: bool, small: bool, tight: bool, cx: &mut Context<Mic
         .child(
             canvas(|_, _, _| (), move |area, (), window, _| {
                 paint_spectra(area, &before, &after, &tube, window);
+                if known {
+                    paint_line(area, &usual, 1.6, theme::live().opacity(0.55), window);
+                }
                 paint_curves(area, &bands, on, selected, reach, window)
             })
             .absolute()
@@ -291,6 +297,7 @@ fn screen(app: &MicApp, on: bool, small: bool, tight: bool, cx: &mut Context<Mic
         keys: match (small, app.studio.on) {
             (true, _) => vec![],
             (_, true) => std::iter::once((theme::live(), if tight { "What apps hear" } else { "What apps hear now, in the green numbers" }.into()))
+                .chain((known && !tight).then(|| (theme::live().opacity(0.55), "Usually, while you talk".into())))
                 .chain(on.then(|| (theme::cream(), if tight { "Equaliser" } else { "What the equaliser adds or takes away" }.into())))
                 .chain(takes.then(|| (gone(), if tight { "Taken out" } else { "Taken out on this computer" }.into())))
                 .collect(),

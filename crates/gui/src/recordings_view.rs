@@ -49,7 +49,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         let after = followup_view::card(app, entry, window, cx).map(|(card, _)| card);
         let side: Vec<Div> = if huge {
             let pair = div().flex().flex_none().gap(px(16.)).children(share.map(|s| s.flex_1().min_w_0())).child(about(entry, cx).flex_1().min_w_0());
-            after.into_iter().chain([pair]).collect()
+            after.map(filled).into_iter().chain([pair]).collect()
         } else {
             // The facts stand under the name. Only a recording that kept the plain voice has more to say.
             let more = entry.voice_file.is_some().then(|| about(entry, cx).flex_none());

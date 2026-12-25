@@ -121,6 +121,9 @@ fn a_call_that_hears_the_mic_alone_gets_the_call_mix_with_one_click(cx: &mut Tes
             click(cx, "mix-call");
         }
         requests(&sent);
+        if page == Page::Mixer {
+            assert!(on_screen(cx, "call-unheard-mix"), "the mix says that the call does not hear it");
+        }
         click(cx, press);
         assert_eq!(requests(&sent), both, "every stream of the program");
         assert!(!on_screen(cx, press), "it hears the mix now");

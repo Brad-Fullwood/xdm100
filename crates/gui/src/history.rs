@@ -202,9 +202,8 @@ pub struct View {
 }
 
 /// What a step adds or takes off, in dB, on a scale of its own.
-#[derive(Clone)]
 pub struct Change {
-    pub of: fn(&Reading) -> f32,
+    pub of: Box<dyn Fn(&Reading) -> f32>,
     /// The ends of the scale.
     pub top: f32,
     pub bottom: f32,
@@ -376,7 +375,7 @@ pub fn paint_change(area: Bounds<Pixels>, history: &History, change: &Change, wi
         ribbon(&points, points.iter().map(|p| point(p.x, place(0.0))).collect::<Vec<_>>().into_iter(), change.colour.opacity(0.42), window);
         stroke(&points, 2.0, change.colour, window);
         if change.marks {
-            for i in caught(readings, change.of) {
+            for i in caught(readings, &change.of) {
                 let dot = Bounds::centered_at(points[i], size(px(9.), px(9.)));
                 window.paint_quad(fill(dot, theme::text()).corner_radii(px(4.5)));
             }

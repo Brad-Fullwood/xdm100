@@ -161,9 +161,9 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let room = f32::from(window.viewport_size().height) - AROUND - less;
     // A sound is easy to cut in a picture of this height, matching the controls beside it. The pads get the rest, in two rows.
     let picture = if small { if tall { 140. } else { 110. } } else { (room * 0.3).clamp(if low { 70. } else { 84. }, if tall { 260. } else { 215. }) };
-    let high = if small { if tall { 140. } else { 96. } } else { ((room - picture) / 2.0).clamp(if low { 72. } else { 76. }, if big { 300. } else if tall { 230. } else { HIGHEST }) };
-    // A pad needs only so much, so on a large monitor the sound that is cut gets the rest.
-    let picture = if big { (room - 2.0 * high).clamp(picture, 620.) } else { picture };
+    let high = if small { if tall { 140. } else { 96. } } else { ((room - picture) / 2.0).clamp(if low { 72. } else { 76. }, if big { 360. } else if tall { 230. } else { HIGHEST }) };
+    // On a large monitor the sound that is cut gets some of what the pads leave.
+    let picture = if big { (room - 2.0 * high).clamp(picture, 420.) } else { picture };
     // There is room for the ready pads on the page. A lower window has them in a menu.
     let cards = width == Width::Large || tall;
     let mut top = vec![head(app, width, low.then(|| banks(app, false, true, cx)), cards, cx)];
@@ -206,13 +206,13 @@ fn used(app: &MicApp, bank: u8) -> bool {
     app.pads.keys().any(|id| id / PADS_PER_BANK == bank)
 }
 
-/// The other banks in use, beside the open one where the window is large: their pads, and the next free one.
+/// The other banks in use, beside the open one where the window is large: all eight of their pads.
 fn others(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
+    // Two banks fit under the ready pads. More of them are lower, before the column scrolls.
+    let high = if (0..BANKS).filter(|&bank| bank != app.bank && used(app, bank)).count() > 2 { 96. } else { 128. };
     let banks: Vec<Div> = (0..BANKS).filter(|&bank| bank != app.bank && used(app, bank)).map(|bank| {
         let start = bank * PADS_PER_BANK;
-        let mut free = 0;
-        let shown = (start..start + PADS_PER_BANK).filter(|id| app.pads.contains_key(id) || { free += 1; free == 1 });
-        let row = div().grid().grid_cols(4).gap(px(8.)).children(shown.map(|id| pad(app, id, 128., None, false, cx)));
+        let row = div().grid().grid_cols(4).gap(px(8.)).children((start..start + PADS_PER_BANK).map(|id| pad(app, id, high, None, false, cx)));
         let open = button(format!("open-bank-{bank}"), None, "Open bank", Look::Quiet, cx, move |app, _, cx| {
             open_bank(app, bank, cx)
         });
@@ -681,7 +681,7 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, cx: &mut C
         .overflow_hidden()
         .rounded_lg()
         .border_2()
-        .border_color(if broken { theme::amber() } else if on || (selected && slot.is_none()) { theme::text() } else if next { theme::dim() } else { colour.opacity(0.55) })
+        .border_color(if broken { theme::amber() } else if on || selected { theme::text() } else if next { theme::dim() } else { colour.opacity(0.55) })
         .when(next, |s| s.border_dashed())
         .bg(linear_gradient(180., linear_color_stop(top, 0.), linear_color_stop(bottom, 1.)))
         .text_color(text)
@@ -741,7 +741,7 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, cx: &mut C
                             .flex_none()
                             .p_1()
                             .rounded_sm()
-                            // Which pad the settings are of. The outline is for what plays.
+                            // Which pad the settings are of.
                             .map(|s| if selected { s.bg(theme::cream()) } else { s.hover(|s| s.bg(theme::text().opacity(0.2))) })
                             .tooltip(tip(if selected { "The settings of this pad are shown" } else { "Change this pad without pressing it" }))
                             .on_mouse_down(
@@ -992,7 +992,8 @@ fn editor(app: &MicApp, picture: f32, width: Width, cards: bool, window: &Window
             }))
         });
     panel().gap_4().child(head).child(match &pad.action {
-        PadAction::Sound(sample) => sound(app, sample, colour, picture, width, cx),
+        // Beside the picture they would leave most of a high column empty.
+        PadAction::Sound(sample) => sound(app, sample, colour, picture, if page::grand(window) { Width::Middle } else { width }, cx),
         PadAction::Voice { voice, latch } => voice_pad(voice, *latch, colour, cx),
         PadAction::Mixer { action, latch } => mixer_pad(app, action, *latch, colour, cx),
         PadAction::Midi(midi) => midi_pad(midi, colour, cx),
