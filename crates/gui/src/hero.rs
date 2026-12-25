@@ -24,7 +24,7 @@ pub enum Layer {
 pub const TALL: f32 = 0.9375;
 pub const TAIL: (f32, f32) = (0.80, 0.366);
 /// Where the middle of the round end is that takes the voice, and half its height for a width of 1.
-pub const HEAD: (f32, f32, f32) = (0.085, 0.318, 0.125);
+pub const HEAD: (f32, f32, f32) = (0.085, 0.32, 0.125);
 
 /// A layer of the picture that `art/mic.py` renders, at the size it is shown.
 fn layer(kind: Layer, colour: Hsla, width: u32) -> Arc<RenderImage> {
@@ -134,7 +134,7 @@ pub fn mic_check(app: &MicApp, small: bool, tight: bool, cx: &mut Context<MicApp
     // One choice of what is played, so that nothing else has to be compared while it runs.
     let ways = [
         (Heard::Yours, "Your sound".into()),
-        (Heard::Call, if small { "As a call" } else { "As a call sends it" }.into()),
+        (Heard::Call, if small || tight { "As a call" } else { "As a call sends it" }.into()),
         (Heard::Other, "Plain mic".into()),
     ];
     let way = match (app.kept.is_some(), check.as_call) {
@@ -155,7 +155,7 @@ pub fn mic_check(app: &MicApp, small: bool, tight: bool, cx: &mut Context<MicApp
         .child(
             div()
                 .flex_none()
-                .max_w(px(330.))
+                .max_w(px(if tight { 280. } else { 330. }))
                 .child(div().flex().items_center().gap_2().child(lamp(true, colour, 12.)).child(title(words, 19.)))
                 .child(
                     div()

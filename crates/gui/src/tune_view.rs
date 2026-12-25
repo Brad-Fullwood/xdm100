@@ -86,13 +86,14 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
                         div()
                             .flex()
                             .flex_1()
+                            .min_w_0()
                             .gap_3()
                             .p_3()
                             .rounded_md()
                             .border_1()
                             .border_color(theme::ink().opacity(0.3))
-                            .child(icon(glyph, 24., theme::ink()).flex_none())
-                            .child(div().min_w_0().child(title(name, 19.)).child(about(words)))
+                            .when(small || !crate::header::tight(window), |s| s.child(icon(glyph, 24., theme::ink()).flex_none()))
+                            .child(div().flex_1().min_w_0().child(title(name, 19.)).child(about(words)))
                     }),
                 ),
             )

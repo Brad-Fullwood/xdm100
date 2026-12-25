@@ -414,7 +414,7 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
         .map(|(i, step)| Stop { at: place(i), colour: (there && step.is_on(app)).then(|| light::rgb(step.colour())) })
         .collect();
     let mic_height = mic * hero::TALL;
-    let front = (!small).then(|| Front {
+    let front = (!small).then_some(Front {
         x: aside + mic * hero::HEAD.0,
         y: light_at - mic_height * (hero::TAIL.1 - hero::HEAD.1),
         reach: mic * hero::HEAD.2,
