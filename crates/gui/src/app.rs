@@ -269,6 +269,8 @@ pub struct MicApp {
     pub(crate) history: Shared<History>,
     /// The voice as it is now, under the steps.
     pub(crate) live_land: Shared<Land>,
+    /// Whether the live voice stands open under the open step. Each window starts with it closed.
+    pub(crate) voice_open: bool,
     undo: Vec<(Whole, Option<String>)>,
     redo: Vec<(Whole, Option<String>)>,
     changed_at: Option<Instant>,
@@ -455,6 +457,7 @@ impl MicApp {
             needles: Needles::default(),
             history: Rc::default(),
             live_land: Rc::new(RefCell::new(Land::live())),
+            voice_open: false,
             undo: Vec::new(),
             redo: Vec::new(),
             changed_at: None,

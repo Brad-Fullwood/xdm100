@@ -236,7 +236,7 @@ pub fn render(app: &MicApp, compare: &Comparison, window: &Window, cx: &mut Cont
     let there = app.state.compare.take.is_some();
     // Before there is a take, the cards say what each sound is set to.
     let card_height = if !there {
-        if small { 42.0 } else { ((height - 420.0) / rows as f32).clamp(96.0, 150.0) }
+        if small { 42.0 } else { ((height - 420.0) / rows as f32).clamp(96.0, 168.0) }
     } else if small { 128.0 } else { (height * 0.46 / rows as f32).clamp(150.0, 250.0) };
     let mut cards = div().flex().flex_col().flex_none().gap(px(if small { 8. } else { 12. }));
     for (row, part) in order.chunks(across).enumerate() {

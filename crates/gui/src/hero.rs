@@ -23,6 +23,8 @@ pub enum Layer {
 /// The height of the picture for a width of 1, and where in it the tail is. `art/mic.py` holds the same.
 pub const TALL: f32 = 0.9375;
 pub const TAIL: (f32, f32) = (0.80, 0.366);
+/// Where the middle of the round end is that takes the voice, and half its height for a width of 1.
+pub const HEAD: (f32, f32, f32) = (0.085, 0.318, 0.125);
 
 /// A layer of the picture that `art/mic.py` renders, at the size it is shown.
 fn layer(kind: Layer, colour: Hsla, width: u32) -> Arc<RenderImage> {

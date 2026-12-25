@@ -210,7 +210,7 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
     let width = f32::from(window.viewport_size().width);
     let wide = wide(window);
     let levels = matches!(step, Step::Gate | Step::Compressor);
-    let stacked = levels && stacked(window);
+    let stacked = levels && stacked(app, window);
     let taken = match step {
         Step::Gate => app.needles.gate,
         _ => app.needles.compressor,
@@ -224,7 +224,7 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
             .when(width > 1300.0, |s| {
                 // It stays about square, so that no change is a line of 45 degrees. A high window has what the step came
                 // to under it.
-                let wide = square(window);
+                let wide = square(app, window);
                 s.child(
                     div()
                         .flex()
@@ -271,9 +271,9 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
 }
 
 /// The width at which the picture of the rule is as wide as it is high, from what the page leaves for it.
-fn square(window: &Window) -> f32 {
+fn square(app: &MicApp, window: &Window) -> f32 {
     let width = f32::from(window.viewport_size().width);
-    let high = rule_height(window) - if stacked(window) { SUMS } else { 0.0 };
+    let high = rule_height(app, window) - if stacked(app, window) { SUMS } else { 0.0 };
     // The voice itself keeps the larger part.
     high.min((width - 860.0) * 0.42).clamp(230.0, 420.0)
 }
@@ -282,13 +282,13 @@ fn square(window: &Window) -> f32 {
 const SUMS: f32 = 236.0;
 
 /// Whether those stand under the picture of the rule.
-fn stacked(window: &Window) -> bool {
-    f32::from(window.viewport_size().width) > 1300.0 && rule_height(window) > SUMS + 230.0
+fn stacked(app: &MicApp, window: &Window) -> bool {
+    f32::from(window.viewport_size().width) > 1300.0 && rule_height(app, window) > SUMS + 230.0
 }
 
 /// What the page leaves for the pictures of an editor.
-fn rule_height(window: &Window) -> f32 {
-    let height = crate::sound_view::row_height(window, crate::sound_view::voice_below(window));
+fn rule_height(app: &MicApp, window: &Window) -> f32 {
+    let height = crate::sound_view::row_height(app, window);
     height - if header::huge(window) { 264.0 } else { 240.0 } - if wide(window) { 0.0 } else { 62.0 }
 }
 

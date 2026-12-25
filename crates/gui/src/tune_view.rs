@@ -43,7 +43,7 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
                     .border_2()
                     .border_color(theme::ink())
                     .text_color(theme::text())
-                    .map(|s| if small { s.p_3().text_size(px(17.)).line_height(px(25.)) } else { s.px_8().py_6().text_size(px(27.)).line_height(px(41.)) })
+                    .map(|s| if small { s.p_3().text_size(px(17.)).line_height(px(25.)) } else if crate::header::low(window) { s.px_6().py_4().text_size(px(20.)).line_height(px(30.)) } else { s.px_8().py_6().text_size(px(27.)).line_height(px(41.)) })
                     .child(div().flex_1().min_w_0().max_w(px(1080.)).child(TEXT)),
             )
             .children(overheard(app))
@@ -51,7 +51,16 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
                 0.0 => "Waiting for your voice".into(),
                 part => format!("{part:.0}% of what it needs"),
             }))
-            .child(listening(app, "Your voice, live", false, small, window)),
+            .map(|s| {
+                // The words to read take most of a lower window. Where to sit was shown in the step before.
+                if small || crate::page::tall(window) {
+                    s.child(listening(app, "Your voice, live", false, small, window))
+                } else if crate::header::low(window) && !app.hearing().is_empty() {
+                    s
+                } else {
+                    s.child(levels(app, "Your voice, live", false, small, false).min_h(px(60.)))
+                }
+            }),
         Tune::Speak { .. } => sheet(2, small, wide, cx)
             .child(says("Working out your sound", "This takes a second.", small))
             .child(lights("Working out your sound", 1.0, "Nearly done".into()))
@@ -96,7 +105,7 @@ fn listening(app: &MicApp, name: &'static str, room: bool, small: bool, window: 
     let tight = !small && crate::header::tight(window);
     let heard = levels(app, name, room, small, tight);
     if small {
-        return div().flex().flex_col().flex_none().gap_3().child(heard).child(where_to_speak(true, window));
+        return div().flex().flex_col().flex_none().gap_3().child(heard).child(where_to_speak(true, true, window));
     }
     let zoned = crate::page::tall(window);
     div()
@@ -104,14 +113,17 @@ fn listening(app: &MicApp, name: &'static str, room: bool, small: bool, window: 
         .flex_1()
         .gap_4()
         .child(heard.flex_1().min_w_0())
-        .child(where_to_speak(zoned, window).flex_none().w(px(if zoned { 640. } else if tight { 290. } else { 400. })))
+        .child(where_to_speak(zoned, app.hearing().is_empty(), window).flex_none().w(px(if zoned { 640. } else if tight { 290. } else { 400. })))
 }
 
 /// How far from the mic to speak, drawn to scale. The distances and the end to speak into are from RØDE's own guide.
-fn where_to_speak(zoned: bool, window: &Window) -> Div {
+fn where_to_speak(zoned: bool, alone: bool, window: &Window) -> Div {
     /// Centimetres from one side of the picture to the other.
     const SHOWN: f32 = 34.0;
-    let mic = if !crate::header::narrow(window) && crate::header::tight(window) { 100. } else { 150. };
+    let tight = !crate::header::narrow(window) && crate::header::tight(window);
+    // The warning that an app listens takes some of the height too.
+    let short = tight && !alone && crate::header::low(window);
+    let mic = if short { 80. } else if tight { 100. } else { 150. };
     let zones = [(5.0, theme::amber()), (15.0, theme::live()), (30.0, theme::phones())];
     let picture = canvas(|_, _, _| (), move |area, (), window, _| {
         let scale = f32::from(area.size.width) / SHOWN;
@@ -163,13 +175,13 @@ fn where_to_speak(zoned: bool, window: &Window) -> Div {
     let intro = "Into the end of the mic, not its side. It hears least from behind, so that is the place for the keyboard.";
     let picture = div()
         .relative()
-        .h(px(150.))
+        .h(px(if short { 100. } else { 150. }))
         .rounded_md()
         .bg(theme::well())
         .overflow_hidden()
         // The front of the mic is a third down its picture, where the arcs begin.
         .child(hero::portrait(mic, Some(theme::live()), window).absolute().right(px(10.)).top(gpui::relative(0.5)).mt(px(-0.31 * mic * hero::TALL)))
-        .child(div().absolute().top_0().bottom_0().left(px(12.)).right(px(mic + 6.)).child(picture.absolute().size_full()).child(mark(5., "5 cm").mt(px(-52.)).mr(px(-30.))).child(mark(15., "15 cm")).child(mark(30., "30 cm")));
+        .child(div().absolute().top_0().bottom_0().left(px(12.)).right(px(mic + 6.)).child(picture.absolute().size_full()).child(mark(5., "5 cm").mt(px(if short { -40. } else { -52. })).mr(px(-30.))).child(mark(15., "15 cm")).child(mark(30., "30 cm")));
     panel()
         // The plate around it writes in black.
         .text_color(theme::text())
@@ -177,8 +189,8 @@ fn where_to_speak(zoned: bool, window: &Window) -> Div {
         .child(note(intro).max_w_full())
         .child(picture)
         .map(|s| {
-            // Under each other in the narrower panel, where the window has the height for it.
-            let below = f32::from(window.viewport_size().height) > 950.0;
+            // Under each other in the narrower panel, where the window has the height for it. The warning that an app listens takes it.
+            let below = f32::from(window.viewport_size().height) > 950.0 && alone;
             if zoned { s.child(div().flex().gap_3().children(zones)) } else if below { s.child(div().flex().flex_col().gap_2().children(zones.map(|z| z.flex_none()))) } else { s }
         })
 }

@@ -92,7 +92,7 @@ pub fn picture(voice: &Voice, pedal: Pedal, colour: Hsla, on: bool) -> Div {
         Pedal::Echo => "What comes back",
         Pedal::Reverb => "What the room adds",
         _ if on => "What apps hear",
-        _ => "What apps would hear",
+        _ => "When it is on",
     };
     div()
         .flex()

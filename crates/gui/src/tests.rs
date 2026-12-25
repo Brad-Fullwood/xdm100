@@ -1776,3 +1776,18 @@ fn without_a_recording_the_voice_is_live_and_a_sample_can_be_made(cx: &mut TestA
     assert_eq!(last_study(&sent).dir.to_str(), Some("/recordings/one"));
     assert!(!app.read_with(cx, |app, _| app.lab.live));
 }
+
+#[gpui::test]
+fn the_live_voice_is_closed_until_it_is_asked_for(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Mic);
+    assert!(on_screen(cx, "voice-show") && !on_screen(cx, "voice-hide"));
+    click(cx, "voice-show");
+    assert!(app.read_with(cx, |app, _| app.voice_open));
+    assert!(on_screen(cx, "voice-hide") && !on_screen(cx, "voice-show"));
+    click(cx, "voice-hide");
+    assert!(on_screen(cx, "voice-show"));
+    // A laptop has no room for it, open or not.
+    cx.simulate_resize(size(px(1896.), px(1000.)));
+    cx.run_until_parked();
+    assert!(!on_screen(cx, "voice-show") && !on_screen(cx, "voice-hide"));
+}

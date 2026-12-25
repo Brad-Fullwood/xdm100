@@ -147,11 +147,22 @@ pub struct Stop {
     pub colour: Option<Rgb>,
 }
 
+/// The end of the mic that is spoken into, in points of the window.
+#[derive(Clone, Copy)]
+pub struct Front {
+    pub x: f32,
+    pub y: f32,
+    /// Half its height.
+    pub reach: f32,
+}
+
 /// What the voice passes on its way, as parts of the width.
 #[derive(Clone)]
 pub struct Way {
     /// Where the light comes out of the mic, and its colour there.
     pub start: f32,
+    /// Where the voice goes into the mic, when the mic is shown.
+    pub front: Option<Front>,
     pub colour: Rgb,
     pub stops: Vec<Stop>,
     /// Where it changes from the plain mic to studio sound.
@@ -257,6 +268,7 @@ fn way_picture(w: usize, h: usize, middle: f32, way: &Way, trail: &Trail, clock:
         .collect();
     let dusty: Vec<(usize, f32)> =
         columns.iter().enumerate().filter(|(_, c)| c.dust > 0.01).map(|(x, c)| (x, c.dust)).collect();
+    let arriving = way.front.filter(|_| way.live).map(|front| Arriving::new(front, trail, clock));
     let mut out = vec![255u8; w * h * 4];
     let mut sum = vec![0.0f32; w - start];
     let mut light: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.0f32; w]);
@@ -292,6 +304,14 @@ fn way_picture(w: usize, h: usize, middle: f32, way: &Way, trail: &Trail, clock:
                 to[*x] += lit;
             }
         }
+        if let Some(arriving) = &arriving {
+            for x in 0..arriving.columns.min(w) {
+                let lit = arriving.at((x * STEP) as f32, fy);
+                for (to, tint) in light.iter_mut().zip(way.colour) {
+                    to[x] += lit * tint;
+                }
+            }
+        }
         let glow = 0.25 + 0.9 / (1.0 + away * away * 30.0);
         for (x, [r, g, b, beam]) in &gates {
             for (to, tint) in light.iter_mut().zip([r, g, b]) {
@@ -306,6 +326,50 @@ fn way_picture(w: usize, h: usize, middle: f32, way: &Way, trail: &Trail, clock:
         }
     }
     out
+}
+
+/// The voice on its way into the mic: rounds of sound that spread from the mouth, which is outside
+/// the window.
+struct Arriving {
+    front: Front,
+    columns: usize,
+    /// How strong the voice is, at the edge of the window and at the mic.
+    strength: [f32; 2],
+    clock: f32,
+}
+
+impl Arriving {
+    /// Between two rounds, and how far they go in a second.
+    const APART: f32 = 17.0;
+    const SPEED: f32 = 88.0;
+
+    fn new(front: Front, trail: &Trail, clock: f32) -> Self {
+        // What is at the mic now left the mouth a moment ago.
+        let strength = [0, 1].map(|i| {
+            let heard = trail.levels(2, 0.24)[i][0];
+            smooth(trail.floor[0] + 0.03, trail.floor[0] + 0.22, heard) * heard
+        });
+        Self { front, columns: (front.x + front.reach) as usize / STEP, strength, clock }
+    }
+
+    #[inline(always)]
+    fn at(&self, x: f32, y: f32) -> f32 {
+        let Front { x: front, y: middle, reach } = self.front;
+        let mouth = -0.9 * front;
+        let (dx, dy) = (x - mouth, y - middle);
+        let far = (dx * dx + dy * dy).sqrt();
+        // As wide as the end of the mic when they get there.
+        let aside = dy / dx * (front - mouth) / reach;
+        let within = 1.0 - smooth(0.45, 1.25, aside.abs());
+        if within <= 0.0 {
+            return 0.0;
+        }
+        let part = (x / front).min(1.0);
+        let strength = self.strength[0] + (self.strength[1] - self.strength[0]) * part;
+        let crest = 0.5 + 0.5 * ((far - self.clock * Self::SPEED) / Self::APART * std::f32::consts::TAU).cos();
+        let there = smooth(-4.0, 0.35 * front, x) * (1.0 - smooth(front, front + reach * 0.8, x));
+        within * there * (crest.powi(5) * (0.05 + 1.25 * strength) + 0.16 * strength)
+    }
 }
 
 struct Strand {
@@ -527,6 +591,7 @@ mod tests {
         trail.floor = [0.4, 0.1];
         let way = Way {
             start: 0.28,
+            front: Some(Front { x: 110.0, y: 90.0, reach: 44.0 }),
             colour: [1.0; 3],
             stops: (0..10).map(|i| Stop { at: 0.3 + 0.07 * i as f32, colour: Some([1.0; 3]) }).collect(),
             studio: [0.5, 0.8],

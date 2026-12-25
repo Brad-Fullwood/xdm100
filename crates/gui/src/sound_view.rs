@@ -7,7 +7,7 @@ use crate::{
     header,
     hero::{self, Layer},
     history,
-    light::{self, Stop, Way},
+    light::{self, Front, Stop, Way},
     mic_view, studio_view, theme, tune_view,
     voice::Pedal,
 };
@@ -248,7 +248,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let gap = px(if small { 10. } else { 16. });
     let xdm = app.sound_of == Source::Xdm100;
     let wide = f32::from(size.width) > 1700.0;
-    let below = voice_below(window);
+    let (offered, below) = (voice_offered(window), voice_below(app, window));
     let tune = app.state.tune.as_ref().filter(|_| xdm);
     if let Some(comparing) = app.comparing.as_ref().filter(|_| xdm && !setting_up(app)) {
         return compare_view::render(app, comparing, window, cx);
@@ -261,7 +261,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     };
     let low = !small && header::low(window);
     let waits = setting_up(app) && xdm;
-    let mic = mic_view::input(app, xdm, small, low, below, cx);
+    let mic = mic_view::input(app, xdm, small, low, offered, cx);
     let phones = xdm.then(|| mic_view::headphones(app, low || small, cx));
     let columns = if small {
         let mic = asleep(mic, waits);
@@ -288,7 +288,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .flex()
             .gap(gap)
             .flex_none()
-            .h(px(row_height(window, below)))
+            .h(px(row_height(app, window)))
             .child(left)
             .child(div().flex().flex_col().flex_1().min_w_0().child(editor.flex_1().min_h_0()))
             .child(asleep(panel().flex_none().w(px(if header::huge(window) { 420. } else if header::tight(window) { 284. } else { 320. })).child(sounds(app, false, window, cx)), waits))
@@ -303,7 +303,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .gap(gap)
         .child(chain(app, xdm, window, cx))
         .child(page.child(columns).flex_none())
-        .when(below, |s| s.child(editors::voice(app).flex_none().h(px(voice_height(window)))))
+        .when(offered, |s| s.child(if below { voice(app, window, cx) } else { voice_bar(cx) }))
 }
 
 /// What the strip, the steps and the space around them leave of the window.
@@ -311,17 +311,58 @@ fn page_height(window: &Window) -> f32 {
     f32::from(window.viewport_size().height) - if header::low(window) { 306.0 } else if header::huge(window) { 414.0 } else { 350.0 }
 }
 
+/// The bar that the live voice is closed to.
+const BAR: f32 = 46.0;
+
+fn voice_bar(cx: &mut Context<MicApp>) -> Div {
+    let open = |app: &mut MicApp, _: &mut Window, cx: &mut Context<MicApp>| {
+        app.voice_open = true;
+        cx.notify();
+    };
+    panel()
+        .flex_none()
+        .h(px(BAR))
+        .py_0()
+        .flex_row()
+        .items_center()
+        .gap_4()
+        .child(title("Your voice, as every app gets it", 18.).flex_none())
+        .child(div().flex_1().min_w_0().child(note("A live picture of how loud each pitch is, from low notes to sharp ones.").truncate()))
+        .child(button("voice-show", Some("chevron-up"), "Show", Look::Quiet, cx, open))
+}
+
+fn voice(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
+    let close = |app: &mut MicApp, _: &mut Window, cx: &mut Context<MicApp>| {
+        app.voice_open = false;
+        cx.notify();
+    };
+    editors::voice(app)
+        .flex_none()
+        .h(px(voice_height(window)))
+        .child(div().absolute().top(px(10.)).right(px(14.)).child(button("voice-hide", Some("chevron-down"), "Hide", Look::Quiet, cx, close)))
+}
+
 fn voice_height(window: &Window) -> f32 {
     (page_height(window) * 0.28).clamp(260.0, 360.0)
 }
 
 /// The height of the mic, the editor and the sounds beside each other.
-pub fn row_height(window: &Window, voice_below: bool) -> f32 {
-    (page_height(window) - if voice_below { voice_height(window) + 16.0 } else { 0.0 }).max(500.0)
+pub fn row_height(app: &MicApp, window: &Window) -> f32 {
+    let under = match (voice_offered(window), app.voice_open) {
+        (false, _) => 0.0,
+        (true, false) => BAR + 16.0,
+        (true, true) => voice_height(window) + 16.0,
+    };
+    (page_height(window) - under).max(500.0)
 }
 
-/// Whether the live voice stands under the open step.
-pub fn voice_below(window: &Window) -> bool {
+/// Whether the live voice stands open under the open step.
+pub fn voice_below(app: &MicApp, window: &Window) -> bool {
+    app.voice_open && voice_offered(window)
+}
+
+/// Whether there is room for it.
+fn voice_offered(window: &Window) -> bool {
     let size = window.viewport_size();
     f32::from(size.height) >= TALL && !header::narrow(window)
 }
@@ -351,8 +392,9 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
     let whole = f32::from(window.viewport_size().width) - header::rail_width(window) - if small { 20. } else { 32. };
     let low = header::low(window);
     let huge = header::huge(window);
-    let (mic, aside) = (if low { 224.0 } else if huge { 350.0 } else { 270.0 }, 8.0);
-    let (left, right) = if small { (10.0, 10.0) } else { (mic - aside, 14.0) };
+    // The mic stands away from the edge, so that the voice can be seen on its way into it.
+    let (mic, aside) = if low { (224.0, if header::tight(window) { 26.0 } else { 40.0 }) } else if huge { (350.0, 84.0) } else { (270.0, 48.0) };
+    let (left, right) = if small { (10.0, 10.0) } else { (mic + aside, 14.0) };
     // Steps stand close together, and apart from those that run somewhere else.
     let (close, apart) = if small { (4.0, 10.0) } else { (6.0, 18.0) };
     let wide = (whole - left - right - 2.0 * apart - 7.0 * close) / 10.0;
@@ -361,7 +403,7 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
     let tall = if short { 136.0 } else if small { 164.0 } else if low { 196.0 } else if huge { 304.0 } else { 240.0 };
     let there = app.state.mic.is_some();
     let muted = app.muted();
-    let start = if small { 0.0 } else { (mic * hero::TAIL.0 - aside) / whole };
+    let start = if small { 0.0 } else { (mic * hero::TAIL.0 + aside) / whole };
     let place = |i: usize| {
         let group = place_of(i) as f32;
         (left + wide * (i as f32 + 0.5) + close * (i as f32 - group) + apart * group) / whole
@@ -371,8 +413,15 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
         .enumerate()
         .map(|(i, step)| Stop { at: place(i), colour: (there && step.is_on(app)).then(|| light::rgb(step.colour())) })
         .collect();
+    let mic_height = mic * hero::TALL;
+    let front = (!small).then(|| Front {
+        x: aside + mic * hero::HEAD.0,
+        y: light_at - mic_height * (hero::TAIL.1 - hero::HEAD.1),
+        reach: mic * hero::HEAD.2,
+    });
     let way = Way {
         start,
+        front,
         colour: light::rgb(theme::glow()),
         stops,
         studio: [place(4), place(7)],
@@ -385,7 +434,6 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
     let (trail, screen, clock) = (app.trail.clone(), app.way.clone(), app.clock());
     let loud = if there && !muted { app.trail.borrow().now() } else { 0.0 };
     let ring = if muted { theme::red() } else { theme::live() };
-    let mic_height = mic * hero::TALL;
     let shown = |kind, colour, strength: f32| hero::shown(kind, colour, mic, window).opacity(strength);
     let mut master = || {
         toggle(
@@ -469,7 +517,7 @@ fn chain(app: &MicApp, xdm: bool, window: &Window, cx: &mut Context<MicApp>) -> 
             s.child(
                 div()
                     .absolute()
-                    .left(px(-aside))
+                    .left(px(aside))
                     .top(px(light_at - mic_height * hero::TAIL.1))
                     .w(px(mic))
                     .h(px(mic_height))
@@ -821,7 +869,7 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
     let mut list = if small { list } else { list.flex_shrink_1().max_h_full().min_h(px(130.)).overflow_y_scroll() };
     let names = app.sound_names();
     // Where nothing stands under the list, its rows take some of the room.
-    let left = row_height(window, voice_below(window)) - 100.0 - 58.0 * names.len() as f32;
+    let left = row_height(app, window) - 100.0 - 58.0 * names.len() as f32;
     let airy = !small && header::low(window) && left > 14.0 * names.len() as f32;
     // Without a voice there is nothing to compare, except a take from before.
     let able = !app.muted() && app.state.mic.is_some() || app.state.compare.take.is_some();

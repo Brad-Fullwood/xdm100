@@ -299,7 +299,7 @@ pub fn knob_press(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
 
 /// The six effects as the editor of their step.
 pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context<MicApp>) -> Div {
-    let (wide, below) = (crate::editors::wide(window), crate::sound_view::voice_below(window));
+    let (wide, below) = (crate::editors::wide(window), crate::sound_view::voice_below(app, window));
     let (low, huge) = (crate::header::low(window), crate::header::huge(window));
     let gap = px(if small || (low && !wide) { 10. } else { 12. });
     // A line each, and with room for two beside each other the live voice stands under them. A laptop has the height for
