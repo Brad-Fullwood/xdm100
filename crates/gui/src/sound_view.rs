@@ -912,11 +912,17 @@ fn tile(app: &MicApp, step: Step, xdm: bool, tight: bool, stack: bool, cx: &mut 
         )
 }
 
+/// The same words in the middle of a sentence. Only the first letter changes, as "dB" has a capital of its own.
+pub fn small_first(words: &str) -> String {
+    let mut letters = words.chars();
+    letters.next().map_or(String::new(), |first| first.to_lowercase().chain(letters).collect())
+}
+
 /// A tile in words, with what its number stands for.
 fn says(app: &MicApp, step: Step) -> String {
     let now = step.now(app).0;
     // An app's name keeps its capital.
-    let now = if step == Step::Out { now } else { now.to_lowercase() };
+    let now = if step == Step::Out { now } else { small_first(&now) };
     let name = step.name();
     match step.held().filter(|_| now.starts_with("cuts")) {
         Some(held) => format!("{name}: {now}. {held}."),
@@ -1057,7 +1063,7 @@ fn inside(app: &MicApp, name: &str, roomy: bool, alone: bool, cx: &mut Context<M
         let (step, set) = (*step, step.set_to(&now));
         let was = saved.as_ref().map(|w| step.set_to(w)).filter(|was| *was != set);
         let words = match &was {
-            Some(was) => format!("Saved as: {}", was.as_deref().unwrap_or("off").to_lowercase()),
+            Some(was) => format!("Saved as: {}", small_first(was.as_deref().unwrap_or("off"))),
             None => format!("Open the {}", step.name()),
         };
         div()

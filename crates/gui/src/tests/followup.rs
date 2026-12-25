@@ -263,6 +263,12 @@ fn what_recent_calls_left_to_do_stands_under_a_call(cx: &mut TestAppContext) {
     assert!(!requests(&sent).iter().any(|r| matches!(r, Request::PlayRecording(_))), "nothing plays into the call");
 }
 
+#[test]
+fn a_unit_keeps_its_capital_in_a_sentence() {
+    assert_eq!(crate::sound_view::small_first("Cuts 5 dB"), "cuts 5 dB");
+    assert_eq!(crate::sound_view::small_first(""), "");
+}
+
 #[gpui::test]
 fn every_place_that_hears_the_pads_is_in_sight(cx: &mut TestAppContext) {
     let (_, _, cx) = open(cx, OLD, Page::Pads);

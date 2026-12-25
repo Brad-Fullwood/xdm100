@@ -162,9 +162,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                         .when(call.notes, |s| s.child(marked(app, call).map(|m| if heard { m.w(px(400.)).flex_none() } else { m.flex_1() }))));
                 }
                 let left = followup_view::recent(app, cx);
-                let shows = left.is_some() && !app.back_hidden;
-                main = main.children(left.map(|left| if shows { filled(left) } else { left }));
-                if !shows && app.past_calls.len() > 1 {
+                let trends = app.past_calls.len() > 1 && followup_view::short(app, width == Width::Large);
+                main = main.children(left.map(|left| if trends { left.flex_none() } else { filled(left) }));
+                if trends {
                     main = main.child(filled(trend(app, None, false, cx)).min_h(px(TREND)));
                 }
             } else if !small {
@@ -187,7 +187,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                     .and_then(|entry| followup_view::card(app, entry, window, cx));
                 main = main.child(match after {
                     // A few sentences leave most of the column empty: the calls before it stand there.
-                    Some((card, true)) if tall => page::beside(below, followup_view::beside_width(window), [card, trend(app, Some(call.started_unix), !header::huge(window), cx).flex_none().h(px(TREND))]),
+                    Some((card, true)) if tall => page::beside(below, followup_view::beside_width(window), [card, filled(trend(app, Some(call.started_unix), !header::huge(window), cx)).min_h(px(TREND)).max_h(px(700.))]),
                     Some((card, _)) => page::beside(below, followup_view::beside_width(window), [card]),
                     None => below,
                 });

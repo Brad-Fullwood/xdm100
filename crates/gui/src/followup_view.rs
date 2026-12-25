@@ -107,11 +107,18 @@ pub fn open_ones(transcript: &Transcript) -> Vec<Open> {
 /// Calls, and lines of each, in the list of recent ones.
 const CALLS: usize = 4;
 const LINES: usize = 5;
+/// All lines together, where a few calls leave room for more of each.
+const ALL_LINES: usize = 10;
 
 /// Past calls that left something to do, the newest first.
 fn left_open(app: &MicApp) -> Vec<(&PastCall, &Vec<Open>)> {
     let open = |call: &PastCall| app.to_do.get(call.recording.as_ref()?).filter(|open| !open.is_empty());
     app.past_calls.iter().filter_map(|call| Some((call, open(call)?))).take(CALLS).collect()
+}
+
+/// Whether the list of `recent` takes one row at most, so that something else fits under it.
+pub fn short(app: &MicApp, wide: bool) -> bool {
+    app.back_hidden || left_open(app).len() <= if wide { 2 } else { 1 }
 }
 
 /// What recent calls left to do, for the time between and during calls. `None` when there is nothing.
@@ -129,10 +136,11 @@ pub fn recent(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
         ));
     }
     let mut n = 0usize;
+    let most = (ALL_LINES / calls.len()).max(LINES);
     let cards: Vec<Div> = calls.into_iter().map(|(call, open)| {
         let id = call.started_unix;
         let name = crate::calls_view::name_of(app, call).to_owned();
-        let lines: Vec<_> = open.iter().take(LINES).map(|open| {
+        let lines: Vec<_> = open.iter().take(most).map(|open| {
             let (part, i) = (open.part, n);
             n += 1;
             div().id(("recent", i)).debug_selector(move || format!("recent-{i}"))
@@ -148,7 +156,7 @@ pub fn recent(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
                 .child(div().flex_none().w(px(100.)).text_size(px(13.5)).line_height(px(22.)).text_color(open.kind.colour()).child(open.kind.label(true)))
                 .child(div().flex_1().min_w_0().text_size(px(16.)).line_height(px(22.)).child(open.text.clone()))
         }).collect();
-        let more = open.len().saturating_sub(LINES);
+        let more = open.len().saturating_sub(most);
         div().flex().flex_col().flex_1().min_w(px(520.)).gap_1()
             .child(div().flex().items_baseline().gap_2().px_2()
                 .child(title(name, 19.).min_w_0().truncate())

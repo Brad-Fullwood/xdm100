@@ -790,14 +790,15 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, cx: &mut C
                 .items_center()
                 .gap_2()
                 .children(corner)
-                // An effect has its picture large in the middle, and once is enough.
-                .when(broken || slot.is_none() || sample.is_some() || picture.is_none(), |s| s.child(icon(
+                // An effect has its picture large in the middle, and once is enough. On a low pad the name needs the
+                // room, and its wave shows that it is a sound.
+                .when(broken || slot.is_none() || (sample.is_some() && !low) || picture.is_none(), |s| s.child(icon(
                     if broken { "triangle-alert" } else { slot.map_or("plus", |p| action_glyph(&p.action)) },
                     20.,
                     if broken { theme::amber() } else if slot.is_none() { text } else { accent },
                 )))
                 // A low pad has its name on the first line.
-                .child(div().flex_1().min_w_0().when(low, |s| s.child(name(19.))))
+                .child(div().flex_1().min_w_0().when(low, |s| s.child(name(if key.is_some() && edits { 17. } else { 19. }))))
                 .when(on && !low, |s| {
                     s.child(title(if status.preview { "Preview" } else if playing { "Playing" } else { "On" }, 17.).min_w_0().truncate())
                 })
