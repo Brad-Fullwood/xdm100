@@ -184,6 +184,10 @@ impl Step {
         let adds = |value: f64| (format!("Adds {value:.0}%"), value as f32 / 100.0);
         match self {
             Self::Effects | Self::Out => {}
+            // The set-up turns it off to hear the plain voice, and it comes back by itself.
+            _ if ours && setting_up(app) && !self.is_on(app) && app.before_tune.as_ref().is_some_and(|w| self.set_to(w).is_some()) => {
+                return ("Paused".into(), 0.0);
+            }
             _ if !self.is_on(app) => return ("Off".into(), 0.0),
             // Nothing passes it now, so it says what it is set to.
             _ if ours && (app.muted() || app.state.mic.is_none()) => {
@@ -281,7 +285,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     } else {
         // The mic with its level takes what the headphones leave.
         let left = asleep(
-            div().flex().flex_col().flex_none().w(px(if header::huge(window) { 380. } else if header::tight(window) { 284. } else { 304. })).gap(gap).child(mic.flex_1()).children(phones.map(Styled::flex_none)),
+            div().debug_selector(|| "left-column".into()).flex().flex_col().flex_none().w(px(if header::huge(window) { 380. } else if header::tight(window) { 284. } else { 304. })).gap(gap).child(mic.flex_1().min_h_0().debug_selector(|| "the-mic".into())).children(phones.map(|s| s.flex_none().debug_selector(|| "the-phones".into()))),
             waits,
         );
         // A set height, so that a list in it scrolls and does not push the rest out of the window.
@@ -903,14 +907,15 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
     let names = app.sound_names();
     // Where nothing stands under the list, its rows take some of the room.
     let left = row_height(app, window) - 100.0 - 58.0 * names.len() as f32;
-    let airy = !small && header::low(window) && left > 14.0 * names.len() as f32;
+    let airy = if !small && header::low(window) { (4.0 + (left - 6.0) / 2.0 / names.len() as f32).clamp(4.0, 11.0) } else { 4.0 };
     let tall_airy = !small && !header::low(window) && left > 400.0;
     // Without a voice there is nothing to compare, except a take from before.
-    let able = !app.muted() && app.state.mic.is_some() || app.state.compare.take.is_some();
+    let live = !app.muted() && app.state.mic.is_some();
+    let able = live || app.state.compare.take.is_some();
     for name in names {
         let own = app.presets.contains_key(&name);
         let on = if xdm { base == name } else { app.presets.get(&name).is_some_and(|p| p.sound == *app.sound()) };
-        list = list.child(sound_row(app, name, own, on, changed && xdm, window, cx).when(airy, |s| s.py(px(11.))).when(tall_airy, |s| s.py(px(8.))));
+        list = list.child(sound_row(app, name, own, on, changed && xdm, window, cx).py(px(airy)).when(tall_airy, |s| s.py(px(8.))));
     }
     div()
         .flex()
@@ -922,7 +927,7 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
             div().flex().flex_none().items_center().gap(px(6.)).child(title("Sounds", 23.).flex_1()).when(app.naming.is_none(), |s| {
                 s.when(xdm, |s| {
                     s.child(
-                        button("compare-sounds", (!tight).then_some("headphones"), "Compare", if able { Look::Lit(theme::amber()) } else { Look::Quiet }, cx, |app, window, cx| {
+                        button("compare-sounds", (!tight).then_some("headphones"), "Compare", if live { Look::Lit(theme::amber()) } else { Look::Quiet }, cx, |app, window, cx| {
                             window.focus(&app.ground, cx);
                             app.open_compare(cx)
                         })
@@ -1010,7 +1015,7 @@ fn inside(app: &MicApp, name: &str, roomy: bool, alone: bool, cx: &mut Context<M
             .gap_2()
             .flex_1()
             .min_h(px(22.))
-            .max_h(px(if roomy { 36. } else { 52. }))
+            .max_h(px(if roomy && !alone { 36. } else { 52. }))
             .px(px(8.))
             .rounded_sm()
             .cursor_pointer()
@@ -1040,7 +1045,7 @@ fn inside(app: &MicApp, name: &str, roomy: bool, alone: bool, cx: &mut Context<M
             )
     });
     let heading = if app.kept.is_some() && matches!(app.state.tune, Some(Tune::Done(_))) {
-        "In the new sound".to_owned()
+        "In the new sound, not in use yet".to_owned()
     } else if name.is_empty() {
         "In use now".to_owned()
     } else {
@@ -1065,14 +1070,14 @@ fn inside(app: &MicApp, name: &str, roomy: bool, alone: bool, cx: &mut Context<M
                     .flex_col()
                     .flex_1()
                     .min_h(px(110.))
-                    .max_h(px(if alone { 460. } else { 220. }))
+                    .max_h(px(240.))
                     .mx(px(8.))
                     .mt_3()
                     .p_3()
                     .rounded_md()
                     .bg(theme::well())
-                    .child(div().text_size(px(13.)).text_color(theme::dim()).child("What its equaliser adds, low to high"))
-                    .child(studio_view::small_curve(None, now.studio.eq.bands).flex_1().min_h_0()),
+                    .child(div().text_size(px(13.)).text_color(theme::dim()).child("What its equaliser adds"))
+                    .child(studio_view::marked_curve(now.studio.eq.bands).flex_1().min_h_0()),
             )
         })
 }

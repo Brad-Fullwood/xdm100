@@ -648,6 +648,7 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
         .child(head)
         .when(!small && !hidden, |s| s.child(div().flex_none().text_size(px(14.)).line_height(px(18.)).truncate().opacity(0.88).child(what)))
         .when(there, |s| {
+            // Empty until it is worked out, like the picture beside it.
             let tone = (crate::editors::wide(window) && !hidden).then(|| {
                 // A service from before this was measured sends none, and then it is what the equaliser is set to.
                 let measured = heard.map(|h| h.tone.as_slice()).filter(|t| t.len() > 1);
@@ -662,7 +663,10 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
                 div()
                     .id("tone")
                     .flex_none()
-                    .w(px(110.))
+                    .w(gpui::relative(0.36))
+                    .max_w(px(260.))
+                    .flex()
+                    .flex_col()
                     .rounded_sm()
                     .bg(theme::well())
                     .p(px(5.))
@@ -671,7 +675,11 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
                     } else {
                         "What its equaliser does to the tone, from low notes on the left to high ones on the right."
                     }))
-                    .child(curve.size_full())
+                    .when(heard.is_some(), |s| {
+                        s.child(curve.w_full().flex_1().min_h_0()).child(
+                            div().flex().flex_none().justify_between().text_size(px(11.5)).line_height(px(13.)).text_color(theme::dim()).children(["Low", "High"]),
+                        )
+                    })
             });
             s.child(div().flex().flex_1().min_h(px(30.)).gap(px(6.)).child(picture.min_w_0()).children(tone)).child(foot)
         })

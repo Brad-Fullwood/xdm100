@@ -165,7 +165,7 @@ fn recorder(app: &MicApp, compact: bool, cx: &mut Context<MicApp>) -> Div {
     } else {
         ("Record".into(), "Your mic. Turn on the mixer to add music or a call.")
     };
-    let type_of_take = (!on).then(|| choices("tracks", kinds, &app.tracks, theme::compressor(), cx, |app, to, cx| {
+    let type_of_take = (!on).then(|| choices("tracks", kinds, &app.tracks, theme::cream(), cx, |app, to, cx| {
         app.tracks = to;
         cx.notify();
     }));

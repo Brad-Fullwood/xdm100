@@ -106,19 +106,20 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .when(!empty, |s| s.child(commands())),
         width => {
             if page::tall(window) {
-                // The paper ends with its words, and the tools stand under it instead of beside a lot of nothing.
+                // The tools stand under the paper instead of beside a lot of nothing.
                 return div().size_full().flex().justify_center().child(
                     div().flex().flex_col().gap_4().w_full().h_full().max_w(px(1960.))
                         .child(start)
                         .child(
-                            div().id("dictate-main").flex().flex_col().min_h(px(300.)).flex_shrink_1()
-                                .child(sheet(app, empty, true, window, cx).flex_none())
+                            div().id("dictate-main").flex().flex_col().min_h_0().flex_1()
+                                .child(page::filled(sheet(app, empty, true, window, cx)))
                                 .scrolls("dictate-main"),
                         )
                         .child(
                             div().flex().flex_none().gap_4()
                                 .child(shortcut(app, width, cx).flex_1().min_w_0())
-                                .child(vocabulary(app, true, window, cx).flex_1().min_w_0()),
+                                .child(vocabulary(app, true, window, cx).flex_1().min_w_0())
+                                .when(!empty, |s| s.child(commands().flex_1().min_w_0())),
                         ),
                 );
             }
@@ -126,7 +127,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             let names = vocabulary(app, shown, window, cx).flex_none();
             let shortcut = shortcut(app, width, cx).flex_none();
             let paper = div().id("dictate-main").flex().flex_col().flex_1().min_w_0().min_h_0().h_full()
-                .child(sheet(app, empty, true, window, cx).flex_none())
+                .child(page::filled(sheet(app, empty, true, window, cx)))
                 .scrolls("dictate-main");
             // Keep Start and Stop in reach while the passage history scrolls.
             let side = if width == Width::Large { 516. } else if header::tight(window) { 390. } else { 424. };
@@ -140,9 +141,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                     .child(main)
                     .child(
                         page::column("dictate-settings", Some(side))
-                            .child(shortcut)
                             .child(names)
                             .when(!empty, |s| s.child(commands().flex_none()))
+                            .child(shortcut)
                             .scrolls("dictate-settings"),
                     ),
             )
@@ -251,7 +252,7 @@ fn dictate(app: &MicApp, width: Width, tall: bool, cx: &mut Context<MicApp>) -> 
     let on = matches!(words.dictation, Dictation::Starting | Dictation::Listening);
     let types = types(app);
     let (heading, story) = match words.dictation {
-        Dictation::Off if types => ("Ready", "Click in the window where the words should go, and speak."),
+        Dictation::Off if types => ("Ready", "Press Start, click where the words should go, and speak."),
         Dictation::Off if app.state.words.no_typing => ("Ready", "Speak, then paste. This desktop does not let apps type."),
         Dictation::Off => ("Ready", "Speak, then paste."),
         Dictation::Starting => ("Getting ready", "You can start speaking. Nothing you say is lost."),
@@ -438,8 +439,9 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
     let count = |text: &str| text.split_whitespace().count();
     let all = count(&words.last_words) + words.earlier.iter().map(|p| count(&p.text)).sum::<usize>();
     let saved = match all / TYPED {
-        0 => None,
-        1 => Some(format!("{all} words. Saved you about a minute of typing.")),
+        0 if all == 0 => None,
+        // A minute is too coarse for a few sentences.
+        0 | 1 => Some(format!("{all} words")),
         minutes => Some(format!("{all} words. Saved you about {minutes} minutes of typing.")),
     };
     let head = div()
@@ -458,14 +460,15 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
     if empty {
         let types = types(app);
         let compact = header::low(window) || !roomy;
-        let scale = if compact { 0.75 } else if page::grand(window) { 1.8 } else if tall { 1.5 } else { 1.0 };
+        let scale = if compact { 0.75 } else if page::grand(window) { 1.3 } else if tall { 1.2 } else { 1.0 };
         return sheet
             .child(line())
             .when(tall, |s| s.gap(px(30.)))
             .child(steps(types, header::low(window), if header::tight(window) { 0.75 } else if Width::of(window) == Width::Middle { if tall { 1.15 } else { 0.9 } } else { scale }))
             .child(line())
             .child(example(!compact, scale))
-            .child(div().text_size(px(14.)).text_color(soft()).child("Punctuation and capitals are automatic in 25 languages."));
+            .child(div().text_size(px(14.)).text_color(soft()).child("Punctuation and capitals are automatic in 25 languages."))
+            .when(roomy, |s| s.child(ruled("What you say appears here, the newest first.")));
     }
     let find = if on {
         blocked("find-passage", "Find a passage", "Stop first to search passages.")
@@ -538,13 +541,22 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
     sheet.child(list).when(!found, |s| {
         s.child(div().debug_selector(|| "no-passage".into()).text_color(soft()).child("No passage contains those words."))
     })
-    // A high window has the room to keep showing how to start a line and a paragraph.
-    .when(tall, |s| {
-        s.child(line())
-            .child(title("Say it while you dictate", 22.))
-            .child(example(true, 0.9))
-            .child(div().text_size(px(14.)).text_color(soft()).child("Punctuation and capitals are automatic in 25 languages."))
-    })
+    .when(roomy, |s| s.child(ruled("")))
+}
+
+/// The rest of the paper, with lines for what is still to be said. It takes no room that the words need.
+fn ruled(hint: &'static str) -> Div {
+    const APART: f32 = 44.;
+    let lines = gpui::canvas(|_, _, _| (), |area, (), window, _| {
+        let mut y = area.top() + px(APART);
+        while y < area.bottom() {
+            window.paint_quad(gpui::fill(gpui::Bounds::new(gpui::point(area.left(), y), gpui::size(area.size.width, px(1.))), theme::ink().opacity(0.13)));
+            y += px(APART);
+        }
+    });
+    div().relative().flex_1().min_h_0().overflow_hidden()
+        .child(lines.absolute().inset_0())
+        .child(div().absolute().left_0().top(px(APART - 28.)).text_size(px(16.)).text_color(soft()).child(hint))
 }
 
 /// The words of a passage that are being put right.

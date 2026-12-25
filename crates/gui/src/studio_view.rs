@@ -497,6 +497,21 @@ pub fn small_curve(old: Option<[Band; 5]>, new: [Band; 5]) -> Div {
     )
 }
 
+/// The same with its scale on it.
+pub fn marked_curve(bands: [Band; 5]) -> Div {
+    let words = |text: String| div().absolute().text_size(px(12.)).line_height(px(14.)).text_color(theme::dim()).child(text);
+    let plot = small_curve(None, bands)
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .child(div().absolute().left_0().right_0().top(relative(0.5)).h(px(1.)).bg(theme::line()))
+        .child(words(format!("+{NEAR:.0} dB")).left_0().top_0())
+        .child(words(format!("-{NEAR:.0} dB")).left_0().bottom_0());
+    let below = [(100.0, "100 Hz"), (1000.0, "1 kHz"), (8000.0, "8 kHz")]
+        .map(|(freq, name)| words(name.into()).left(relative(EQ_FREQ.position(freq) as f32)).ml(px(-16.)));
+    div().flex().flex_col().gap_1().child(plot).child(div().relative().flex_none().h(px(14.)).children(below))
+}
+
 /// What a whole sound does to every pitch of a take, in dB, as [`xdm100_core::compare::Heard::tone`] has it.
 pub fn tone_curve(tone: &[f32]) -> Div {
     let heights: Vec<f32> = tone.iter().map(|db| height(f64::from(*db), EQ_GAIN.max).clamp(0.02, 0.98)).collect();
@@ -562,6 +577,14 @@ fn paint_curves(area: Bounds<Pixels>, bands: &[Band; 5], on: bool, selected: usi
     }
     let strength = if on { 1.0 } else { 0.45 };
     paint_area(area, &gains(&bands[selected..=selected], reach), 0.5, band_colour(selected).opacity(0.28 * strength), window);
+    // What the chosen point does by itself, and a stem from every point to the line they make together.
+    paint_line(area, &gains(&bands[selected..=selected], reach), 1.6, band_colour(selected).opacity(0.9 * strength), window);
+    for (i, band) in bands.iter().enumerate().filter(|(_, b)| b.on) {
+        let sum = bands.iter().map(|b| b.gain_at(band.freq, RATE)).sum();
+        let [own, all] = [band.gain, sum].map(|gain| area.bottom() - area.size.height * height(gain, reach).clamp(0.0, 1.0));
+        let x = area.left() + area.size.width * EQ_FREQ.position(band.freq) as f32;
+        window.paint_quad(fill(Bounds::new(point(x - px(0.75), own.min(all)), size(px(1.5), (own - all).abs())), band_colour(i).opacity(0.8 * strength)));
+    }
     let whole = gains(bands, reach);
     paint_line(area, &whole, 9.0, theme::cream().opacity(0.10 * strength), window);
     paint_line(area, &whole, 5.0, theme::cream().opacity(0.16 * strength), window);

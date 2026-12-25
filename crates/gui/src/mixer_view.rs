@@ -524,7 +524,7 @@ fn console(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Div {
         row = row.children(add_channel(app, "Add", cx).map(add_box));
     }
     // Above the channels in a small window, and one compact row so they stay in sight.
-    let master = master(app, if fit.small { Fit { fader: 58., ..fit } } else { fit }, cx);
+    let master = master(app, if fit.small { Fit { fader: 104., ..fit } } else { fit }, cx);
     if fit.small {
         return div().flex().flex_col().gap_2().child(master).child(row);
     }
@@ -895,7 +895,7 @@ fn goes_to(app: &MicApp, index: usize, Fit { form, .. }: Fit, cx: &mut Context<M
                 .border_color(if on { gpui::transparent_black() } else { theme::line().opacity(0.65) })
                 .font_family(theme::LABEL)
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(if form == Form::Tight { 13. } else { 15. }))
+                .text_size(px(if form == Form::Tight { 12. } else { 15. }))
                 .text_color(text)
                 .hover(|s| s.border_color(theme::dim()))
                 .focus_visible(|s| s.border_color(theme::text()))

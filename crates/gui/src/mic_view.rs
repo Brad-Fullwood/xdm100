@@ -84,6 +84,7 @@ pub fn input(app: &MicApp, xdm: bool, small: bool, low: bool, tall: bool, cx: &m
                 .when(!advice.is_empty(), |s| s.child(about(advice).text_size(px(13.)).line_height(px(16.)))),
         );
     let rumble = div()
+        .debug_selector(|| "rumble-row".into())
         .flex()
         .flex_none()
         .items_center()

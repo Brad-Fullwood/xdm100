@@ -352,7 +352,7 @@ pub struct MicApp {
     pub(crate) update_tool: bool,
     pub(crate) facts: firmware_view::Facts,
     /// Only show problems in the recent log on Settings.
-    pub(crate) log_problems: bool,
+    pub(crate) log_problems: Option<bool>,
     /// Where the log was saved, or why not.
     pub(crate) log_saved: Option<Result<String, String>>,
     /// When the newest version was last looked up, in seconds since 1970.
@@ -522,7 +522,7 @@ impl MicApp {
             list_open: false,
             update_tool: false,
             facts: Default::default(),
-            log_problems: true,
+            log_problems: None,
             log_saved: None,
             checked: None,
             copied: None,

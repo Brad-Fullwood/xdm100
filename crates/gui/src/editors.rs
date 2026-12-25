@@ -100,7 +100,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         Step::Equaliser => {
             let starts = choose(studio_view::curves(app), match () {
                 () if small => Starts::Row,
-                () if header::huge(window) => Starts::Cards,
+                () if wide(window) => Starts::Cards,
                 () => Starts::Line,
             }, cx);
             let (above, below) = if small { (Some(starts), None) } else { (None, Some(starts)) };
@@ -267,7 +267,6 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
         () if few => Starts::Stack,
         () => Starts::Line,
     }, cx);
-    let dials = dials.when(!on, |s| s.opacity(0.85));
     let row = div().flex().flex_none().items_center();
     if small {
         return sheet(app, step, face.about, meter, Some(starts), small, cx)
@@ -802,7 +801,8 @@ pub fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &
         keys,
         corner: match (small, there, on) {
             (true, ..) => None,
-            (_, false, _) => Some("No mic, so nothing is heard".into()),
+            // The strip over it says it in large words.
+            (_, false, _) => None,
             (_, _, false) => Some("Off: your voice goes through as it is".into()),
             _ => None,
         },

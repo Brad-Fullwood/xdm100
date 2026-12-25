@@ -298,7 +298,7 @@ fn goes_on(app: &MicApp, page: Page) -> Option<(Hsla, &'static str)> {
         Page::Calls if app.call.is_some() && app.muted() => Some((theme::text(), "you are muted in a call")),
         Page::Calls if app.call.is_some() => Some((theme::live(), "you are in a call")),
         Page::Recordings if app.state.recorder.recording => Some((theme::red(), "it records")),
-        Page::Dictation if matches!(app.state.words.dictation, Dictation::Listening) => Some((theme::amber(), "it types what you say")),
+        Page::Dictation if matches!(app.state.words.dictation, Dictation::Listening) => Some((theme::red(), "it types what you say")),
         _ => None,
     }
 }

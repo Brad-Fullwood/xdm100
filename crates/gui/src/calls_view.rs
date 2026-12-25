@@ -182,7 +182,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         Shown::Nothing => main = main.child(idle(app)),
     }
     if small {
-        return page::stack().child(main).when(!empty, |s| s.child(settings_button(app, cx))).children(setup).child(list);
+        return page::stack().child(main).when(!empty, |s| s.child(settings_button(app, true, cx))).children(setup).child(list);
     }
     let left = if width == Width::Middle { 300. } else if header::huge(window) { 420. } else { 350. };
     let history = &app.finding.call_history;
@@ -195,7 +195,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     }
     let list = div().relative().flex_none().w(px(left)).h_full()
         .child(page::column("calls-list", Some(left))
-            .when(!empty, |s| s.child(settings_button(app, cx))).child(list).scrolls_with("calls-list", history))
+            .child(list).scrolls_with("calls-list", history))
         .when(more, |s| s.child(div().absolute().bottom_0().left_0().right_0().h(px(42.)).bg(fade)));
     let columns = page::columns().child(list);
     let mut body = page::column("calls-main", None);
@@ -209,15 +209,17 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     columns.child(body.child(filled(main)).scrolls_with("calls-main", &app.finding.calls))
 }
 
-fn settings_button(app: &MicApp, cx: &mut Context<MicApp>) -> Stateful<Div> {
+fn settings_button(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let look = if app.call_settings_open { Look::Lit(theme::cream()) } else { Look::Quiet };
-    button("call-settings", Some("settings"), "Call settings", look, cx, |app, _, cx| {
+    button("call-settings", Some("settings"), if small { "Call settings" } else { "" }, look, cx, |app, _, cx| {
         app.call_settings_open = !app.call_settings_open;
         app.finding.calls.set_offset(point(px(0.), px(0.)));
         app.menu = None;
         cx.notify();
     })
-    .min_h(px(38.))
+    .aria_label("Call settings")
+    .when(small, |s| s.min_h(px(38.)))
+    .when(!small, |s| s.tooltip(tip("Call settings")))
 }
 
 /// Whether the page has this recording open as the notes of the past call it shows.
@@ -480,9 +482,10 @@ fn keeping(call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div {
     // The next picture takes the light away again. One comes at least once a second in a call.
     let fresh = last.is_some_and(|at| now.saturating_sub(at) < MARK_LIT);
     let marks = match last.map(when::clock) {
-        None => "Or press the M key".to_owned(),
-        Some(at) if call.marks == 1 => format!("1 mark, at {at}"),
-        Some(at) => format!("{} marks, the last at {at}", call.marks),
+        // The panel under it says what M does, where there is one.
+        None => small.then(|| "Or press the M key".to_owned()),
+        Some(at) if call.marks == 1 => Some(format!("1 mark, at {at}")),
+        Some(at) => Some(format!("{} marks, the last at {at}", call.marks)),
     };
     let look = if fresh { Look::Lit(theme::cream()) } else { Look::InkChosen };
     div()
@@ -499,12 +502,12 @@ fn keeping(call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div {
                 .flex_none(),
         )
         // Not a tip of the button, where it would cover the count while the mouse is still on it.
-        .child(
+        .children(marks.map(|marks| {
             title(marks, 18.)
                 .id("call-marks")
                 .flex_none()
-                .tooltip(tip("Each mark is a flag on the notes, named afterwards by the words that were just said.")),
-        )
+                .tooltip(tip("Each mark is a flag on the notes, named afterwards by the words that were just said."))
+        }))
         .child(
             div()
                 .id("notes-kept")
@@ -528,7 +531,7 @@ fn keeping(call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div {
             .tooltip(tip("The call goes on. The notes so far open here when it ends.")),
         )
         .child(
-            button("notes-stop", Some("trash-2"), "", Look::Ink, cx, |app, _, cx| {
+            button("notes-stop", Some("trash-2"), if small { "" } else { "Discard" }, Look::Ink, cx, |app, _, cx| {
                 app.confirm = Some(Confirm::DropNotes);
                 cx.notify();
             })
@@ -555,7 +558,7 @@ fn timeline(talk: &Talk, secs: f64, now: bool, recording: Option<[f32; 2]>, mark
     let plot = div().absolute().inset_0().child(bars(talk, now, fraction)).when_some(recording, |s, [from, to]| {
         s.child(div().absolute().top_0().bottom_0().left(relative(from * fraction))
             .w(relative((to - from) * fraction)).min_w(px(2.))
-            .border_t_4().border_color(theme::live()).bg(theme::live().opacity(0.17)))
+            .border_t_4().border_color(theme::red()).bg(theme::red().opacity(0.17)))
     }).children(marks.iter().map(|at| {
         div().absolute().top_0().bottom_0().left(relative((at / whole) as f32)).w(px(2.)).bg(theme::exciter())
             .child(div().absolute().top_0().left_0().w(px(13.)).h(px(10.)).rounded_sm().bg(theme::exciter()))
@@ -577,7 +580,7 @@ fn timeline(talk: &Talk, secs: f64, now: bool, recording: Option<[f32; 2]>, mark
     });
     Frame {
         keys: [(you(), "You".into()), (them(), "Them".into())].into_iter()
-            .chain(recording.map(|_| (theme::live(), "Recorded".into()))).collect(),
+            .chain(recording.map(|_| (theme::red(), "Recorded".into()))).collect(),
         corner: Some("A taller bar is more talking".into()),
         rows: vec![Row {
             left: vec![(0.75, "You".into()), (0.25, "Them".into())],
@@ -883,8 +886,9 @@ fn history(app: &MicApp, small: bool, compact: bool, tall: bool, cx: &mut Contex
             div()
                 .flex()
                 .items_center()
-                .justify_between()
-                .child(title(format!("Past calls ({})", app.past_calls.len()), 22.))
+                .gap_2()
+                .child(title(format!("Past calls ({})", app.past_calls.len()), 22.).flex_1().min_w_0())
+                .when(!small && !matches!(shown(app), Shown::Nothing), |s| s.child(settings_button(app, false, cx)))
                 .when(!app.past_calls.is_empty() && app.confirm != Some(Confirm::ClearCalls), |s| {
                     s.child(
                         button("calls-clear", Some("trash-2"), "", Look::Quiet, cx, |app, _, cx| {
@@ -922,7 +926,7 @@ fn history(app: &MicApp, small: bool, compact: bool, tall: bool, cx: &mut Contex
     let mut list = div().flex().flex_col().gap_1();
     let mut day = String::new();
     for (i, call) in app.past_calls.iter().take(few).enumerate() {
-        let this = when::day(call.started_unix);
+        let this = when::week(call.started_unix);
         if this != day {
             list = list.child(
                 div().px_2().pt_2().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::dim()).child(this.clone()),
@@ -930,7 +934,7 @@ fn history(app: &MicApp, small: bool, compact: bool, tall: bool, cx: &mut Contex
             day = this;
         }
         let recording = call.recording.as_ref().and_then(|dir| app.recordings.iter().find(|r| &r.dir == dir));
-        let name = recording.map_or_else(|| short_name(&call.app), |r| &r.name);
+        let name = recording.map_or_else(|| short_name(&call.app), |r| undated(&r.name, call.started_unix));
         let words = call.recording.as_ref().filter(|_| tall).and_then(|dir| app.openings.get(dir));
         list = list.child(row(i, call, name, words, open == Some(call.started_unix), if compact { None } else { Some(if tall { 40. } else { 24. }) }, cx));
     }
@@ -949,6 +953,12 @@ fn history(app: &MicApp, small: bool, compact: bool, tall: bool, cx: &mut Contex
 /// Everybody here runs Linux, so a program's name does not need to say so.
 fn short_name(app: &str) -> &str {
     app.strip_suffix(" for Linux").unwrap_or(app)
+}
+
+/// A recording is named after its call and when it was, and the row says when by itself.
+fn undated(name: &str, at: u64) -> &str {
+    let when = format!(", {} {}", when::day_month(at), when::clock(at));
+    name.strip_suffix(when.as_str()).filter(|n| !n.is_empty()).unwrap_or(name)
 }
 
 /// The last seven days in one sentence.
@@ -1010,7 +1020,10 @@ fn row(i: usize, call: &PastCall, name: &str, words: Option<&String>, open: bool
                 .when(call.recording.is_some(), |s| {
                     s.child(icon("file-text", 15., if open { theme::ink() } else { theme::dim() }))
                 })
-                .child(small().child(when::clock(id))),
+                .child(small().flex_none().child(match when::short_date(id) {
+                    today if today == "Today" => when::clock(id),
+                    day => format!("{day}, {}", when::clock(id)),
+                })),
         )
         .children(words.map(|words| small().w_full().truncate().child(words.clone())))
         .map(|s| if let Some(height) = lane_height { s.child(lane(&call.talk, height)) } else {
@@ -1237,7 +1250,7 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
                 .children(recording.filter(|_| folded).map(|[from, to]| {
                     div().flex_1().min_w_0().relative().child(lane(talk, 26.)).child(div().absolute().inset_0().child(
                         div().absolute().top_0().bottom_0().left(relative(from)).w(relative(to - from)).min_w(px(3.))
-                            .border_2().border_color(theme::live()).bg(theme::live().opacity(0.17)),
+                            .border_2().border_color(theme::red()).bg(theme::red().opacity(0.17)),
                     ))
                 })))
             .child(recordings_view::listen(app, entry, if header::low(window) { 60. } else { 84. }, cx))

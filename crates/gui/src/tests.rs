@@ -589,6 +589,39 @@ fn the_voice_set_up_listens_reports_and_goes_back(cx: &mut TestAppContext) {
     assert_eq!(steps(&sent), [TuneStep::Start]);
 }
 
+#[gpui::test]
+fn a_low_window_shows_every_finding_of_the_set_up(cx: &mut TestAppContext) {
+    let (app, _sent, cx) = open(cx, OLD, Page::Mic);
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    let names = ["Level", "Noise", "Echo", "Tone", "S sounds", "Loudness", "Steps"];
+    let findings = names.map(|what| Finding { grade: Grade::Good, what: what.into(), heard: "Something was heard.".into(), advice: "Nothing to do.".into() });
+    app.update(cx, |app, cx| {
+        let state = State { tune: Some(Tune::Done(TuneReport { findings: findings.into(), can_undo: true })), ..app.state.clone() };
+        app.receive(Update::Service(Event::State(state)), cx);
+    });
+    cx.run_until_parked();
+    for id in ["found-level", "found-noise", "found-echo", "found-tone", "found-s-sounds", "found-loudness", "found-steps"] {
+        let at = cx.debug_bounds(id).expect(id);
+        assert!(at.bottom() < px(784.), "{id} ends at {:?}", at.bottom());
+    }
+}
+
+#[gpui::test]
+fn the_large_picture_of_the_voice_leaves_the_mic_and_the_headphones_whole(cx: &mut TestAppContext) {
+    let (app, _sent, cx) = open(cx, OLD, Page::Mic);
+    for (width, height) in [(3052., 1648.), (2196., 1648.), (1518., 1648.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        app.update(cx, |app, cx| {
+            app.voice_open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let [mic, phones, rumble, column] = ["the-mic", "the-phones", "rumble-row", "left-column"].map(|id| cx.debug_bounds(id).expect(id));
+        assert!(rumble.bottom() <= mic.bottom(), "at {width}: {rumble:?} in {mic:?}");
+        assert!(mic.bottom() < phones.top() && phones.bottom() <= column.bottom() + px(1.), "at {width}: {phones:?} in {column:?}");
+    }
+}
+
 /// The last thing that was asked of the player.
 fn last_comparing(sent: &Sent) -> Option<Comparing> {
     let asked = sent.service.try_iter().filter_map(|r| if let Request::Compare(wanted) = r { Some(wanted) } else { None });
@@ -1877,9 +1910,8 @@ fn settings_log_filters_to_problems_only(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(on_screen(cx, "log-problems"));
     // A page of routine lines tells nobody anything, so the problems are what it opens with.
-    app.read_with(cx, |app, _| assert!(app.log_problems));
-    assert!(!on_screen(cx, "log-line-0") && on_screen(cx, "log-line-1"));
+        assert!(!on_screen(cx, "log-line-0") && on_screen(cx, "log-line-1"));
     click(cx, "log-problems");
     assert!(on_screen(cx, "log-line-0") && on_screen(cx, "log-line-1"));
-    app.read_with(cx, |app, _| assert!(!app.log_problems));
+    app.read_with(cx, |app, _| assert_eq!(app.log_problems, Some(false)));
 }

@@ -304,7 +304,14 @@ impl Service {
             self.state.actions = snap.actions;
             self.state.recorder = snap.recorder;
             self.state.check = snap.check;
-            self.state.keeping_up = keeping_up;
+            let before = std::mem::replace(&mut self.state.keeping_up, keeping_up);
+            // The log says when, as the counts only keep the last time.
+            if self.state.keeping_up.breaks > before.breaks {
+                eprintln!("the voice was cut for a moment, as the computer was too busy");
+            }
+            if self.state.keeping_up.noisy > before.noisy {
+                eprintln!("some noise got through, as the computer was too busy");
+            }
             self.state.error = error;
             self.broadcast(&Event::State(self.state.clone()), |_| true);
         }

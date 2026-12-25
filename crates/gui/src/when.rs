@@ -1,5 +1,5 @@
 //! Dates and times as people say them, in the time zone of this computer.
-use jiff::{Timestamp, Zoned, tz::TimeZone};
+use jiff::{Timestamp, ToSpan, Zoned, tz::TimeZone};
 
 fn local(unix: u64) -> Zoned {
     let at = i64::try_from(unix).ok().and_then(|secs| Timestamp::from_second(secs).ok());
@@ -41,6 +41,30 @@ pub fn short_date(unix: u64) -> String {
     }
 }
 
+/// "22 Dec".
+pub fn day_month(unix: u64) -> String {
+    local(unix).strftime("%-d %b").to_string()
+}
+
+/// "This week", "Last week" or "Week of 7 December".
+pub fn week(unix: u64) -> String {
+    week_from(&local(unix), &Zoned::now())
+}
+
+fn week_from(at: &Zoned, now: &Zoned) -> String {
+    let monday = |of: &Zoned| {
+        let days = i64::from(of.weekday().to_monday_zero_offset());
+        of.date().checked_sub(days.days()).unwrap_or(of.date())
+    };
+    let (start, this) = (monday(at), monday(now));
+    match this.checked_sub(7.days()) {
+        _ if start == this => "This week".into(),
+        Ok(last) if start == last => "Last week".into(),
+        _ if start.year() == this.year() => format!("Week of {}", start.strftime("%-d %B")),
+        _ => format!("Week of {}", start.strftime("%-d %B %Y")),
+    }
+}
+
 fn day_from(at: &Zoned, now: &Zoned) -> String {
     let same = |other: &Zoned| at.date() == other.date();
     if same(now) {
@@ -57,6 +81,16 @@ fn day_from(at: &Zoned, now: &Zoned) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weeks_start_on_monday() {
+        let at = |text: &str| format!("{text}T12:00[Europe/London]").parse::<Zoned>().unwrap();
+        let friday = at("2026-12-25");
+        assert_eq!(week_from(&at("2026-12-21"), &friday), "This week");
+        assert_eq!(week_from(&at("2026-12-20"), &friday), "Last week");
+        assert_eq!(week_from(&at("2026-12-13"), &friday), "Week of 7 December");
+        assert_eq!(week_from(&at("2025-12-31"), &friday), "Week of 29 December 2025");
+    }
 
     #[test]
     fn days_are_named() {

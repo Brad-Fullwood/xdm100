@@ -351,6 +351,8 @@ fn levels(app: &MicApp, name: &'static str, room: bool, small: bool, tight: bool
 }
 
 fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpui::Window, cx: &mut Context<MicApp>) -> Div {
+    // In a low window every finding is one line, so that all of them are in sight.
+    let brief = !wide && !crate::editors::picture_first(window);
     let poor = report.findings.iter().filter(|f| f.grade == Grade::Poor).count();
     let apps = app.hearing();
     // Someone in a call hears the old one until this is kept.
@@ -361,7 +363,7 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
         _ => "The new sound is on now.".into(),
     };
     let (head, words) = match poor {
-        0 => (if app.kept.is_some() { "Your new sound is ready" } else { "Your mic is set up for your voice" }, format!("{on} This is what it heard and what it did.")),
+        0 => (if app.kept.is_some() { "Your new sound is ready" } else { "Your mic is set up for your voice" }, if brief { on } else { format!("{on} This is what it heard and what it did.") }),
         _ => ("Set up, with something for you to change", format!("{on} What needs you is marked red.")),
     };
     let across = if small { 1 } else { 2 };
@@ -425,6 +427,14 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
                     }))
                     .into_any_element()
             };
+            if brief {
+                let line = |f| line(app, f, small);
+                let (tone, rest): (Vec<_>, Vec<_>) = report.findings.iter().partition(|f| f.what == "Tone");
+                return s.child(
+                    div().flex().flex_col().flex_none().px_4().py_2().rounded_md().bg(theme::well()).text_color(theme::text())
+                        .children(rest.into_iter().chain(tone).map(line)),
+                );
+            }
             if !wide {
                 return s.child(rows(report.findings.iter().collect()));
             }
@@ -474,8 +484,37 @@ fn keep(app: &MicApp, wide: bool, cx: &mut Context<MicApp>) -> Vec<gpui::Statefu
     into.into_iter().chain([new]).collect()
 }
 
-fn card(app: &MicApp, found: &Finding) -> Div {
-    let (colour, grade) = match found.grade {
+/// One finding as a line. What was done about it is said where someone has to do something, and otherwise in its tip.
+fn line(app: &MicApp, found: &Finding, small: bool) -> Div {
+    let (colour, grade) = judged(found);
+    let id = format!("found-{}", found.what.to_lowercase().replace(' ', "-"));
+    let selector = id.clone();
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .child(
+            div()
+                .id(SharedString::from(id))
+                .debug_selector(move || selector)
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(25.))
+                .tooltip(tip(format!("{} {}", found.heard, found.advice)))
+                .child(lamp(true, colour, 11.))
+                .child(title(SharedString::from(found.what.clone()), 17.).flex_none().w(px(if small { 66. } else { 78. })))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).child(found.heard.clone()))
+                .child(div().flex_none().text_size(px(13.5)).text_color(colour).child(grade)),
+        )
+        .when(found.grade == Grade::Poor || colour == theme::amber(), |s| {
+            s.child(div().pl(px(if small { 85. } else { 97. })).pb_1().text_size(px(14.)).line_height(px(18.)).text_color(theme::dim()).child(found.advice.clone()))
+        })
+        .when(found.what == "Tone" && app.in_use().studio.eq.on, |s| s.child(old_and_new(app, 44.)))
+}
+
+fn judged(found: &Finding) -> (Hsla, &'static str) {
+    match found.grade {
         Grade::Good => (theme::live(), "Good"),
         // What the new sound takes care of asks nothing of anyone.
         Grade::Fair if matches!(found.what.as_str(), "Noise" | "Tone" | "S sounds") => (theme::live(), "Fixed"),
@@ -483,7 +522,29 @@ fn card(app: &MicApp, found: &Finding) -> Div {
         Grade::Fair if found.what == "Level" && found.heard.starts_with("Loud enough") => (theme::live(), "Good"),
         Grade::Fair => (theme::amber(), "Could be better"),
         Grade::Poor => (theme::red(), "Needs you"),
-    };
+    }
+}
+
+/// The tone before and after, drawn over each other.
+fn old_and_new(app: &MicApp, high: f32) -> Div {
+    let old = app.before_tune.as_ref().map(|w| &w.studio).filter(|s| s.on && s.eq.on);
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .pt_1()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(crate::studio_view::small_curve(old.map(|s| s.eq.bands), app.in_use().studio.eq.bands).h(px(high)))
+                .child(div().flex().justify_between().text_size(px(12.)).line_height(px(14.)).text_color(theme::dim()).children(["Deep", "Middle", "Sharp"])),
+        )
+        .child(div().flex_none().child(key(theme::text().opacity(0.45), "Old")).child(key(theme::live(), "New")))
+}
+
+fn card(app: &MicApp, found: &Finding) -> Div {
+    let (colour, grade) = judged(found);
     div()
         .flex_1()
         .min_w_0()
@@ -507,22 +568,5 @@ fn card(app: &MicApp, found: &Finding) -> Div {
         .child(div().text_size(px(16.)).line_height(px(22.)).child(found.heard.clone()))
         .child(div().text_size(px(15.)).line_height(px(21.)).text_color(theme::dim()).child(found.advice.clone()))
         // What was done to the tone is easier seen than read.
-        .when(found.what == "Tone" && app.in_use().studio.eq.on, |s| {
-            let old = app.before_tune.as_ref().map(|w| &w.studio).filter(|s| s.on && s.eq.on);
-            s.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .pt_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(crate::studio_view::small_curve(old.map(|s| s.eq.bands), app.in_use().studio.eq.bands).h(px(64.)))
-                            .child(div().flex().justify_between().text_size(px(12.)).line_height(px(14.)).text_color(theme::dim()).children(["Deep", "Middle", "Sharp"])),
-                    )
-                    .child(div().flex_none().child(key(theme::text().opacity(0.45), "Old")).child(key(theme::live(), "New"))),
-            )
-        })
+        .when(found.what == "Tone" && app.in_use().studio.eq.on, |s| s.child(old_and_new(app, 64.)))
 }

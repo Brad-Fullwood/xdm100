@@ -51,7 +51,13 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             let huge = crate::header::huge(window);
             return stack.child(sounds(app, false, huge, if huge { 92. } else if width == Width::Large { 84. } else { 64. }, cx)).child(measured(cx));
         }
-        let parts = [(false, "Studio sound".into()), (true, if study.speaker == Some(Who::Them) { "About their voice" } else { "About your voice" }.into())];
+        let whose_voice = if study.speaker == Some(Who::Them) { "About their voice" } else { "About your voice" };
+        // Its best known number stands on it, so that nobody has to guess what is behind it.
+        let measured_voice = match study.portrait.pitch {
+            Some([_, middle, _]) if width != Width::Small => format!("{whose_voice}: {middle:.0} Hz"),
+            _ => whose_voice.to_owned(),
+        };
+        let parts = [(false, "Studio sound".into()), (true, measured_voice.into())];
         let tabs = choices("lab-part", parts, &app.lab.about, theme::cream(), cx, |app, about, cx| {
             app.lab.about = about;
             cx.notify();
@@ -705,7 +711,7 @@ fn sounds(app: &MicApp, small: bool, huge: bool, side: f32, cx: &mut Context<Mic
         }));
     }
     let surface = if lab.processed { after() } else { theme::faded(after()) };
-    let deck = grouped(dials, small).when(!lab.processed, |s| s.opacity(0.7));
+    let deck = grouped(dials, small);
     if huge {
         return plate(surface)
             .p(px(20.))

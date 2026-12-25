@@ -11,7 +11,7 @@ use crate::{
     when,
     workers::{FirmwareRequest, FirmwareTask, Progress},
 };
-use gpui::{Context, Div, FontWeight, Hsla, SharedString, Stateful, Window, div, linear_color_stop, linear_gradient, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Hsla, Stateful, Window, div, linear_color_stop, linear_gradient, prelude::*, px};
 use std::process::Command;
 use xdm100_core::{ipc::{Hears, Request}, protocol::Firmware, recording::recordings_dir, words::Model};
 
@@ -124,27 +124,26 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     if tall {
         // Two balanced columns: what the mic and this computer hold on the left, how they behave on the right.
         let [computer, knob, recordings, speech] = sound;
-        let left = stand("settings-main", None, state.chain([recordings, speech]).collect()).child(lately(app, cx)).scrolls("settings-main");
-        let right = if width == Width::Middle { Some(580.) } else { None };
-        let settings = [computer, knob].into_iter().chain(help.into_iter().flatten()).collect();
+        let column = |parts: Vec<Div>| div().flex().flex_col().flex_1().min_w_0().gap_4().children(parts.into_iter().map(|p| p.flex_none()));
+        let settings = [knob].into_iter().chain(help.into_iter().flatten()).collect();
+        let both = div().flex().flex_none().items_start().gap_4()
+            .child(column(state.chain([recordings, speech, computer]).collect()))
+            .child(column(settings));
+        // The log stands under both and takes the height that is left.
         return div().size_full().flex().justify_center().child(
-            page::columns()
-                .w_full()
-                .max_w(px(2400.))
-                .child(left)
-                .child(stand("settings-sound", right, settings).scrolls("settings-sound")),
+            page::column("settings-main", None).max_w(px(2400.)).child(both).child(lately(app, true, cx)).scrolls("settings-main"),
         );
     }
     if width == Width::Middle {
         // Split evenly at 1280x800 so neither column overflows while the other sits half empty.
         let [computer, knob, recordings, speech] = sound;
-        let left = state.chain([computer, knob]).collect();
-        let right = [recordings, speech].into_iter().chain(help.into_iter().flatten()).collect();
+        let left = state.chain([computer]).collect();
+        let right = [recordings, speech, knob].into_iter().chain(help.into_iter().flatten()).collect();
         return page::columns()
             .child(stand("settings-main", None, left).scrolls("settings-main"))
             .child(stand("settings-keys", Some(500.), right).scrolls("settings-keys"));
     }
-    let state = stand("settings-main", None, state.collect()).child(lately(app, cx)).scrolls("settings-main");
+    let state = stand("settings-main", None, state.collect()).child(lately(app, false, cx)).scrolls("settings-main");
     let [keys_card, commands_card, about_card] = help;
     let middle = sound.into_iter().chain(about_card).collect();
     page::columns()
@@ -168,6 +167,8 @@ fn is_problem(says: &str) -> bool {
         "failed",
         "error",
         "dropout",
+        "voice was cut",
+        "noise got through",
         "bad request",
         "client is dropped",
         "no noise removal",
@@ -204,10 +205,12 @@ fn save_log_button(cx: &mut Context<MicApp>) -> Stateful<Div> {
 const NEWEST: usize = 60;
 
 /// What the program in the background wrote down, newest first. Problems alone take only the height they need.
-fn lately(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+/// A `tall` window has the room for all of them, until the switch says otherwise.
+fn lately(app: &MicApp, tall: bool, cx: &mut Context<MicApp>) -> Div {
+    let problems = app.log_problems.unwrap_or(!tall);
     let mut rows = Vec::new();
     let mut last_day = String::new();
-    for (i, (when, says)) in app.facts.lately.iter().enumerate().filter(|(i, (_, says))| if app.log_problems { is_problem(says) } else { *i < NEWEST }) {
+    for (i, (when, says)) in app.facts.lately.iter().enumerate().filter(|(i, (_, says))| if problems { is_problem(says) } else { *i < NEWEST }) {
         let (day, clock) = log_day_time(when);
         if !day.is_empty() && day != last_day {
             rows.push(
@@ -242,12 +245,12 @@ fn lately(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     } else {
         "No problems in the last three days."
     };
-    let filter = toggle("log-problems", "Problems only", app.log_problems, on_rack(theme::amber()), cx, |app, cx| {
-        app.log_problems = !app.log_problems;
+    let filter = toggle("log-problems", "Problems only", problems, on_rack(theme::live()), cx, move |app, cx| {
+        app.log_problems = Some(!problems);
         cx.notify();
     });
     let empty = rows.is_empty();
-    let whole = !app.log_problems;
+    let whole = !problems;
     let list = div()
         .id("lately")
         .debug_selector(|| "lately".into())
@@ -298,10 +301,6 @@ fn lately(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                 .child(list)
                 .when(whole && !empty, |s| s.child(fade)),
         )
-}
-
-fn number(what: impl Into<SharedString>, value: String) -> Div {
-    div().flex().flex_col().child(title(value, 34.)).child(div().text_color(theme::dim()).child(what.into()))
 }
 
 /// Whether everything between the voice and the apps works, a line each, with what to do about it.
@@ -365,7 +364,7 @@ fn health(app: &MicApp, small: bool, with_log: bool, cx: &mut Context<MicApp>) -
         (0, 0) if kept.minutes == 0 && app.studio.on && !ours.is_empty() => (good, "None so far.".to_owned()),
         (0, 0) if kept.minutes == 0 => (quiet, "None. They are counted while an app listens and the sound processing is on.".to_owned()),
         (0, 0) => (good, format!("None in {time} of listening.")),
-        (0, noisy) => (bad, format!("None in {time}. {} some noise got through{when}, because this computer was too busy.", times(noisy))),
+        (0, noisy) => (bad, format!("{} in {time} some noise got through{when}, because this computer was too busy. Your voice was never cut.", times(noisy))),
         (breaks, _) => (bad, format!("{} in {time} your voice was cut{when}. This computer was too busy.", times(breaks))),
     };
     // What takes the most work can be turned down or off, which is the one thing to do about it here.
@@ -418,11 +417,9 @@ fn recordings(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     panel()
         .child(title("Recordings", 22.))
         .child(
-            div()
-                .flex()
-                .gap_8()
-                .child(number(if count == 1 { "recording" } else { "recordings" }, count.to_string()))
-                .children(much.map(|much| number("on your disk", much))),
+            div().flex().items_baseline().gap_2()
+                .child(title(format!("{count} {}", if count == 1 { "recording" } else { "recordings" }), 18.))
+                .children(much.map(|much| div().text_color(theme::dim()).child(format!("{much} on your disk")))),
         )
         .children(place.map(|place| {
             let full = place.clone();
@@ -517,7 +514,6 @@ fn commands(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             .items_center()
             .gap_3()
             .w_full()
-            .max_w(px(560.))
             .pl_3()
             .rounded_md()
             .bg(theme::well())
