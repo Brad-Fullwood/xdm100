@@ -625,6 +625,7 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
         row.when(two_sounds(app), |s| {
             let (which, whose) = if app.kept.is_some() { ("Old sound", theme::cream()) } else { ("New sound", theme::live()) };
             let to = match app.hearing().as_slice() {
+                [] if app.private() => "only this app hears it".to_owned(),
                 [] => "going out now".to_owned(),
                 [one] => format!("{one} hears it now"),
                 more => format!("{} apps hear it now", more.len()),

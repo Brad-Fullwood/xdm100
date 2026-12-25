@@ -401,7 +401,7 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
                             |app, before, cx| app.hear_before(before, cx),
                         )
                         .id("tune-compare")
-                        .tooltip(tip("Switches between your old sound and the new one, at the new gain. Everyone hears the one that is lit.")),
+                        .tooltip(tip("Switches between your old sound and the new one, at the new gain. Whoever hears you gets the one that is lit.")),
                     ),
             )
         })
