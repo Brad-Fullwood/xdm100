@@ -268,7 +268,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let around = AROUND - if beside { UNDER } else { 0. } + lane + if tall { 90.0 + pad * (8 / row) as f32 } else { 0.0 };
     let shown = (app.state.apps.len(), app.state.listeners.len(), (app.mixer.channels.len(), away), not_on_call_mix(app).is_some());
     let less = app.mixer_fit.less((app.active_mix, shown), window);
-    let fader = if small { 120. } else { (high - around - less).clamp(if low { 92. } else { 148. }, if beside { 460. } else { 580. }) };
+    let fader = if small { 120. } else { (high - around - less).clamp(if low { 92. } else { 148. }, if beside { 600. } else { 580. }) };
     // In the Stream mix the faders take that line, so that a channel is as high as in the other mixes.
     let links = !low && !small && (app.active_mix != Mix::Stream || app.mixer.channels.iter().any(|c| c.send(Mix::Stream) == Send::Off));
     let fader = if links || low || small { fader } else { fader + LINK_LINE };
@@ -968,7 +968,7 @@ fn goes_to(app: &MicApp, index: usize, Fit { form, .. }: Fit, cx: &mut Context<M
                 .h(px(high))
                 .flex()
                 .items_center()
-                .justify_center().gap_1()
+                .justify_center().gap(px(if wide { 4. } else { 3. }))
                 .rounded_sm()
                 .overflow_hidden()
                 .cursor_pointer()
@@ -984,7 +984,7 @@ fn goes_to(app: &MicApp, index: usize, Fit { form, .. }: Fit, cx: &mut Context<M
                 .border_color(if on { colour.opacity(0.75) } else if echo { gpui::transparent_black() } else { theme::line() })
                 .font_family(theme::LABEL)
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(if form == Form::Tight { 12. } else { 14. }))
+                .text_size(px(match form { Form::Tight => 12., Form::Roomy => 13., Form::Wide => 14. }))
                 .text_color(text)
                 .hover(|s| s.border_color(theme::dim()))
                 .focus_visible(|s| s.border_color(theme::text()))
@@ -1007,7 +1007,7 @@ fn goes_to(app: &MicApp, index: usize, Fit { form, .. }: Fit, cx: &mut Context<M
                     })
                 }))
                 .map(|s| match (on, echo) {
-                    (true, _) => s.child(icon("check", if form == Form::Tight { 11. } else { 14. }, colour).flex_none()),
+                    (true, _) => s.child(icon("check", if wide { 14. } else { 11. }, colour).flex_none()),
                     (_, true) => s.child(icon("lock", if form == Form::Tight { 11. } else { 13. }, text).flex_none()),
                     _ if wide => s.child(icon(glyph, 14., text).flex_none()),
                     _ => s,

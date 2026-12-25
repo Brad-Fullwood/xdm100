@@ -472,8 +472,8 @@ fn heard(app: &MicApp, across: bool, cx: &mut Context<MicApp>) -> Div {
     let called = missed.is_some();
     let included = mixer_view::hear_it(app, Mix::Chat).into_iter().next();
     let rows = div().flex().map(|s| if across { s.flex_wrap().flex_1().min_w(px(300.)).items_center().gap_x(px(22.)).gap_y(px(6.)) } else { s.flex_col().gap(px(4.)) });
-    // They stay in one line, so that none falls under the others by itself.
-    let mut switches = div().flex().map(|s| if across { s.flex_none().gap_x(px(20.)) } else { s.flex_col().gap(px(4.)) });
+    // They go to a line of their own together before they break into two.
+    let mut switches = div().flex().map(|s| if across { s.flex_initial().min_w_0().flex_wrap().gap_x(px(20.)).gap_y(px(6.)) } else { s.flex_col().gap(px(4.)) });
     for mix in [Mix::Chat, Mix::Stream, Mix::Recording, Mix::Monitor] {
         let (id, name) = match mix {
             Mix::Chat => ("pads-in-call", "Call"),
@@ -503,6 +503,7 @@ fn heard(app: &MicApp, across: bool, cx: &mut Context<MicApp>) -> Div {
                 }
             })
         });
+        let switch = div().debug_selector(move || format!("{id}-switch")).child(switch);
         switches = switches.child(match (mix, across) {
             (Mix::Chat, true) => div().flex().items_center().gap_2().child(switch).children(mixer_view::give_call_mix(app, "pads-to-call", |_| "Use Call mix".into(), cx)),
             (Mix::Chat, false) if called => div().flex().flex_col().items_start().gap_2().p_3().mb_1().rounded_md().bg(theme::well())

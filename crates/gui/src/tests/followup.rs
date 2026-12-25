@@ -264,6 +264,23 @@ fn what_recent_calls_left_to_do_stands_under_a_call(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn every_place_that_hears_the_pads_is_in_sight(cx: &mut TestAppContext) {
+    let (_, _, cx) = open(cx, OLD, Page::Pads);
+    let ids = ["pads-in-call-switch", "pads-in-stream-switch", "pads-in-recording-switch", "pads-in-speakers-switch"];
+    for (width, height) in [(3052., 1648.), (2196., 1648.), (1896., 1000.), (1518., 1648.), (1280., 800.), (760., 1500.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        let places: Vec<_> = ids.iter().map(|id| cx.debug_bounds(id).unwrap_or_else(|| panic!("no {id} at {width}"))).collect();
+        for (i, one) in places.iter().enumerate() {
+            assert!(f32::from(one.right()) <= width, "{} ends at {:?} of {width}", ids[i], one.right());
+            assert!(places[i + 1..].iter().all(|other| !one.intersects(other)), "{} lies on another at {width}", ids[i]);
+        }
+        let how_loud = cx.debug_bounds("pads-to-mixer").expect("the way to the mixer");
+        assert!(places.iter().all(|one| !one.intersects(&how_loud)), "a switch lies under How loud at {width}");
+    }
+}
+
+#[gpui::test]
 fn the_calls_stand_side_by_side_in_a_tall_window(cx: &mut TestAppContext) {
     let (app, _, cx) = open(cx, OLD, Page::Calls);
     let past = |started_unix| PastCall { app: "Teams".into(), started_unix, secs: 600.0, ..PastCall::default() };

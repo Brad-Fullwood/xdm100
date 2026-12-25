@@ -287,7 +287,7 @@ fn three_days(app: &MicApp) -> Div {
         let next = midnights.get(i).copied().unwrap_or(now);
         // A piece of a day too short for its name.
         if next - from > 8 * 3600 {
-            days = days.child(div().absolute().left(relative(place(from))).pl_1().text_size(px(12.5)).text_color(theme::dim()).child(when::day(from)));
+            days = days.child(div().absolute().left(relative(place(from))).pl_1().text_size(px(12.5)).text_color(theme::dim()).child(when::short_date(from)));
         }
     }
     div().debug_selector(|| "three-days".into()).flex().flex_none().flex_col().gap(px(5.))
