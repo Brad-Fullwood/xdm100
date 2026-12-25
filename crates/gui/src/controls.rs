@@ -910,6 +910,38 @@ pub fn blocked(id: &'static str, label: &'static str, why: impl Into<SharedStrin
         .child(label)
 }
 
+fn switch_box(on: bool, lit: Hsla) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .w(px(42.))
+        .h(px(22.))
+        .rounded_md()
+        .bg(theme::well())
+        // On a black surface only its edge shows.
+        .border_1()
+        .border_color(theme::line())
+        .p(px(1.))
+        .when(on, |s| s.justify_end())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(22.))
+                .h(px(18.))
+                .rounded_sm()
+                .bg(if on { lit } else { theme::raised() })
+                // A line for on and a ring for off, for who cannot tell the colours apart.
+                .child(if on {
+                    div().w(px(2.)).h(px(9.)).rounded_full().bg(theme::ink())
+                } else {
+                    div().size(px(8.)).rounded_full().border_2().border_color(theme::dim())
+                }),
+        )
+}
+
 /// A rocker switch with its name beside it.
 pub fn toggle(
     id: impl Into<SharedString>,
@@ -939,38 +971,7 @@ pub fn toggle(
         .rounded_md()
         .focus_visible(|s| s.bg(theme::text().opacity(0.16)))
         .on_click(cx.listener(move |app, _, _, cx| flip(app, cx)))
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .w(px(42.))
-                .h(px(22.))
-                .p(px(2.))
-                .rounded_md()
-                .bg(theme::well())
-                // On a black surface only its edge shows.
-                .border_1()
-                .border_color(theme::line())
-                .p(px(1.))
-                .when(on, |s| s.justify_end())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(22.))
-                        .h(px(18.))
-                        .rounded_sm()
-                        .bg(if on { lit } else { theme::raised() })
-                        // A line for on and a ring for off, for who cannot tell the colours apart.
-                        .child(if on {
-                            div().w(px(2.)).h(px(9.)).rounded_full().bg(theme::ink())
-                        } else {
-                            div().size(px(8.)).rounded_full().border_2().border_color(theme::dim())
-                        }),
-                ),
-        )
+        .child(switch_box(on, lit))
         .when(!label.is_empty(), |s| {
             s.child(
                 div()
@@ -979,6 +980,26 @@ pub fn toggle(
                     .child(label),
             )
         })
+}
+
+/// A rocker switch that cannot be used now, with the reason in its tooltip.
+pub fn toggle_off(id: &'static str, label: &'static str, why: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Switch)
+        .aria_label(label)
+        .aria_toggled(Toggled::False)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .py_1()
+        .opacity(0.5)
+        .cursor(CursorStyle::OperationNotAllowed)
+        .tooltip(tip(why))
+        .child(switch_box(false, theme::live()))
+        .child(div().text_size(px(14.)).text_color(theme::text()).child(label))
 }
 
 /// A sunken row of choices, one chosen.

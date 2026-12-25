@@ -1791,3 +1791,80 @@ fn the_live_voice_is_closed_until_it_is_asked_for(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(!on_screen(cx, "voice-show") && !on_screen(cx, "voice-hide"));
 }
+
+#[gpui::test]
+fn mixer_opens_on_call_mix_during_a_call_and_respects_user_choice(cx: &mut TestAppContext) {
+    // Open with no call: stays Stream.
+    let (app, _, cx) = open(cx, OLD, Page::Mixer);
+    app.read_with(cx, |app, _| assert_eq!(app.active_mix, Mix::Stream));
+    // A call starts while Mixer is open and nobody has touched it: the page follows to the Call mix.
+    let mut state = app.read_with(cx, |app, _| app.state.clone());
+    state.mixer.enabled = true;
+    state.listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100 }];
+    tell(&app, cx, Event::State(state.clone()));
+    app.read_with(cx, |app, _| assert_eq!(app.active_mix, Mix::Chat));
+    // Leave and open Mixer again while nobody has explicitly picked a mix: opens on Call.
+    app.update(cx, |app, cx| app.open_page(Page::Mic, cx));
+    app.update(cx, |app, cx| app.open_page(Page::Mixer, cx));
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert_eq!(app.active_mix, Mix::Chat));
+    // Once the user picks Stream, reopening or fresh state never moves them off it.
+    click(cx, "mix-stream");
+    app.read_with(cx, |app, _| assert_eq!(app.active_mix, Mix::Stream));
+    tell(&app, cx, Event::State(state));
+    app.update(cx, |app, cx| app.open_page(Page::Mic, cx));
+    app.update(cx, |app, cx| app.open_page(Page::Mixer, cx));
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert_eq!(app.active_mix, Mix::Stream));
+}
+
+#[gpui::test]
+fn callers_strip_pulls_unrouted_call_program_and_puts_left_out_channels_back(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mixer);
+    let callers = Mixer::default().channels.iter().position(|c| c.source == Source::Virtual(Virtual::Chat)).unwrap();
+    let mut state = app.read_with(cx, |app, _| app.state.clone());
+    state.mixer.enabled = true;
+    state.listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100 }];
+    state.apps = vec![AppStream { id: 42, name: "Teams".into(), media: "call".into(), to: None }];
+    tell(&app, cx, Event::State(state));
+    requests(&sent);
+    click(cx, &format!("put-here-{callers}"));
+    assert_eq!(requests(&sent), [Request::RouteApp { id: 42, to: Some(Virtual::Chat) }]);
+    click(cx, "mix-call");
+    requests(&sent);
+    click(cx, &format!("put-back-{callers}"));
+    assert_ne!(last_mixer(&sent).channels[callers].send(Mix::Chat), Send::Off);
+}
+
+#[gpui::test]
+fn dictation_toolbar_stays_put_while_listening_and_shows_elapsed_time(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Dictation);
+    cx.simulate_resize(size(px(1896.), px(1000.)));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    words_state(&app, cx, |w| {
+        w.model = Model::Ready;
+        w.last_at = now.saturating_sub(15);
+        w.last_words = "First line.".into();
+    });
+    let before = centre(cx, "copy-passages").x;
+    words_state(&app, cx, |w| w.dictation = Dictation::Listening);
+    assert!(on_screen(cx, "find-passage") && on_screen(cx, "clear-words") && on_screen(cx, "dictate-elapsed"));
+    assert!((centre(cx, "copy-passages").x - before).abs() < px(2.));
+}
+
+#[gpui::test]
+fn settings_log_filters_to_problems_only(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, Firmware::CURRENT, Page::Firmware);
+    cx.simulate_resize(size(px(1896.), px(1000.)));
+    app.update(cx, |app, cx| {
+        app.facts.lately = vec![
+            ("Dec 24 13:02:47".into(), "Teams started to listen".into()),
+            ("Dec 24 11:20:05".into(), "XDM-100 disconnected".into()),
+        ];
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(on_screen(cx, "log-problems"));
+    click(cx, "log-problems");
+    app.read_with(cx, |app, _| assert!(app.log_problems));
+}

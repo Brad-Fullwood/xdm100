@@ -12,7 +12,7 @@ use crate::{
     when,
     workers::{FirmwareRequest, FirmwareTask, Progress},
 };
-use gpui::{Context, Div, FontWeight, Hsla, SharedString, Stateful, Window, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Hsla, SharedString, Stateful, Window, div, linear_color_stop, linear_gradient, prelude::*, px};
 use std::process::Command;
 use xdm100_core::{ipc::{Hears, Request}, protocol::Firmware, recording::recordings_dir, words::Model};
 
@@ -105,70 +105,192 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let computer = panel()
         .child(title("Sound processing on this computer", 22.))
         .child(toggle("studio", "Process microphone for all apps", app.studio.on, on_rack(theme::live()), cx, crate::studio_view::flip_all))
-        .child(note("The steps De-noise, De-esser, Equaliser and Steady. Off, apps get the mic as it is.").max_w_full())
+        .child(note("The steps De-noise, De-esser, Equaliser and Steady. Off, only these steps stop. The steps inside the mic still run.").max_w_full())
         .child(note("It delays your voice by 0.06 seconds, which nobody notices on a call.").max_w_full());
-    let state = std::iter::once(first).chain(update).chain([health(app, small, cx)]);
+    let tall = page::tall(window);
+    let shows_log = !small && (tall || width == Width::Large);
+    let state = std::iter::once(first).chain(update).chain([health(app, small, !shows_log, cx)]);
     let sound = [computer, knob, recordings(app, cx), speech(app, cx)];
-    let help = [keys(app, small || header::low(window), cx), commands(app, cx), about(app, cx)];
+    let help = [keys(app, small || header::low(window), page::grand(window), cx), commands(app, cx), about(app, cx)];
     // One order at every size: the state, then what is set, then what is only read.
     if small {
         return page::stack().children(state).children(sound).children(help);
     }
     // Every panel is as high as what it holds. Only the log takes the room that is left.
     let stand = |id: &'static str, width: Option<f32>, parts: Vec<Div>| page::column(id, width).children(parts.into_iter().map(|p| p.flex_none()));
-    let tall = page::tall(window);
-    if width == Width::Middle {
-        return page::columns()
-            .child(stand("settings-main", None, state.chain(sound).collect()).when(tall, |s| s.child(lately(app))).scrolls("settings-main"))
-            .child(stand("settings-keys", Some(400.), help.into()).scrolls("settings-keys"));
-    }
-    let state = stand("settings-main", None, state.collect()).child(lately(app)).scrolls("settings-main");
     if tall {
-        // Two columns down to the edge, not wider than their lines are read well.
+        // Two balanced columns down to the edge: status and log on the left, settings and keys on the right.
+        let left = stand("settings-main", None, state.collect()).child(lately(app, cx)).scrolls("settings-main");
+        let right = if width == Width::Middle { Some(580.) } else { None };
         let settings = sound.into_iter().chain(help).collect();
-        return page::columns().max_w(px(2100.)).mx_auto().child(state).child(stand("settings-sound", None, settings).scrolls("settings-sound"));
+        return div().size_full().flex().justify_center().child(
+            page::columns()
+                .w_full()
+                .max_w(px(2400.))
+                .child(left)
+                .child(stand("settings-sound", right, settings).scrolls("settings-sound")),
+        );
     }
+    if width == Width::Middle {
+        // Split evenly at 1280x800 so neither column overflows while the other sits half empty.
+        let [computer, knob, recordings, speech] = sound;
+        let left = state.chain([computer, knob]).collect();
+        let right = [recordings, speech].into_iter().chain(help).collect();
+        return page::columns()
+            .child(stand("settings-main", None, left).scrolls("settings-main"))
+            .child(stand("settings-keys", Some(500.), right).scrolls("settings-keys"));
+    }
+    let state = stand("settings-main", None, state.collect()).child(lately(app, cx)).scrolls("settings-main");
+    let [keys_card, commands_card, about_card] = help;
+    let middle = sound.into_iter().chain([about_card]).collect();
     page::columns()
         .child(state)
-        .child(stand("settings-sound", None, sound.into()).scrolls("settings-sound"))
-        .child(stand("settings-keys", Some(440.), help.into()).scrolls("settings-keys"))
+        .child(stand("settings-sound", None, middle).scrolls("settings-sound"))
+        .child(stand("settings-keys", Some(440.), vec![keys_card, commands_card]).scrolls("settings-keys"))
+}
+
+/// Whether a line from the service log looks like a problem worth filtering to.
+fn is_problem(says: &str) -> bool {
+    // The space in front keeps "10 errors" a problem.
+    let lower = format!(" {}", says.to_lowercase());
+    if [" 0 error", " no error", " no dropout", " 0 dropout", "nothing lost", "none so far"]
+        .iter()
+        .any(|ok| lower.contains(ok))
+    {
+        return false;
+    }
+    [
+        "lost the mic",
+        "disconnected",
+        "failed",
+        "error",
+        "dropout",
+        "bad request",
+        "client is dropped",
+        "no noise removal",
+        "noise removal stopped",
+        "no real-time priority",
+        "could not",
+        "cannot",
+        "did not",
+        "timed out",
+        "warning",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+}
+
+/// Splits `Dec 24 13:02:47` into `("24 Dec", "13:02:47")`.
+fn log_day_time(when: &str) -> (String, &str) {
+    let Some((day, clock)) = when.rsplit_once(' ') else {
+        return (String::new(), when);
+    };
+    let day = match day.split_once(' ') {
+        Some((month, num)) => format!("{} {month}", num.trim()),
+        None => day.to_owned(),
+    };
+    (day, clock)
+}
+
+fn save_log_button(cx: &mut Context<MicApp>) -> Stateful<Div> {
+    button("save-log", Some("download"), "Save the log", Look::Quiet, cx, |app, _, cx| app.save_log(cx))
+        .tooltip(tip("The last three days of what the program in the background wrote down, to look into a problem or to send with a question."))
 }
 
 /// What the program in the background wrote down, newest first, in the room that is left.
-fn lately(app: &MicApp) -> Div {
-    let lines = app.facts.lately.iter().map(|(when, says)| {
-        div()
-            .flex()
-            .flex_none()
-            .gap_4()
-            .py(px(5.))
-            .border_b_1()
-            .border_color(theme::line().opacity(0.4))
-            .child(div().flex_none().w(px(130.)).text_color(theme::dim()).child(when.clone()))
-            .child(div().flex_1().min_w_0().child(says.clone()))
+fn lately(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let mut rows = Vec::new();
+    let mut last_day = String::new();
+    for (when, says) in app.facts.lately.iter().filter(|(_, says)| !app.log_problems || is_problem(says)) {
+        let (day, clock) = log_day_time(when);
+        if !day.is_empty() && day != last_day {
+            rows.push(
+                div()
+                    .flex_none()
+                    .pt(px(if rows.is_empty() { 4. } else { 12. }))
+                    .pb(px(3.))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::dim())
+                    .child(day.clone()),
+            );
+            last_day = day;
+        }
+        let warn = is_problem(says);
+        rows.push(
+            div()
+                .flex()
+                .flex_none()
+                .items_start()
+                .gap_3()
+                .py(px(5.))
+                .border_b_1()
+                .border_color(theme::line().opacity(0.4))
+                .child(div().flex_none().w(px(74.)).text_color(theme::dim()).child(clock.to_owned()))
+                .child(div().flex_1().min_w_0().when(warn, |s| s.text_color(theme::amber())).child(says.clone())),
+        );
+    }
+    let empty_note = if app.facts.lately.is_empty() {
+        "Nothing was written down."
+    } else {
+        "No problems in the last three days."
+    };
+    let filter = toggle("log-problems", "Problems only", app.log_problems, on_rack(theme::amber()), cx, |app, cx| {
+        app.log_problems = !app.log_problems;
+        cx.notify();
     });
-    let empty = app.facts.lately.is_empty();
+    let empty = rows.is_empty();
+    let list = div()
+        .id("lately")
+        .debug_selector(|| "lately".into())
+        .flex()
+        .flex_col()
+        .size_full()
+        .px_3()
+        .pt_1()
+        .pb_6()
+        .text_size(px(14.5))
+        .children(rows)
+        .when(empty, |s| s.child(div().py_2().child(note(empty_note))))
+        .scrolls("lately");
+    let fade = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(px(26.))
+        .bg(linear_gradient(180., linear_color_stop(theme::well().opacity(0.0), 0.), linear_color_stop(theme::well(), 1.)));
     panel()
         .flex_1()
         .min_h(px(240.))
-        .child(title("What happened lately", 22.))
-        .child(note("From the log of the last three days, newest first. Save the log above keeps all of it."))
         .child(
             div()
-                .id("lately")
-                .debug_selector(|| "lately".into())
                 .flex()
-                .flex_col()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(title("What happened lately", 22.).flex_1().min_w_0())
+                .child(filter)
+                .child(save_log_button(cx)),
+        )
+        .child(note("From the log of the last three days, newest first. Save the log keeps all of it."))
+        .children(app.log_saved.clone().map(|told| {
+            let (glyph, colour, text) = match told {
+                Ok(text) => ("check", theme::live(), text),
+                Err(why) => ("triangle-alert", theme::amber(), why),
+            };
+            div().flex().items_center().gap_2().child(icon(glyph, 16., colour)).child(note(text).max_w_full().flex_1().min_w_0())
+        }))
+        .child(
+            div()
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .px_3()
-                .py_1()
                 .rounded_md()
                 .bg(theme::well())
-                .text_size(px(14.5))
-                .children(lines)
-                .when(empty, |s| s.child(note("Nothing was written down.")))
-                .scrolls("lately"),
+                .overflow_hidden()
+                .child(list)
+                .when(!empty, |s| s.child(fade)),
         )
 }
 
@@ -177,7 +299,7 @@ fn number(what: impl Into<SharedString>, value: String) -> Div {
 }
 
 /// Whether everything between the voice and the apps works, a line each, with what to do about it.
-fn health(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
+fn health(app: &MicApp, small: bool, with_log: bool, cx: &mut Context<MicApp>) -> Div {
     let row = |state: (&'static str, Hsla), name: &'static str, story: String| {
         let (glyph, colour) = state;
         div()
@@ -255,16 +377,24 @@ fn health(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     } else {
         row(quiet, "Speech to text", "Not downloaded. You need it to dictate and for transcripts.".into())
     };
-    let log = button("save-log", Some("download"), "Save the log", Look::Quiet, cx, |app, _, cx| app.save_log(cx))
-        .tooltip(tip("The last three days of what the program in the background wrote down, to look into a problem or to send with a question."));
     panel()
         .gap(px(0.))
-        .child(div().flex().items_center().gap_3().pb_3().child(title("Is everything working?", 22.).flex_1().min_w_0()).child(log))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .pb_3()
+                .child(title("Is everything working?", 22.).flex_1().min_w_0())
+                .when(with_log, |s| s.child(save_log_button(cx))),
+        )
         .child(mic)
         .child(apps)
         .child(dropouts)
         .child(model)
-        .children(app.log_saved.clone().map(|told| row(if told.is_ok() { good } else { bad }, "The log", told.unwrap_or_else(|why| why))))
+        .when(with_log, |s| {
+            s.children(app.log_saved.clone().map(|told| row(if told.is_ok() { good } else { bad }, "The log", told.unwrap_or_else(|why| why))))
+        })
 }
 
 /// Where recordings are, and how much room they take.
@@ -312,7 +442,7 @@ fn recordings(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
 }
 
 /// The keys of this window. Where there is little room they are shown on demand.
-fn keys(app: &MicApp, folds: bool, cx: &mut Context<MicApp>) -> Div {
+fn keys(app: &MicApp, folds: bool, two_cols: bool, cx: &mut Context<MicApp>) -> Div {
     let cap = |key: &'static str| {
         div()
             .px_2()
@@ -348,20 +478,25 @@ fn keys(app: &MicApp, folds: bool, cx: &mut Context<MicApp>) -> Div {
     if !shown {
         return panel().child(head);
     }
-    panel()
-        .gap(px(0.))
-        .child(head.pb_2())
-        .child(row("Mute and unmute", &["Ctrl", "M"]))
-        .child(row("Find a sound, a page or something said", &["Ctrl", "K"]))
-        .child(row("The pages, from top to bottom", &["Ctrl", "1 to 7"]))
-        .child(row("Play a pad, on its page or the mixer", &["1 to 8"]))
-        .child(row("Mark this moment of a call, on its page", &["M"]))
-        .child(row("Undo a change to your sound", &["Ctrl", "Z"]))
-        .child(row("Do it again", &["Ctrl", "Shift", "Z"]))
-        .child(row("Next control", &["Tab"]))
-        .child(row("Turn the dial you are on", &["↑", "↓"]))
-        .child(row("Change sound while comparing", &["1 to 6"]))
-        .child(row("Play and stop while comparing", &["Space"]))
+    let items = [
+        row("Mute and unmute", &["Ctrl", "M"]),
+        row("Find a sound, a page or something said", &["Ctrl", "K"]),
+        row("The pages, from top to bottom", &["Ctrl", "1 to 7"]),
+        row("Play a pad, on its page or the mixer", &["1 to 8"]),
+        row("Mark this moment of a call, on its page", &["M"]),
+        row("Undo a change to your sound", &["Ctrl", "Z"]),
+        row("Do it again", &["Ctrl", "Shift", "Z"]),
+        row("Next control", &["Tab"]),
+        row("Turn the dial you are on", &["↑", "↓"]),
+        row("Change sound while comparing", &["1 to 6"]),
+        row("Play and stop while comparing", &["Space"]),
+    ];
+    let list = if two_cols {
+        div().grid().grid_cols(2).gap_x(px(28.)).children(items)
+    } else {
+        div().flex().flex_col().children(items)
+    };
+    panel().gap(px(0.)).child(head.pb_2()).child(list)
 }
 
 /// What a key of the desktop can do while this window is closed.
@@ -370,12 +505,12 @@ fn commands(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap_3()
             .pl_3()
             .rounded_md()
             .bg(theme::well())
-            .child(div().flex_1().min_w_0().truncate().child(does))
-            .child(div().flex_none().font_family("monospace").text_size(px(13.)).text_color(theme::dim()).child(command))
+            .child(div().flex_none().w(px(124.)).truncate().child(does))
+            .child(div().flex_1().min_w_0().truncate().font_family("monospace").text_size(px(13.)).text_color(theme::dim()).child(command))
             .child(copy_button(app, id, "", Look::Quiet, cx, move |_| command.into()).tooltip(tip("Copy the command")))
     };
     let rows = [
@@ -803,7 +938,7 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
 
 #[cfg(test)]
 mod tests {
-    use super::log_line;
+    use super::{is_problem, log_day_time, log_line};
 
     #[test]
     fn the_log_is_shown_without_the_lines_of_systemd() {
@@ -812,5 +947,26 @@ mod tests {
         assert_eq!(log_line("Dec 24 05:55:33 systemd[1205]: Stopped the service."), None);
         assert_eq!(log_line("-- No entries --"), None);
         assert_eq!(log_line(""), None);
+    }
+
+    #[test]
+    fn only_real_problems_match_the_log_filter() {
+        for problem in [
+            "Lost the mic: Broken pipe (os error 32)",
+            "XDM-100 disconnected",
+            "Failed to start studio sound: device busy",
+            "No noise removal: model did not load",
+        ] {
+            assert!(is_problem(problem), "should match: {problem}");
+        }
+        for harmless in [
+            "Teams started to listen",
+            "XDM-100 connected, firmware 1.1.0",
+            "0 errors, nothing lost",
+            "No dropouts in 2 h",
+        ] {
+            assert!(!is_problem(harmless), "should not match: {harmless}");
+        }
+        assert_eq!(log_day_time("Dec 24 13:02:47"), ("24 Dec".into(), "13:02:47"));
     }
 }

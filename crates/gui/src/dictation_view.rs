@@ -4,7 +4,7 @@ use crate::{
     bar::Scrolls,
     app::{InputField, MicApp, SILENT},
     chart::key,
-    controls::{Look, blocked, button, choices, icon, lamp, note, panel, plate, tip, title},
+    controls::{Look, blocked, button, choices, duration, icon, lamp, note, panel, plate, tip, title},
     header, history,
     page::{self, Width},
     recordings_view::muted_warning,
@@ -13,7 +13,7 @@ use crate::{
     when,
 };
 use gpui::{Context, Div, FontWeight, HighlightStyle, Role, Stateful, StyledText, Window, canvas, div, prelude::*, px, relative};
-use std::{collections::BTreeMap, hash::{DefaultHasher, Hash, Hasher}, ops::Range, sync::LazyLock};
+use std::{collections::BTreeMap, hash::{DefaultHasher, Hash, Hasher}, ops::Range, sync::LazyLock, time::{SystemTime, UNIX_EPOCH}};
 use xdm100_core::{
     ipc::Request,
     transcript::{letters, spoken_lines},
@@ -24,6 +24,7 @@ pub const SIZE: &str = "672 MB";
 const COMMAND: &str = "xdm100d dictate toggle";
 const HYPRLAND: &str = "bind = SUPER, D, exec, xdm100d dictate toggle";
 const HYPRLAND_LUA: &str = "hl.bind(\"SUPER + D\", hl.dsp.exec_cmd(\"xdm100d dictate toggle\"))";
+const HYPRLAND_LUA_SPLIT: &str = "hl.bind(\"SUPER + D\",\n  hl.dsp.exec_cmd(\"xdm100d dictate toggle\"))";
 /// Words a minute, for how long the same text takes on a keyboard. Most people type 40.
 const TYPED: usize = 40;
 
@@ -95,38 +96,39 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let words = &app.state.words;
     let empty = words.last_words.trim().is_empty() && words.dictation == Dictation::Off && words.earlier.is_empty();
     let width = Width::of(window);
-    let start = dictate(app, width, cx).flex_none();
+    let start = dictate(app, width, page::tall(window), cx).flex_none();
     match width {
         Width::Small => page::stack()
             .child(start)
-            .child(sheet(app, Part::All, empty, false, window, cx).flex_none())
+            .child(sheet(app, empty, false, window, cx).flex_none())
             .child(vocabulary(app, false, window, cx))
-            .child(commands(false))
-            .child(shortcut(app, cx)),
+            .when(!empty, |s| s.child(commands()))
+            .child(shortcut(app, width, cx)),
         width => {
             let shown = !header::low(window);
             let names = vocabulary(app, shown, window, cx).flex_none();
-            let (commands, shortcut) = (commands(shown).flex_none(), shortcut(app, cx).flex_none());
-            // A large monitor has room for the newest words in large type, and the earlier ones beside them.
-            let apart = page::grand(window) && !words.earlier.is_empty();
-            let paper = |id: &'static str, part, cx: &mut Context<MicApp>| {
-                div().id(id).flex().flex_col().flex_1().min_w_0().min_h_0().h_full()
-                    .child(page::filled(sheet(app, part, empty, true, window, cx)))
-                    .scrolls(id)
-            };
-            let papers = if apart {
-                div().flex().gap_4().child(paper("dictate-main", Part::Newest, cx)).child(paper("dictate-earlier", Part::Earlier, cx))
-            } else {
-                div().flex().child(paper("dictate-main", Part::All, cx))
-            };
+            let shortcut = shortcut(app, width, cx).flex_none();
+            let paper = div().id("dictate-main").flex().flex_col().flex_1().min_w_0().min_h_0().h_full()
+                .child(sheet(app, empty, true, window, cx).flex_none())
+                .scrolls("dictate-main");
             // Keep Start and Stop in reach while the passage history scrolls.
-            let side = if width == Width::Large { 450. } else if header::tight(window) { 360. } else { 414. };
+            let side = if width == Width::Large { 516. } else if header::tight(window) { 390. } else { 424. };
             let main = div().flex().flex_col().gap_4().flex_1().min_w_0().min_h_0()
                 .child(start)
-                .child(papers.flex_1().min_h_0());
-            page::columns()
-                .child(main)
-                .child(page::column("dictate-settings", Some(side)).child(shortcut).child(names).child(commands).scrolls("dictate-settings"))
+                .child(paper);
+            div().size_full().flex().justify_center().child(
+                page::columns()
+                    .w_full()
+                    .max_w(px(2300.))
+                    .child(main)
+                    .child(
+                        page::column("dictate-settings", Some(side))
+                            .child(shortcut)
+                            .child(names)
+                            .when(!empty, |s| s.child(commands().flex_none()))
+                            .scrolls("dictate-settings"),
+                    ),
+            )
         }
     }
 }
@@ -226,7 +228,7 @@ fn types(app: &MicApp) -> bool {
 }
 
 /// Start and stop, what it hears, and where the words go.
-fn dictate(app: &MicApp, width: Width, cx: &mut Context<MicApp>) -> Div {
+fn dictate(app: &MicApp, width: Width, tall: bool, cx: &mut Context<MicApp>) -> Div {
     let small = width == Width::Small;
     let words = &app.state.words;
     let on = matches!(words.dictation, Dictation::Starting | Dictation::Listening);
@@ -309,6 +311,11 @@ fn dictate(app: &MicApp, width: Width, cx: &mut Context<MicApp>) -> Div {
             )),
             types,
         ) });
+    let elapsed = (words.dictation != Dictation::Off && words.last_at > 1_000_000_000)
+        .then(|| SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|now| now.as_secs().saturating_sub(words.last_at)))
+        .flatten()
+        .filter(|secs| *secs < 24 * 3600)
+        .map(|secs| duration(secs as f64));
     let apps = app.hearing();
     let state = div()
         .flex()
@@ -320,20 +327,32 @@ fn dictate(app: &MicApp, width: Width, cx: &mut Context<MicApp>) -> Div {
                 .items_center()
                 .gap_3()
                 .when(on, |s| s.child(lamp(true, theme::red(), 14.)))
-                .child(title(heading, 28.)),
+                .child(title(heading, 28.))
+                .children(elapsed.map(|time| {
+                    div()
+                        .debug_selector(|| "dictate-elapsed".into())
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_md()
+                        .bg(theme::well())
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(time)
+                })),
         )
         .child(note(story));
     let top = div().flex().flex_wrap().items_center().gap_x(px(20.)).gap_y(px(12.)).child(start);
     // A wide window has the room for the voice in the same line.
     let line = if width == Width::Large {
-        div().child(top.flex_nowrap().child(state.gap_2().flex_none().w(px(560.)).child(goes)).child(live(app, on, 92.).flex_1().min_w_0()))
+        div().child(top.flex_nowrap().child(state.gap_2().flex_none().w(px(490.)).child(goes)).child(live(app, on, if tall { 200. } else { 92. }).flex_1().min_w_0()))
     } else {
         div()
             .flex()
             .flex_col()
             .gap_3()
             .child(top.child(state.flex_1().min_w(px(240.))).child(goes))
-            .child(live(app, on, if small { 56. } else { 84. }))
+            .child(live(app, on, if small { 56. } else if tall { 180. } else { 84. }))
     };
     panel()
         .gap_4()
@@ -392,15 +411,8 @@ fn line() -> Div {
     div().flex_none().h(px(1.)).bg(theme::mix(theme::cream(), theme::ink(), 0.2))
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Part {
-    All,
-    Newest,
-    Earlier,
-}
-
 /// What was said, one passage under the other with the newest at the top.
-fn sheet(app: &MicApp, part: Part, empty: bool, roomy: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
+fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let words = &app.state.words;
     let tall = page::tall(window) && roomy;
     let on = words.dictation != Dictation::Off;
@@ -419,55 +431,75 @@ fn sheet(app: &MicApp, part: Part, empty: bool, roomy: bool, window: &Window, cx
         .items_center()
         .gap_x_3()
         .gap_y_1()
-        .child(title(if part == Part::Earlier { "Earlier" } else { "What you said" }, 24.))
-        .children(saved.filter(|_| part != Part::Newest).map(|saved| div().debug_selector(|| "words-saved".into()).child(saved)))
+        .child(title("What you said", 24.))
+        .children(saved.map(|saved| div().debug_selector(|| "words-saved".into()).child(saved)))
         .child(div().flex_1())
-        .when(part != Part::Newest, |s| s.child(div().text_color(soft()).text_size(px(14.)).child("Kept in memory until you clear it or log out.")));
+        .child(div().text_color(soft()).text_size(px(14.)).child("Kept in memory until you clear it or log out."));
     let sheet = div().debug_selector(|| "dictate-sheet".into()).flex().flex_col().gap_3().p_5()
         .rounded_lg().bg(theme::cream()).text_color(theme::ink()).child(head);
     if empty {
         let types = types(app);
         let compact = header::low(window) || !roomy;
-        let scale = if compact { 0.75 } else if tall { 1.2 } else { 1.0 };
+        let scale = if compact { 0.75 } else if tall { 1.5 } else { 1.0 };
         return sheet
             .child(line())
-            .when(tall, |s| s.gap(px(28.)))
-            .child(steps(types, header::low(window), if header::tight(window) { 0.75 } else if Width::of(window) == Width::Middle { 0.9 } else { scale }))
+            .when(tall, |s| s.gap(px(30.)))
+            .child(steps(types, header::low(window), if header::tight(window) { 0.75 } else if Width::of(window) == Width::Middle { if tall { 1.15 } else { 0.9 } } else { scale }))
             .child(line())
             .child(example(!compact, scale))
-            .when(tall, |s| s.child(div().flex_1()));
+            .child(div().text_size(px(14.)).text_color(soft()).child("Punctuation and capitals are automatic in 25 languages."));
     }
-    let sheet = sheet.when(part != Part::Newest, |s| {
-        let tools = div().flex().flex_wrap().items_center().gap_2()
-            // While it listens the words could be typed into the field.
-            .when(!on, |s| s.child(app.text_field("find-passage", InputField::Passages, "Find a passage", px(250.), window, cx)))
-            .when(!query.is_empty(), |s| {
-                s.child(button("all-passages", Some("x"), "Show all", Look::Ink, cx, |app, _, cx| {
-                    app.dictation.query.clear();
-                    cx.notify();
-                }))
-            })
-            .when(query.is_empty(), |s| {
-                s.child(copy_button(app, "copy-passages", "Copy all", Look::Ink, cx, |app| joined(&app.state.words))
-                    .tooltip(tip("Copy all the passages in the order you spoke them.")))
-                    .child(div().flex_1())
-                    .child(if on { blocked("clear-words", "Clear all", "Stop first. Then you can clear them.").bg(gpui::transparent_black()).border_color(theme::ink().opacity(0.5)).text_color(theme::ink()) } else { button("clear-words", Some("trash-2"), "Clear all", Look::Ink, cx, |app, _, cx| {
-                        app.mending = None;
-                        app.dictation = Session::default();
-                        app.send(Request::ClearWords);
-                        cx.notify();
-                    }).tooltip(tip("Forget these passages. Text already typed or pasted elsewhere stays.")) })
-            });
-        s.child(tools)
-    });
-    let large = if part == Part::Newest { 34. } else if tall { 30. } else if roomy { 25. } else { 22. };
+    let find = if on {
+        blocked("find-passage", "Find a passage", "Stop first to search passages.")
+            .w(px(250.))
+            .bg(gpui::transparent_black())
+            .border_color(theme::ink().opacity(0.35))
+            .text_color(theme::ink())
+    } else {
+        app.text_field("find-passage", InputField::Passages, "Find a passage", px(250.), window, cx)
+    };
+    let clear = if on {
+        blocked("clear-words", "Clear all", "Stop first. Then you can clear them.")
+            .gap(px(6.))
+            .bg(gpui::transparent_black())
+            .border_color(theme::ink().opacity(0.35))
+            .text_color(theme::ink())
+    } else {
+        button("clear-words", Some("trash-2"), "Clear all", Look::Ink, cx, |app, _, cx| {
+            app.mending = None;
+            app.dictation = Session::default();
+            app.send(Request::ClearWords);
+            cx.notify();
+        })
+        .tooltip(tip("Forget these passages. Text already typed or pasted elsewhere stays."))
+    };
+    let tools = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(find)
+        .when(!query.is_empty(), |s| {
+            s.child(button("all-passages", Some("x"), "Show all", Look::Ink, cx, |app, _, cx| {
+                app.dictation.query.clear();
+                cx.notify();
+            }))
+        })
+        .child(
+            copy_button(app, "copy-passages", "Copy all", Look::Ink, cx, |app| joined(&app.state.words))
+                .tooltip(tip("Copy all the passages in the order you spoke them.")),
+        )
+        .child(div().flex_1())
+        .child(clear);
+    let sheet = sheet.child(tools);
+    let large = if tall { 28. } else if roomy { 24. } else { 21. };
     let last = Passage { at: words.last_at, text: words.last_words.trim().to_owned() };
-    let kept = words.earlier.iter().enumerate().filter(|_| part != Part::Newest).map(|(i, p)| (Some(i), p));
+    let kept = words.earlier.iter().enumerate().map(|(i, p)| (Some(i), p));
     let mut day = String::new();
     let mut list = div().id("words").flex().flex_col();
     let mut found = false;
-    for (i, said) in std::iter::once((None, &last)).filter(|(_, p)| part != Part::Earlier && (on || !p.text.is_empty())).chain(kept) {
-        if !query.is_empty() && part != Part::Newest && !said.text.to_lowercase().contains(&query) {
+    for (i, said) in std::iter::once((None, &last)).filter(|(_, p)| on || !p.text.is_empty()).chain(kept) {
+        if !query.is_empty() && !said.text.to_lowercase().contains(&query) {
             continue;
         }
         found = true;
@@ -477,7 +509,7 @@ fn sheet(app: &MicApp, part: Part, empty: bool, roomy: bool, window: &Window, cx
             list = list.child(div().pt_4().child(title(this.clone(), 19.)));
         }
         day = this;
-        let size = if i.is_none() { large } else if tall { 21. } else { 18. };
+        let size = if i.is_none() { large } else if tall { 20. } else { 18. };
         list = list.child(passage(app, i, said, size, roomy, window, cx));
     }
     sheet.child(list).when(!found, |s| {
@@ -624,7 +656,8 @@ fn passage(app: &MicApp, i: Option<usize>, said: &Passage, size: f32, roomy: boo
         None => {
             let highlight = HighlightStyle { background_color: Some(theme::paint(7).opacity(0.32)), ..Default::default() };
             let marked = StyledText::new(text).with_highlights(marks.iter().cloned().map(|r| (r, highlight)));
-            body.child(div().max_w(px(size * 42.)).child(marked))
+            // Every passage wraps at one right edge, regardless of type size.
+            body.child(div().max_w(px(960.)).child(marked))
         }
     };
     let body = body.when(live, |s| s.child(hearing_you(app, size)));
@@ -804,42 +837,21 @@ fn example(roomy: bool, scale: f32) -> Div {
         )
 }
 
-/// What can be said for the shape of the text. `shown` draws what each does on a piece of paper.
-fn commands(shown: bool) -> Div {
-    let ink = |wide: f32| div().flex_none().h(px(5.)).w(gpui::relative(wide)).rounded_full().bg(theme::mix(theme::ink(), theme::cream(), 0.45));
-    let paper = |gap: f32| {
-        div()
-            .flex_none()
-            .w(px(150.))
-            .h(px(92.))
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(8.))
-            .px_4()
-            .rounded_md()
-            .bg(theme::cream())
-            .children([ink(1.), ink(0.62)])
-            .child(div().flex_none().h(px(gap)))
-            .children([ink(0.9), ink(0.4)])
-    };
-    let say = |words: &'static str, does: &'static str, gap: f32| {
-        let chip = div().flex_none().px_2().py(px(2.)).rounded_sm().bg(theme::well()).font_weight(FontWeight::SEMIBOLD).child(words);
-        if shown {
-            let named = div().flex().flex_col().items_start().gap_2().flex_1().min_w_0().child(chip).child(div().text_color(theme::dim()).child(does));
-            return div().flex().items_center().gap_3().child(named).child(paper(gap));
-        }
+/// What can be said for the shape of the text, shown as a compact reference once passages replace the example.
+fn commands() -> Div {
+    let say = |words: &'static str, does: &'static str| {
+        let chip = div().flex_none().w(px(128.)).px_2().py(px(2.)).rounded_sm().bg(theme::well()).font_weight(FontWeight::SEMIBOLD).child(words);
         div()
             .flex()
             .items_center()
             .gap_3()
-            .child(chip.w(px(128.)))
+            .child(chip)
             .child(div().flex_1().min_w_0().text_color(theme::dim()).child(does))
     };
     panel()
         .child(title("Say it while you dictate", 22.))
-        .child(say("new line", "Goes to the next line", 0.))
-        .child(say("new paragraph", "Leaves an empty line", 10.))
+        .child(say("new line", "Goes to the next line"))
+        .child(say("new paragraph", "Leaves an empty line"))
         .child(note("Punctuation and capitals are automatic in 25 languages."))
 }
 
@@ -884,14 +896,14 @@ fn vocabulary(app: &MicApp, shown: bool, window: &Window, cx: &mut Context<MicAp
         })
 }
 
-fn shortcut(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+fn shortcut(app: &MicApp, width: Width, cx: &mut Context<MicApp>) -> Div {
     // Hyprland reads its settings from a Lua file where there is one.
     static BIND: LazyLock<Option<(&str, &str)>> = LazyLock::new(|| {
         std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
         let folder = std::env::home_dir()?.join(".config/hypr");
         Some(if folder.join("hyprland.lua").exists() { ("hyprland.lua", HYPRLAND_LUA) } else { ("hyprland.conf", HYPRLAND) })
     });
-    let line = |text: &'static str, copy: Stateful<Div>| {
+    let line = |shown: &'static str, copy: Stateful<Div>| {
         div()
             .flex()
             .items_center()
@@ -899,19 +911,22 @@ fn shortcut(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             .pl_3()
             .rounded_md()
             .bg(theme::well())
-            .child(div().flex_1().min_w_0().py(px(6.)).font_family("monospace").text_size(px(13.)).child(text))
+            .child(div().flex_1().min_w_0().py(px(6.)).font_family("monospace").text_size(px(11.5)).child(shown))
             .child(copy.tooltip(tip("Copy")))
     };
     let page = panel()
         .debug_selector(|| "dictate-shortcut".into())
         .gap_2()
         .child(title("Start without leaving your window", 22.))
-        .child(note("Give this command a key. It starts and stops dictation where you type."))
+        .child(note("Give this command a key in your desktop's shortcut settings. It starts and stops dictation where you type."))
         .child(line(COMMAND, copy_button(app, "copy-command", "", Look::Quiet, cx, |_| COMMAND.into())));
     match *BIND {
-        Some((file, text)) => page
-            .child(note(format!("Or add this line to {file}, for Super and D.")))
-            .child(line(text, copy_button(app, "copy-hyprland", "", Look::Quiet, cx, move |_| text.into()))),
+        Some((file, text)) => {
+            let shown = if text == HYPRLAND_LUA && width != Width::Large { HYPRLAND_LUA_SPLIT } else { text };
+            page
+                .child(note(format!("Or add this line to {file}, for Super and D.")))
+                .child(line(shown, copy_button(app, "copy-hyprland", "", Look::Quiet, cx, move |_| text.into())))
+        }
         None => page,
     }
 }

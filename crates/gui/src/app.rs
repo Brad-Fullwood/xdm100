@@ -303,6 +303,10 @@ pub struct MicApp {
     /// The step of the voice's way that is open on the Sound page.
     pub(crate) step: Step,
     pub(crate) active_mix: Mix,
+    /// Whether the user has explicitly picked a mix on the Mixer page.
+    pub(crate) mix_chosen: bool,
+    /// Prevents switching mixes under the user's hand while the Mixer page stays open.
+    mix_settled: bool,
     /// The microphone whose sound the Mic page shows.
     pub(crate) sound_of: Source,
     pub(crate) bank: u8,
@@ -347,6 +351,8 @@ pub struct MicApp {
     /// The steps of a firmware update are shown although nothing is new.
     pub(crate) update_tool: bool,
     pub(crate) facts: firmware_view::Facts,
+    /// Only show problems in the recent log on Settings.
+    pub(crate) log_problems: bool,
     /// Where the log was saved, or why not.
     pub(crate) log_saved: Option<Result<String, String>>,
     /// When the newest version was last looked up, in seconds since 1970.
@@ -483,6 +489,8 @@ impl MicApp {
             page: Page::Mic,
             step: Step::Compressor,
             active_mix: Mix::Stream,
+            mix_chosen: false,
+            mix_settled: false,
             sound_of: Source::Xdm100,
             bank: 0,
             selected_pad: 0,
@@ -514,6 +522,7 @@ impl MicApp {
             list_open: false,
             update_tool: false,
             facts: Default::default(),
+            log_problems: false,
             log_saved: None,
             checked: None,
             copied: None,
@@ -633,6 +642,9 @@ impl MicApp {
                 }
                 self.dictation.keep(&state.words);
                 self.state = state;
+                if self.page == Page::Mixer && !self.mix_chosen && !self.mix_settled {
+                    self.settle_mix();
+                }
                 self.find_base();
                 // Whoever is in a call keeps hearing the old sound until the new one is wanted.
                 if ready && !self.hearing().is_empty() {
@@ -1025,8 +1037,18 @@ impl MicApp {
         self.send(Request::Spectrum(drawn));
     }
 
+    /// Opens the Mixer on the mix that somebody hears. Who listens can be told a moment after the page is open.
+    fn settle_mix(&mut self) {
+        if let Some(mix) = mixer_view::preferred_mix(self) {
+            self.active_mix = mix;
+            self.mix_settled = true;
+        }
+    }
+
     pub(crate) fn edit_mixer(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Mixer)) {
         change(&mut self.mixer);
+        // Whoever is working on a mix is not taken to another one.
+        self.mix_settled = true;
         self.mixer_edited = Some(Instant::now());
         let _ = self
             .workers
@@ -1134,7 +1156,13 @@ impl MicApp {
         self.confirm = None;
         self.all_calls = false;
         match page {
-            Page::Mixer => self.send(Request::ListDevices),
+            Page::Mixer => {
+                self.send(Request::ListDevices);
+                self.mix_settled = false;
+                if self.connected && !self.mix_chosen {
+                    self.settle_mix();
+                }
+            }
             Page::Recordings => {
                 self.send(Request::ListRecordings);
                 self.send(Request::ListCalls);

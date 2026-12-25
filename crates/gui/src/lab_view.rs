@@ -96,7 +96,7 @@ const SHARE: f32 = 0.42;
 const SHARE_LOW: f32 = 0.25;
 
 /// On half of a large monitor, where the dials and the measurements stand under it in one narrow column.
-const HALF: f32 = 380.;
+const HALF: f32 = 360.;
 
 fn stage_height(live: bool, half: bool, window: f32) -> f32 {
     if half && !live {
