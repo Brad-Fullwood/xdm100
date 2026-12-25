@@ -52,6 +52,8 @@ pub struct Lab {
     /// The side we are waiting for, or none while discovering what the recording contains.
     pub speaker: Option<Who>,
     pub study: Option<Box<Study>>,
+    /// The Library asked for it, and plays the recording as it is.
+    library: bool,
     /// The service is working on an answer.
     pub waiting: bool,
     /// The sound has changed since then.
@@ -78,6 +80,7 @@ impl Lab {
             dir: None,
             speaker: None,
             study: None,
+            library: false,
             waiting: false,
             again: false,
             studio: Studio::default(),
@@ -91,6 +94,17 @@ impl Lab {
             turned: false,
             hover: None,
         }
+    }
+
+    /// The seconds of the recording that are on screen.
+    pub fn part(&self) -> Option<[f64; 2]> {
+        let study = self.study.as_ref().filter(|s| s.error.is_none() && !self.live)?;
+        Some([study.from, study.from + study.secs])
+    }
+
+    /// The Library shows the landscape of its recording too, where the window has room for it.
+    pub fn shows_on_library(&self) -> bool {
+        self.library && self.part().is_some()
     }
 
     fn taste(&self) -> Taste {
@@ -168,6 +182,8 @@ pub struct Land {
     /// Where the second one is going.
     to: Heights,
     pitch: Vec<f32>,
+    /// The notes at the edges of the band of the pitch, in Hz.
+    pub pitches: [f32; 2],
     /// How much of the second one showed when the last change began.
     from: Vec<f32>,
     second: Vec<f32>,
@@ -197,6 +213,7 @@ impl Land {
             heights: [Heights::flat(2), Heights::flat(2)],
             to: Heights::flat(2),
             pitch: vec![],
+            pitches: [0.0; 2],
             from: vec![0.0; 2],
             second: vec![0.0; 2],
             change: None,
@@ -233,6 +250,7 @@ impl Land {
             let [low, _, high] = study.portrait.pitch.unwrap_or([80.0, 120.0, 180.0]);
             self.heights = [Heights::of(&study.before), after.clone()];
             self.pitch = pitch_line(&study.pitch, low, high);
+            self.pitches = landscape::band(low, high);
             self.second = vec![if processed { 1.0 } else { 0.0 }; rows];
             self.from = self.second.clone();
             (self.change, self.heard, self.pushed) = (None, None, None);
@@ -414,7 +432,11 @@ impl MicApp {
     /// The Voice page opens, or another recording was chosen while it is open.
     pub(crate) fn look_at_voice(&mut self) {
         if self.page != Page::Voice {
+            self.lab.library = false;
             return;
+        }
+        if std::mem::take(&mut self.lab.library) {
+            self.lab.land.borrow_mut().follow(None);
         }
         if self.lab.origin == Origin::Mine {
             self.lab.studio = self.studio.clone();
@@ -446,6 +468,51 @@ impl MicApp {
             self.study(None);
         } else if self.lab.study.is_none() {
             self.study(None);
+        }
+    }
+
+    /// Whether the landscape is not yet that of the recording that is open in the Library.
+    pub(crate) fn misses_landscape(&self) -> bool {
+        self.page == Page::Recordings && self.selected_recording.is_some() && (!self.lab.library || self.lab.dir != self.selected_recording)
+    }
+
+    /// The Library has room for the landscape of its recording. It shows the voice as it was recorded, which is what
+    /// plays there.
+    pub(crate) fn look_from_library(&mut self, cx: &mut Context<Self>) {
+        if !self.misses_landscape() {
+            return;
+        }
+        (self.lab.live, self.lab.waits, self.lab.library) = (false, false, true);
+        self.lab.hover = None;
+        let new = self.lab.dir != self.selected_recording;
+        if new {
+            (self.lab.dir, self.lab.study, self.lab.speaker) = (self.selected_recording.clone(), None, None);
+            if self.lab.origin == Origin::Fitted {
+                (self.lab.origin, self.lab.studio) = (Origin::Mine, self.studio.clone());
+            }
+        }
+        self.lab.processed = false;
+        match &self.lab.study {
+            Some(study) => self.lab.land.borrow_mut().show(study, true, false),
+            None => self.study(None),
+        }
+        cx.notify();
+    }
+
+    /// The recording plays at this second of it. The landscape goes on to the next part by itself.
+    pub(crate) fn follow_land(&mut self, at: f64) {
+        let Some([from, to]) = self.lab.part() else { return };
+        if (from..to).contains(&at) {
+            self.lab.land.borrow_mut().follow(Some((at - from) as f32));
+        } else if !self.lab.waiting {
+            self.lab.land.borrow_mut().follow(None);
+            self.study(Some(at));
+        }
+    }
+
+    pub(crate) fn leave_land(&mut self) {
+        if self.lab.library {
+            self.lab.land.borrow_mut().follow(None);
         }
     }
 
@@ -651,6 +718,11 @@ impl MicApp {
         let Some(study) = self.lab.study.as_ref().filter(|s| !self.lab.live && s.error.is_none()) else { return };
         if let Some([time, _]) = place {
             let secs = f64::from(time) * study.secs;
+            if self.lab.library {
+                let at = study.from + secs;
+                self.play_from(at);
+                return cx.notify();
+            }
             if !self.lab.playing {
                 self.play_taste(true, cx);
             }

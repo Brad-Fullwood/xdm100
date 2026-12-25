@@ -660,7 +660,7 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
         .when(!small || call.is_some(), |s| {
             s.child(
                 div()
-                    .when(share >= 1.0 && share < 2.0, |s| s.flex_none())
+                    .when((1.0..2.0).contains(&share), |s| s.flex_none())
                     // The words change while people talk, and the strip must not move with them.
                     .when(!small && call.is_some(), |s| s.min_w(px(158.)))
                     .when(small, |s| s.min_w(px(64.)))

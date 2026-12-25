@@ -168,13 +168,18 @@ pub fn recent(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
 
 /// How wide the column with these lists is beside a text. On a large monitor the text needs no more than its own width.
 pub fn beside_width(window: &Window) -> f32 {
-    if header::huge(window) { 1080. } else { 440. }
+    if header::huge(window) { 1560. } else { 440. }
 }
 
-/// Whether there is room for the lists beside the text. The Library has its own column on the right there, so on a
-/// window that is wide but low only Calls has it.
+/// Whether there is room for the lists beside the text.
 fn room(app: &MicApp, window: &Window) -> bool {
-    page::grand(window) || (app.page == Page::Calls && Width::of(window) == Width::Large)
+    page::grand(window) || (matches!(app.page, Page::Calls | Page::Recordings) && Width::of(window) == Width::Large)
+}
+
+/// Whether the open text has something to come back to.
+pub fn any(app: &MicApp) -> bool {
+    let found = &app.reading.follow_up;
+    app.reading.transcript.is_some() && [&found.promised, &found.requested, &found.asked, &found.offered].iter().any(|some| !some.is_empty())
 }
 
 /// Both lists at once, beside the whole text. Nothing when the transcript has neither a promise nor a question, or when

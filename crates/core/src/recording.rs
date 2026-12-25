@@ -157,6 +157,8 @@ pub struct RecorderState {
     pub playing: Option<String>,
     pub play_position_secs: f64,
     pub play_duration_secs: f64,
+    /// Seconds of the recording in a second. A service from before it could change says 0, which means 1.
+    pub play_speed: f64,
 }
 
 pub fn recordings_dir() -> Result<PathBuf> {

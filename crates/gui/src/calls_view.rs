@@ -1331,7 +1331,7 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
                             .border_2().border_color(theme::red()).bg(theme::red().opacity(0.17)),
                     ))
                 }))))
-            .child(recordings_view::listen(app, entry, if header::low(window) { 60. } else { 84. }, cx))
+            .child(recordings_view::listen(app, entry, if header::low(window) { 60. } else { 84. }, false, cx))
             .child(transcript_view::render(app, entry, window, cx)),
         Some(_) => panel().child(note("Another recording is open.")).child(div().flex().child(button(
             "call-notes",

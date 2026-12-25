@@ -869,6 +869,11 @@ impl Service {
                     audio.seek_recording(seconds);
                 }
             }
+            Request::PlaySpeed(speed) => {
+                if let Some(audio) = &self.audio {
+                    audio.play_speed(speed);
+                }
+            }
             Request::RenameRecording { dir, name } => {
                 if let Err(e) = recording::rename_recording(&dir, &name) {
                     self.request_error = Some(format!("{e:#}"));

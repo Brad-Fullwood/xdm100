@@ -94,6 +94,8 @@ pub enum Request {
     SeekCompare(f64),
     /// Move the recording being played to this many seconds from its start.
     SeekRecording(f64),
+    /// Play recordings so many times as fast, from 1 to 2, at their own pitch.
+    PlaySpeed(f64),
     RenameRecording {
         dir: PathBuf,
         name: String,

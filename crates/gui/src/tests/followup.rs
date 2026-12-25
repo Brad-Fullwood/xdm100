@@ -59,9 +59,9 @@ fn a_choice_shows_only_those_sentences_and_copies_them(cx: &mut TestAppContext) 
 fn a_click_on_a_sentence_plays_it_and_chooses_nothing(cx: &mut TestAppContext) {
     let (app, sent, cx) = open_with(cx, call());
     let at = first_word(cx, "said-0");
-    cx.simulate_click(at, Modifiers::default());
-    cx.run_until_parked();
+    double_click(cx, at);
     assert!(on_screen(cx, "cut-words") && on_screen(cx, "cut-pauses"));
+    requests(&sent);
     click(cx, "said-promised");
     assert!(!on_screen(cx, "cut-words") && !on_screen(cx, "cut-pauses"));
     let at = first_word(cx, "said-0");
@@ -80,8 +80,7 @@ fn a_click_on_a_sentence_plays_it_and_chooses_nothing(cx: &mut TestAppContext) {
     // Words can be chosen again, and the right ones.
     click(cx, "said-all");
     let at = first_word(cx, "said-2");
-    cx.simulate_click(at, Modifiers::default());
-    cx.run_until_parked();
+    double_click(cx, at);
     click(cx, "copy-words");
     assert_eq!(copied(cx), ["Can"]);
 }
@@ -228,9 +227,18 @@ fn words_are_chosen_in_the_text_of_a_large_monitor(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(3052.), px(1648.)));
     cx.run_until_parked();
     let (them, you) = (cx.debug_bounds("said-0").unwrap(), cx.debug_bounds("said-1").unwrap());
-    assert_eq!(them.left(), you.left(), "one list for both");
-    cx.simulate_click(point(you.left() + px(8.), you.top() + px(12.)), Modifiers::default());
+    assert_eq!(them.left(), you.left() + px(28.), "one list, with the others a little further in");
+    double_click(cx, point(you.left() + px(24.), you.top() + px(16.)));
     app.read_with(cx, |app, _| assert_eq!(app.reading.chosen, Some(((1, 0), (1, 0)))));
+}
+
+#[gpui::test]
+fn a_call_in_the_library_shows_what_it_left_to_do(cx: &mut TestAppContext) {
+    let (_, _, cx) = open_with(cx, call());
+    cx.simulate_resize(size(px(1896.), px(1000.)));
+    cx.run_until_parked();
+    let (card, share) = (cx.debug_bounds("back-promised-0").unwrap(), cx.debug_bounds("said-0").unwrap());
+    assert!(card.left() > share.right(), "{card:?} beside {share:?}");
 }
 
 #[gpui::test]

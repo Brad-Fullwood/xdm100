@@ -99,6 +99,7 @@ enum EngineCmd {
     RecordDiscard,
     Audition(Option<AuditionPlayer>),
     SeekRecording(f64),
+    PlaySpeed(f64),
     MicCheck(bool),
     MicCheckReplay,
     MicCheckAsCall(bool),
@@ -310,6 +311,10 @@ impl AudioHandle {
 
     pub fn seek_recording(&self, seconds: f64) {
         let _ = self.tx.send(EngineCmd::SeekRecording(seconds));
+    }
+
+    pub fn play_speed(&self, speed: f64) {
+        let _ = self.tx.send(EngineCmd::PlaySpeed(speed));
     }
 }
 
@@ -1006,6 +1011,7 @@ fn run_pipewire_loop(
                     crate::recorder::recordings_changed();
                 }
                 EngineCmd::SeekRecording(seconds) => st.engine.recorder.seek(seconds),
+                EngineCmd::PlaySpeed(speed) => st.engine.recorder.play_at(speed),
                 EngineCmd::MicCheck(on) => {
                     if on != st.engine.check.is_some() {
                         st.engine.check = on.then(MicCheck::default);
@@ -1069,7 +1075,7 @@ fn run_pipewire_loop(
                         check.solo(part);
                     }
                 }
-                EngineCmd::Audition(player) => st.engine.recorder.audition = player,
+                EngineCmd::Audition(player) => st.engine.recorder.play(player),
                 EngineCmd::Shutdown => {
                     let auto_level = st.engine.mixer.auto_level;
                     let _ = st.engine.recorder.stop(auto_level);

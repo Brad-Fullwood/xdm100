@@ -16,6 +16,7 @@ pub mod priority;
 pub mod programs;
 pub mod recorder;
 mod ring;
+mod stretch;
 pub mod studio;
 pub mod study;
 pub mod taste;

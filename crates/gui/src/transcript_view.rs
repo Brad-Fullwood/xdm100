@@ -113,8 +113,12 @@ pub struct Reading {
     hits: Vec<(usize, Range<usize>)>,
     hit: usize,
     pub(crate) chosen: Option<(Place, Place)>,
-    /// The word under a pressed mouse button.
-    pressed: Option<Place>,
+    /// The word under a pressed mouse button, and where that was. The mouse may shake a little in a click.
+    pressed: Option<(Place, Point<Pixels>)>,
+    /// It moved since then, so words are being chosen.
+    dragged: bool,
+    /// The end of a crossed-out part that was clicked, to hear what is left out.
+    heard_cut: Option<f64>,
     undo: Vec<Vec<[f64; 2]>>,
     pauses: Vec<[f64; 2]>,
     fillers: Vec<[f64; 2]>,
@@ -162,6 +166,8 @@ impl Reading {
             hit: 0,
             chosen: None,
             pressed: None,
+            dragged: false,
+            heard_cut: None,
             undo: vec![],
             pauses: vec![],
             fillers: vec![],
@@ -223,6 +229,18 @@ impl Reading {
                 words.get(first..last)
             })
             .collect()
+    }
+
+    /// One word, or a whole crossed-out part of the row, because that comes back as one.
+    fn choose_word(&mut self, (row, word): Place) {
+        let cuts = self.cuts();
+        let Some(words) = self.words_of(row).filter(|words| word < words.len()) else { return };
+        let cut = |w: &Word| cut_at(cuts, f64::midpoint(w.start, w.end));
+        let own = cut(&words[word]).filter(|_| is_cut(cuts, &words[word]));
+        let same = |w: &&Word| own.is_some() && cut(w) == own;
+        let first = word - words[..word].iter().rev().take_while(same).count();
+        let last = word + words[word + 1..].iter().take_while(same).count();
+        self.chosen = Some(((row, first), (row, last)));
     }
 
     fn count_edits(&mut self) {
@@ -321,7 +339,7 @@ impl MicApp {
             reading.undo.clear();
             reading.show(Shown::Everything);
             // A guess on the high side: a list knows its height after it is drawn.
-            reading.height = 24. + reading.rows.iter().map(|r| 12. + 24. * r.text.len().div_ceil(95) as f32).sum::<f32>();
+            reading.height = 24. + reading.rows.iter().map(|r| 12. + 24. * r.text.len().div_ceil(80) as f32).sum::<f32>();
         }
         reading.count_edits();
         reading.show_wanted();
@@ -360,7 +378,22 @@ impl MicApp {
         let entry = self.recording()?;
         let (at, when) = self.reading.at?;
         (entry.mix_file.to_string_lossy() == playing)
-            .then(|| (at + when.elapsed().as_secs_f64()).min(entry.duration_secs))
+            .then(|| (at + when.elapsed().as_secs_f64() * self.play_speed()).min(entry.duration_secs))
+    }
+
+    /// Seconds of a recording that are heard in one.
+    pub(crate) fn play_speed(&self) -> f64 {
+        self.state.recorder.play_speed.max(1.0)
+    }
+
+    pub(crate) fn set_play_speed(&mut self, speed: f64, cx: &mut Context<Self>) {
+        // From here on the clock of this window runs at the new speed too.
+        if let Some(at) = self.play_position() {
+            self.reading.at = Some((at, Instant::now()));
+        }
+        self.state.recorder.play_speed = speed;
+        self.send(Request::PlaySpeed(speed));
+        cx.notify();
     }
 
     fn jump(&mut self, seconds: f64) {
@@ -370,6 +403,7 @@ impl MicApp {
     }
 
     pub(crate) fn play_from(&mut self, seconds: f64) {
+        self.reading.heard_cut = None;
         // A recording that is being made would hear it.
         if self.play_position().is_none() && self.state.recorder.recording {
             return;
@@ -414,8 +448,12 @@ impl MicApp {
     /// Mark the word being heard, and jump over what the edit leaves out. False when nothing plays.
     pub(crate) fn follow(&mut self, cx: &mut Context<Self>) -> bool {
         if self.state.recorder.playing.is_none() {
+            self.leave_land();
             self.reading.ticking = false;
             return false;
+        }
+        if let Some(at) = self.play_position().filter(|_| self.lab.shows_on_library()) {
+            self.follow_land(at);
         }
         let (Some(at), Some(transcript)) = (self.play_position(), &self.reading.transcript) else {
             return true;
@@ -432,6 +470,7 @@ impl MicApp {
         }
         if self.reading.as_edited
             && let Some([_, end]) = cut_at(self.reading.cuts(), at)
+            && self.reading.heard_cut != Some(end)
         {
             if self.recording().is_some_and(|e| end >= e.duration_secs - 0.05) {
                 self.send(Request::PlayRecording(None));
@@ -454,13 +493,22 @@ impl MicApp {
             }
             return;
         }
-        let Some(word) = self.reading.word(place).cloned() else { return };
-        if is_cut(self.reading.cuts(), &word) {
+        // Playing starts there too, also in what copies leave out: how else could anyone hear what that was?
+        let Some((start, middle)) = self.reading.word(place).map(|w| (w.start, f64::midpoint(w.start, w.end))) else { return };
+        self.play_from(start);
+        self.reading.heard_cut = cut_at(self.reading.cuts(), middle).map(|[_, end]| end);
+        cx.notify();
+    }
+
+    /// The mouse button goes up over the text or outside of it.
+    fn release_word(&mut self, over: bool, cx: &mut Context<Self>) {
+        let Some((place, _)) = self.reading.pressed.take() else { return };
+        // After a drag the words under it are chosen, and that is all.
+        if over && !self.reading.dragged {
             self.reading.chosen = None;
-            self.bring_back(&[f64::midpoint(word.start, word.end)], cx);
-        } else if self.play_position().is_some() {
-            self.jump(word.start);
+            self.click_word(place, cx);
         }
+        cx.notify();
     }
 
     pub(crate) fn copy(&mut self, id: impl Into<SharedString>, text: String, cx: &mut Context<Self>) {
@@ -625,10 +673,16 @@ pub fn always(app: &MicApp, id: &'static str, cx: &mut Context<MicApp>) -> gpui:
 /// Whether the whole text has room in the Library of a large monitor, under the wave, and leaves a good part of it. A
 /// text that nearly fills it gets a box to the foot of the window.
 pub fn fits(app: &MicApp, window: &Window) -> bool {
+    let high = text_height(app, window);
     crate::page::grand(window)
         && app.page == Page::Recordings
-        && app.reading.height > 0.
-        && app.reading.height < f32::from(window.viewport_size().height) - if crate::header::huge(window) { 730. } else { 620. }
+        && high > 0.
+        && high < f32::from(window.viewport_size().height) - if crate::header::huge(window) { 730. } else { 620. }
+}
+
+/// The letters are larger on a large monitor, and the lines with them.
+fn text_height(app: &MicApp, window: &Window) -> f32 {
+    app.reading.height * if header::huge(window) { 1.25 } else { 1. }
 }
 
 fn pane(
@@ -683,7 +737,7 @@ fn pane(
     let shade = gpui::linear_gradient(180., gpui::linear_color_stop(theme::well().opacity(0.), 0.), gpui::linear_color_stop(theme::well(), 1.));
     // Room for a short text only. The same for a few sentences of it, or the choices above would move when pressed.
     let small = Width::of(window) == Width::Small;
-    let height = reading.height;
+    let height = text_height(app, window);
     let text = div()
         .debug_selector(|| "transcript".into())
         .map(|s| match small {
@@ -692,6 +746,8 @@ fn pane(
             false if fits(app, window) => s.flex_none().h(px((height + 24.).max(240.))),
             false => filled(s).min_h(px(height.min(240.))),
         })
+        .on_mouse_up(MouseButton::Left, cx.listener(|app, _, _, cx| app.release_word(true, cx)))
+        .on_mouse_up_out(MouseButton::Left, cx.listener(|app, _, _, cx| app.release_word(false, cx)))
         // Without this the page scrolls along with the text.
         .when(scrolls, |s| s.occlude())
         .p_3()
@@ -709,6 +765,77 @@ fn pane(
         .children(reading.saved.as_ref().map(result_line))
 }
 
+/// What can be done with the chosen words. It stands under the last of them and covers nothing.
+fn actions(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
+    let reading = &app.reading;
+    let transcript = reading.transcript.as_ref()?;
+    let chosen = reading.chosen_words();
+    let count = chosen.iter().map(|w| w.len()).sum::<usize>();
+    if count == 0 || reading.pressed.is_some() {
+        return None;
+    }
+    let any = |cut: bool| chosen.iter().copied().flatten().any(|w| is_cut(&transcript.cuts, w) == cut);
+    let length = app.recording().map(|entry| entry.duration_secs).filter(|_| !transcript.cuts.is_empty());
+    let bar = div()
+        .debug_selector(|| "chosen-words".into())
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .mt(px(6.))
+        .px_2()
+        .py(px(6.))
+        .rounded_md()
+        .bg(theme::raised())
+        .border_1()
+        .border_color(theme::amber().opacity(0.6))
+        .child(div().px_1().font_weight(FontWeight::SEMIBOLD).child(counted(count, "word", "words")))
+        .when(any(false), |s| {
+            s.child(button("cut-words", Some("scissors"), "Leave out", Look::Lit(theme::amber()), cx, |app, _, cx| {
+                let Some(transcript) = &app.reading.transcript else { return };
+                let parts: Vec<_> = app.reading.chosen_words().iter()
+                    .filter_map(|w| Some(transcript.part(w.first()?.start, w.last()?.end)))
+                    .collect();
+                app.leave_out(&parts, cx);
+            }))
+        })
+        .when(any(true), |s| {
+            s.child(button("keep-words", Some("undo-2"), "Bring back", Look::Lit(theme::live()), cx, |app, _, cx| {
+                let times: Vec<_> = app.reading.chosen_words().concat().iter().map(|w| f64::midpoint(w.start, w.end)).collect();
+                app.bring_back(&times, cx);
+            }))
+        })
+        .children(undo(reading, cx))
+        .child(button("play-from", Some("play"), "Play", Look::Quiet, cx, |app, _, cx| {
+            if let Some((from, _)) = app.reading.chosen {
+                app.click_word(from, cx);
+            }
+        }))
+        .child(copy_button(app, "copy-words", "Copy", Look::Quiet, cx, |app| {
+            app.reading.chosen_words().concat().iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
+        }))
+        .child(button("choose-none", Some("x"), "", Look::Quiet, cx, |app, _, cx| {
+            app.reading.chosen = None;
+            cx.notify();
+        }).tooltip(tip("Choose nothing")))
+        .children(length.map(|length| {
+            let new = duration(kept(&transcript.cuts, length));
+            div().px_1().text_size(px(14.)).text_color(theme::dim()).child(format!("A copy is {new} of {}", duration(length)))
+        }));
+    Some(bar)
+}
+
+/// Takes back the last change to what copies leave out.
+fn undo(reading: &Reading, cx: &mut Context<MicApp>) -> Option<gpui::Stateful<Div>> {
+    (!reading.undo.is_empty()).then(|| {
+        button("undo-cut", Some("undo-2"), "Undo", Look::Quiet, cx, |app, _, cx| {
+            if let Some(cuts) = app.reading.undo.pop() {
+                app.apply_cuts(cuts, cx);
+            }
+        })
+    })
+}
+
 /// The rows of buttons under the text.
 fn tools(app: &MicApp, entry: &RecordingEntry, transcript: &Transcript, length: f64, cx: &mut Context<MicApp>) -> Vec<Div> {
     let reading = &app.reading;
@@ -716,45 +843,9 @@ fn tools(app: &MicApp, entry: &RecordingEntry, transcript: &Transcript, length: 
     if reading.shown != Shown::Everything {
         return vec![line().children(followup_view::copy_list(app, entry, cx)).child(note("Click a sentence to hear it. To choose words, go back to Everything."))];
     }
-    let chosen = reading.chosen_words();
-    let count = chosen.iter().map(|w| w.len()).sum::<usize>();
-    let any = |cut: bool| chosen.iter().copied().flatten().any(|w| is_cut(&transcript.cuts, w) == cut);
-    let selection = if count == 0 {
-        line().child(note("Click or drag over words to leave them out of copies. While it plays, a click jumps there."))
-    } else {
-        line()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(counted(count, "word chosen", "words chosen")))
-            .when(any(false), |s| {
-                s.child(button("cut-words", Some("scissors"), "Leave out", Look::Lit(theme::amber()), cx, |app, _, cx| {
-                    let Some(transcript) = &app.reading.transcript else { return };
-                    let parts: Vec<_> = app.reading.chosen_words().iter()
-                        .filter_map(|w| Some(transcript.part(w.first()?.start, w.last()?.end)))
-                        .collect();
-                    app.reading.chosen = None;
-                    app.leave_out(&parts, cx);
-                }))
-            })
-            .when(any(true), |s| {
-                s.child(button("keep-words", Some("undo-2"), "Bring back", Look::Quiet, cx, |app, _, cx| {
-                    let times: Vec<_> = app.reading.chosen_words().concat().iter().map(|w| f64::midpoint(w.start, w.end)).collect();
-                    app.reading.chosen = None;
-                    app.bring_back(&times, cx);
-                }))
-            })
-            .child(button("play-from", Some("play"), "Play from here", Look::Quiet, cx, |app, _, cx| {
-                if let Some(at) = app.reading.chosen.and_then(|(from, _)| app.reading.word(from)).map(|w| w.start) {
-                    app.play_from(at);
-                }
-                cx.notify();
-            }))
-            .child(copy_button(app, "copy-words", "Copy", Look::Quiet, cx, |app| {
-                app.reading.chosen_words().concat().iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
-            }))
-            .child(button("choose-none", Some("x"), "", Look::Quiet, cx, |app, _, cx| {
-                app.reading.chosen = None;
-                cx.notify();
-            }).tooltip(tip("Choose nothing")))
-    };
+    let selection = line().child(note("Click a word to play from there. Drag over words, or double click one, to leave them out of copies."));
+    // With words chosen it stands beside them.
+    let undo = if reading.chosen.is_none() { undo(reading, cx) } else { None };
     let seconds = |parts: &[[f64; 2]]| parts.iter().map(|[a, b]| b - a).sum::<f64>();
     let edits = line()
         .when(!reading.pauses.is_empty(), |s| {
@@ -770,13 +861,7 @@ fn tools(app: &MicApp, entry: &RecordingEntry, transcript: &Transcript, length: 
                 app.leave_out(&parts, cx);
             }))
         })
-        .when(!reading.undo.is_empty(), |s| {
-            s.child(button("undo-cut", Some("undo-2"), "Undo", Look::Quiet, cx, |app, _, cx| {
-                if let Some(cuts) = app.reading.undo.pop() {
-                    app.apply_cuts(cuts, cx);
-                }
-            }))
-        })
+        .children(undo)
         .when(!transcript.cuts.is_empty(), |s| {
             s.child(button("keep-all", None, "Bring everything back", Look::Quiet, cx, |app, _, cx| {
                 app.set_cuts(vec![], cx)
@@ -797,7 +882,7 @@ fn tools(app: &MicApp, entry: &RecordingEntry, transcript: &Transcript, length: 
                 duration(kept(&transcript.cuts, length)),
                 duration(length),
             ))
-            .child(note("The recording keeps everything. Click a crossed-out word to bring it back.")),
+            .child(note("The recording keeps everything. Double click crossed-out words to bring them back.")),
         );
     }
     rows
@@ -819,6 +904,9 @@ pub(crate) fn layered(marks: &[(Range<usize>, HighlightStyle)]) -> Vec<(Range<us
     };
     edges.windows(2).filter_map(part).collect()
 }
+
+/// What the other side of a call says stands so far in, in a list that is read at a glance.
+const INSET: f32 = 28.;
 
 /// One paragraph: when, who, and the words.
 fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) -> Div {
@@ -869,9 +957,10 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
     let text = StyledText::new(row.text.clone()).with_highlights(layered(&marks));
     let layout = text.layout().clone();
     let who = who.map(|who| match who {
-        Who::You => ("You", theme::amber()),
-        Who::Them => ("Them", theme::big_bottom()),
+        Who::You => ("You", theme::amber(), 0.),
+        Who::Them => ("Them", theme::big_bottom(), INSET),
     });
+    let side = who.map(|(_, colour, inset)| (colour, inset));
     let at = clock(words.first().map_or(0., |w| w.start));
     let huge = header::huge(window);
     let line = div()
@@ -880,24 +969,34 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
         .pb(px(12.))
         .gap_3()
         .child(div().flex_none().w(px(58.)).text_size(px(13.)).text_color(theme::dim()).child(at))
-        .children(who.map(|(name, colour)| {
+        .children(who.map(|(name, colour, _)| {
             div().flex_none().w(px(44.)).font_weight(FontWeight::SEMIBOLD).text_color(colour).child(name)
         }));
-    // Clear of the scrollbar, and no longer than an eye follows.
-    let said = div().flex_1().min_w_0().mr(px(14.)).max_w(px(if huge { 1100. } else { 860. }));
+    let actions = reading.chosen.filter(|(_, to)| whole && to.0 == index).and_then(|_| actions(app, cx));
     line.child(
-            said
+        // Clear of the scrollbar, and no longer than an eye follows: 85 letters.
+        div()
+            .flex_1()
+            .min_w_0()
+            .mr(px(14.))
+            .max_w(px(line_width(huge)))
+            .when_some(side, |s, (colour, inset)| s.ml(px(inset)).pl(px(12.)).border_l_3().border_color(colour.opacity(0.75)))
+            .child(
+            div()
                 .id(("said", index))
                 .debug_selector(move || format!("said-{index}"))
-                .text_size(px(if huge { 18. } else { 16. }))
-                .line_height(px(if huge { 27. } else { 24. }))
+                .text_size(px(if huge { 20. } else { 16. }))
+                .line_height(px(if huge { 30. } else { 24. }))
                 .map(|s| if whole { s.cursor_text() } else { s.cursor_pointer() })
                 .on_mouse_down(MouseButton::Left, {
                     let layout = layout.clone();
                     cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
                         let place = (index, app.word_at(index, &layout, event.position));
-                        app.reading.chosen = whole.then_some((place, place));
-                        app.reading.pressed = Some(place);
+                        app.reading.dragged = false;
+                        app.reading.pressed = (!whole || event.click_count != 2).then_some((place, event.position));
+                        if whole && event.click_count == 2 {
+                            app.reading.choose_word(place);
+                        }
                         cx.notify();
                     })
                 })
@@ -907,22 +1006,27 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
                         if !whole || event.pressed_button != Some(MouseButton::Left) {
                             return;
                         }
-                        if let Some(from) = app.reading.pressed {
+                        if let Some((from, at)) = app.reading.pressed {
+                            let moved = event.position - at;
+                            if !app.reading.dragged && moved.x.abs().max(moved.y.abs()) < px(4.) {
+                                return;
+                            }
+                            app.reading.dragged = true;
                             let place = (index, app.word_at(index, &layout, event.position));
                             app.reading.chosen = Some((from.min(place), from.max(place)));
                             cx.notify();
                         }
                     })
                 })
-                .on_mouse_up(MouseButton::Left, cx.listener(move |app, event: &gpui::MouseUpEvent, _, cx| {
-                    let place = (index, app.word_at(index, &layout, event.position));
-                    if app.reading.pressed.take() == Some(place) {
-                        app.click_word(place, cx);
-                        cx.notify();
-                    }
-                }))
                 .child(text),
+            )
+            .children(actions),
     )
+}
+
+/// The width of 85 letters of the text.
+fn line_width(huge: bool) -> f32 {
+    if huge { 770. } else { 620. }
 }
 
 impl MicApp {

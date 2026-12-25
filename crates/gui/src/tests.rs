@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use gpui::{
-    Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px,
+    Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px,
     size,
 };
 use std::{
@@ -1565,15 +1565,107 @@ fn chosen_words_are_left_out_and_come_back(cx: &mut TestAppContext) {
     let cuts = last_cuts(&sent);
     assert_eq!(cuts.len(), 1);
     assert!(cuts[0][0] < 10.0 && cuts[0][1] > 11.9 && cuts[0][1] < 12.0, "{cuts:?}");
-    // A click on a crossed-out word brings its cut back.
-    cx.simulate_click(from, Modifiers::default());
-    cx.run_until_parked();
+    // The same words come back at once, or later with a double click on any of them.
+    click(cx, "keep-words");
+    assert!(last_cuts(&sent).is_empty());
+    click(cx, "undo-cut");
+    click(cx, "choose-none");
+    assert!(!on_screen(cx, "keep-words"));
+    double_click(cx, from);
+    requests(&sent);
+    click(cx, "keep-words");
     assert!(last_cuts(&sent).is_empty());
     click(cx, "undo-cut");
     assert_eq!(last_cuts(&sent), cuts);
     click(cx, "keep-all");
     assert!(last_cuts(&sent).is_empty());
     app.update(cx, |app, _| assert!(app.reading.cuts().is_empty()));
+}
+
+fn double_click(cx: &mut VisualTestContext, at: Point<Pixels>) {
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent { button: MouseButton::Left, position: at, click_count, ..MouseDownEvent::default() });
+        cx.simulate_event(MouseUpEvent { button: MouseButton::Left, position: at, click_count, ..MouseUpEvent::default() });
+    }
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_double_click_takes_one_word_and_a_shaking_hand_none(cx: &mut TestAppContext) {
+    let (app, _, cx) = open_transcript(cx);
+    let at = first_word(cx, "said-1");
+    double_click(cx, at);
+    app.read_with(cx, |app, _| assert_eq!(app.reading.chosen, Some(((1, 0), (1, 0)))));
+    for (by, chosen) in [(2., None), (9., Some(((1, 0), (1, 0))))] {
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(at + point(px(by), px(0.)), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(at + point(px(by), px(0.)), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| assert_eq!(app.reading.chosen, chosen, "moved by {by}"));
+    }
+}
+
+#[gpui::test]
+fn a_crossed_out_word_can_be_heard(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open_transcript(cx);
+    let cut = Transcript { cuts: vec![[9.0, 11.45]], ..transcript() };
+    tell(&app, cx, Event::Transcript { dir: "/recordings/one".into(), transcript: Some(cut) });
+    playing(&app, cx);
+    requests(&sent);
+    let at = first_word(cx, "said-1");
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+    app.update(cx, |app, cx| app.follow(cx));
+    assert_eq!(requests(&sent), [Request::SeekRecording(10.0)], "and it is not skipped");
+}
+
+fn playing(app: &Entity<MicApp>, cx: &mut VisualTestContext) {
+    app.update(cx, |app, cx| {
+        let mut state = app.state.clone();
+        state.recorder.playing = Some("/recordings/one/mix.wav".into());
+        state.recorder.play_duration_secs = 60.0;
+        app.receive(Update::Service(Event::State(state)), cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_recording_plays_faster(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open_transcript(cx);
+    playing(&app, cx);
+    requests(&sent);
+    click(cx, "play-speed");
+    let row = cx.debug_bounds("play-speed").unwrap();
+    // The third of four, in the list under the button.
+    app.update(cx, |app, cx| app.set_play_speed(1.5, cx));
+    assert!(row.size.width > px(0.));
+    assert_eq!(requests(&sent), [Request::PlaySpeed(1.5)]);
+    app.read_with(cx, |app, _| assert_eq!(app.play_speed(), 1.5));
+}
+
+#[gpui::test]
+fn the_library_shows_the_voice_where_there_is_room(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open_transcript(cx);
+    cx.simulate_resize(size(px(1896.), px(1000.)));
+    cx.run_until_parked();
+    requests(&sent);
+    assert!(!on_screen(cx, "land"));
+    cx.simulate_resize(size(px(3052.), px(1648.)));
+    cx.run_until_parked();
+    let asked = last_study(&sent);
+    assert_eq!((asked.dir.clone(), asked.from), (PathBuf::from("/recordings/one"), None));
+    cx.run_until_parked();
+    assert!(!requests(&sent).iter().any(|r| matches!(r, Request::Study(_))), "it asks once");
+    tell(&app, cx, Event::Study(Box::new(study(20.0, asked.studio))));
+    assert!(on_screen(cx, "land") && on_screen(cx, "shown-part"));
+    playing(&app, cx);
+    requests(&sent);
+    click(cx, "land");
+    let all = requests(&sent);
+    assert!(matches!(all[..], [Request::SeekRecording(at)] if (20.0..32.0).contains(&at)), "{all:?}");
+    // The picture goes on with the sound.
+    app.update(cx, |app, _| app.follow_land(50.0));
+    assert_eq!(last_study(&sent).from, Some(50.0));
 }
 
 #[gpui::test]
@@ -1592,9 +1684,8 @@ fn a_click_jumps_while_it_plays_and_cuts_are_skipped(cx: &mut TestAppContext) {
     let at = first_word(cx, "said-1");
     cx.simulate_click(at, Modifiers::default());
     cx.run_until_parked();
-    assert!(requests(&sent).is_empty(), "nothing plays, so a click only chooses");
-    click(cx, "play-from");
     assert_eq!(requests(&sent), [Request::PlayRecording(Some("/recordings/one/mix.wav".into()))]);
+    app.read_with(cx, |app, _| assert_eq!(app.reading.chosen, None));
     app.update(cx, |app, cx| {
         let mut state = app.state.clone();
         state.recorder.playing = Some("/recordings/one/mix.wav".into());
@@ -1605,6 +1696,8 @@ fn a_click_jumps_while_it_plays_and_cuts_are_skipped(cx: &mut TestAppContext) {
     cx.simulate_click(at, Modifiers::default());
     cx.run_until_parked();
     assert_eq!(requests(&sent), [Request::SeekRecording(10.0)]);
+    double_click(cx, at);
+    requests(&sent);
     click(cx, "cut-words");
     let cut = last_cuts(&sent)[0];
     app.update(cx, |app, cx| app.follow(cx));

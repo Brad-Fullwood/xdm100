@@ -113,8 +113,42 @@ fn stage_height(live: bool, half: bool, window: f32) -> f32 {
     (if live { TALL_LIVE } else { TALL }).min((window * share).max(196.))
 }
 
+/// The landscape of the recording that is open in the Library, for a page with room for it. A click plays from there.
+pub fn on_library(app: &MicApp, _: &Window, cx: &mut Context<MicApp>) -> Option<Div> {
+    if app.misses_landscape() {
+        // A page cannot ask for anything while it is drawn.
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |app, cx| app.look_from_library(cx));
+        });
+    }
+    let lab = &app.lab;
+    // One that cannot be shown leaves the page as it was.
+    if lab.study.as_ref().is_some_and(|s| s.error.is_some()) {
+        return None;
+    }
+    let shown = lab.part().map(|part| part.map(duration)).map(|[from, to]| format!("{from} to {to}, the part marked in the wave. Click to play from there, drag to turn it."));
+    let row = div().flex().flex_none().items_center().gap_4()
+        .child(title(if lab.speaker == Some(Who::Them) { "Their voice" } else { "The voice" }, 21.))
+        .child(note(shown.unwrap_or_else(|| "Looking at the recording".into())).flex_1().min_w_0())
+        .children(lab.speaker.map(|speaker| {
+            let sides = [(Who::You, "You".into()), (Who::Them, "Them".into())];
+            choices("lab-speaker", sides, &speaker, theme::cream(), cx, |app, who, cx| app.study_speaker(who, cx))
+        }));
+    Some(page::filled(div().flex().flex_col()).gap_3().child(row).child(page::filled(land(app, cx)).min_h(px(240.))))
+}
+
 /// The landscape. It takes the height the rest of the page leaves.
 fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
+    let high = stage_height(app.lab.live && !app.state.recorder.recording, page::tall(window) && Width::of(window) == Width::Middle, f32::from(window.viewport_size().height));
+    // In a narrow window more height would only be black above it.
+    match Width::of(window) {
+        Width::Small => land(app, cx).flex_none().h(px(high.min(330.))),
+        _ => page::filled(land(app, cx)).min_h(px(high)),
+    }
+}
+
+fn land(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     let lab = &app.lab;
     let (land, clock, ground) = (lab.land.clone(), app.clock(), [0.070, 0.063, 0.058]);
     let there = lab.live || lab.study.as_ref().is_some_and(|s| s.error.is_none());
@@ -136,13 +170,8 @@ fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             window.paint_quad(fill(dot, theme::text()).corner_radii(px(5.)));
         }
     });
-    
     div()
-        .flex_none()
         .relative()
-        // In a narrow window more height would only be black above it.
-        .when(Width::of(window) == Width::Small, |s| s.max_h(px(330.)))
-        .h(px(stage_height(live && !app.state.recorder.recording, page::tall(window) && Width::of(window) == Width::Middle, f32::from(window.viewport_size().height))))
         .rounded_lg()
         .overflow_hidden()
         .bg(theme::well())
@@ -228,11 +257,14 @@ fn whose(app: &MicApp, dark: bool, cx: &mut Context<MicApp>) -> Div {
     let row = div().flex().min_w_0().items_center().gap_3();
     if app.lab.studio == app.studio {
         let text = if app.lab.processed {
-            "Everyone hears this sound now."
+            "Your microphone has this sound now."
         } else {
             "Hearing As recorded. Turn a dial or pick a sound to try studio sound."
         };
-        return row.child(words(text.into()));
+        // It stands there from the start, so that nobody wonders whether a dial changes the microphone.
+        let apply = blocked("use-try", "Apply to microphone", "This is the sound of your microphone already. Change something first.");
+        let apply = if dark { apply.border_color(theme::ink().opacity(0.35)).text_color(theme::ink().opacity(0.72)) } else { apply };
+        return row.child(words(text.into())).child(apply);
     }
     let name = match &app.lab.origin {
         Origin::Mine | Origin::Own => "your changed sound".to_owned(),
@@ -240,8 +272,8 @@ fn whose(app: &MicApp, dark: bool, cx: &mut Context<MicApp>) -> Div {
         Origin::Preset(name) => format!("\"{name}\""),
     };
     let look = if dark { Look::InkChosen } else { Look::Lit(theme::amber()) };
-    row.child(words(format!("Only you hear {name}. Others hear \"{}\".", app.sound_name().0))).child(
-        button("use-try", Some("check"), "Use it for everyone", look, cx, |app, _, cx| app.use_try(cx))
+    row.child(words(format!("Preview only: you hear {name}, others hear \"{}\".", app.sound_name().0))).child(
+        button("use-try", Some("check"), "Apply to microphone", look, cx, |app, _, cx| app.use_try(cx))
             .tooltip(tip("Every app that uses the mic hears it from then on.")),
     )
 }
@@ -540,9 +572,21 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], others: Option<&
         return;
     }
     {
-        let [x, y] = on(0.0, 0.0, crate::landscape::MELODY);
+        // The pitch has a band of its own over the hills, with the notes at its edges.
+        let [low, high] = land.pitches;
+        let middle = on(0.0, 0.0, crate::landscape::MELODY)[1];
+        for (edge, name) in [(crate::landscape::BAND[0], format!("{low:.0} Hz")), (crate::landscape::BAND[1], format!("{high:.0} Hz"))] {
+            let ([x, y], [end, low]) = (on(0.0, 0.0, edge), on(1.0, 0.0, edge));
+            crate::history::stroke(&[point(px(x), px(y)), point(px(end), px(low))], 1.0, theme::text().opacity(0.20), window);
+            if (y - middle).abs() < 17.0 {
+                continue;
+            }
+            let text = SharedString::from(name);
+            paint_text(text.clone(), 13.0, theme::dim(), [(x - text_width(&text, 13.0, window) - 10.0).max(left + 10.0), y - 8.0], window, cx);
+        }
+        let x = on(0.0, 0.0, crate::landscape::MELODY)[0];
         let text = SharedString::from("Pitch");
-        paint_text(text.clone(), 14.5, theme::dim(), [(x - text_width(&text, 14.5, window) - 10.0).max(left + 10.0), y - 9.0], window, cx);
+        paint_text(text.clone(), 14.5, theme::text(), [(x - text_width(&text, 14.5, window) - 10.0).max(left + 10.0), middle - 9.0], window, cx);
     }
     if words.is_empty() {
         for second in (0..=secs as usize).step_by(2) {

@@ -6,7 +6,7 @@ use crate::{
         Control, Look, blocked, button, choices, dial, duration, icon, lamp, led_row, menu, note, on_rack, panel, tip,
         title,
     },
-    calls_view, followup_view,
+    calls_view, followup_view, lab_view,
     page::{self, Width, filled},
     said_view, theme, transcript_view, when,
 };
@@ -39,7 +39,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     if let Some(entry) = entry.filter(|_| page::grand(window) && !making && !app.reading.is_bare()) {
         let huge = crate::header::huge(window);
         // The wave over the whole width, and under it the text with what belongs to it.
-        let wave = panel().gap_4().child(head(app, Some(entry), vec![], window, cx)).child(listen(app, entry, if huge { 280. } else { 170. }, cx));
+        let voice = huge.then(|| lab_view::on_library(app, window, cx)).flatten();
+        let wave = panel().gap_4().child(head(app, Some(entry), vec![], window, cx)).child(listen(app, entry, if huge { 280. } else { 170. }, voice.is_some(), cx));
         let text = panel().child(
             transcript_view::render(app, entry, window, cx).pt_0().border_0().id("what-was-said").anchor_scroll(Some(app.finding.text.clone())),
         );
@@ -49,7 +50,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         let after = followup_view::card(app, entry, window, cx).map(|(card, _)| card);
         let side: Vec<Div> = if huge {
             let pair = div().flex().flex_none().gap(px(16.)).children(share.map(|s| s.flex_1().min_w_0())).child(about(entry, cx).flex_1().min_w_0());
-            after.into_iter().chain([pair]).collect()
+            // The voice takes what the cards leave of the column.
+            after.into_iter().chain([pair]).chain(voice.map(|voice| filled(panel().child(voice)))).collect()
         } else {
             // The facts stand under the name. Only a recording that kept the plain voice has more to say.
             let more = entry.voice_file.is_some().then(|| about(entry, cx).flex_none());
@@ -63,6 +65,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         );
     }
     let compact = width == Width::Small || (width == Width::Middle && !page::tall(window));
+    // Without a text the voice itself fills a high page.
+    let voice = (page::tall(window) && width != Width::Small && !making && app.reading.is_bare()).then(|| lab_view::on_library(app, window, cx)).flatten();
+    let landscape = voice.is_some();
     let main = match entry {
         // A recording that was opened meanwhile is shown: the card beside it still counts and stops the new one.
         _ if making => now(app, window, cx),
@@ -70,8 +75,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .gap_4()
             .child(head(app, Some(entry), vec![], window, cx))
             .when(compact && app.reading.export_open, |s| s.child(share(app, entry, true, cx).p_0().flex_none()))
-            .child(listen(app, entry, wave_height(app, width, window), cx))
-            .child(transcript_view::render(app, entry, window, cx).id("what-was-said").anchor_scroll(Some(app.finding.text.clone()))),
+            .child(listen(app, entry, if landscape { 170. } else { wave_height(app, width, window) }, landscape, cx))
+            .child(transcript_view::render(app, entry, window, cx).id("what-was-said").anchor_scroll(Some(app.finding.text.clone())))
+            .children(voice),
         None => panel()
             .items_center()
             .justify_center()
@@ -81,7 +87,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .child(note("Press the red button, say something, and press it again. It shows up here.")),
     };
     // A long text scrolls in what is left of the window. Without one the panel ends where its words end.
-    let main = if app.reading.is_bare() && !making { main.flex_none() } else { filled(main) };
+    let main = if app.reading.is_bare() && !making && !landscape { main.flex_none() } else { filled(main) };
     // A copy of what is still being recorded cannot be made.
     let share = entry.filter(|_| !making && !compact).map(|entry| share(app, entry, width == Width::Middle, cx));
     match width {
@@ -93,7 +99,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .child(library_column(app, window, cx))
             .child(page::column("library-main", None).child(main).scrolls("library-main"))
             .children(share.zip(entry).map(|(share, entry)| {
-                page::column("library-share", Some(330.)).child(share.flex_none()).child(about(entry, cx).flex_none()).scrolls("library-share")
+                // What a call left to do is worth more than its facts, which stand under the name then.
+                let beside = followup_view::card(app, entry, window, cx).map_or_else(|| about(entry, cx).flex_none(), |(card, _)| card);
+                page::column("library-share", Some(330.)).child(share.flex_none()).child(beside).scrolls("library-share")
             })),
     }
 }
@@ -407,7 +415,7 @@ pub fn head(app: &MicApp, entry: Option<&RecordingEntry>, between: Vec<Div>, win
     if entry.tracks == Tracks::Multi {
         facts.push(format!("{} channel files", entry.track_files.len()));
     }
-    if page::grand(window) && !crate::header::huge(window) && app.page == Page::Recordings {
+    if Width::of(window) == Width::Large && !crate::header::huge(window) && app.page == Page::Recordings && (page::tall(window) || followup_view::any(app)) {
         facts.extend(entry.loudness.map(|l| if l < -60.0 { "silent".into() } else { format!("{l:.0} LUFS") }));
         facts.push(format!("{:.0} kHz, 24 bit", f64::from(entry.sample_rate) / 1000.0));
     }
@@ -481,8 +489,9 @@ fn step(length: f64) -> f64 {
     STEPS.into_iter().find(|step| length / step <= 9.0).unwrap_or(7200.)
 }
 
-/// The recording to click in, with times under it, and what plays it.
-pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, cx: &mut Context<MicApp>) -> Div {
+/// The recording to click in, with times under it, and what plays it. `landscape` says that a part of it is shown as a
+/// landscape on the same page, and the wave says which part.
+pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, landscape: bool, cx: &mut Context<MicApp>) -> Div {
     let played = progress(app, entry);
     let length = entry.duration_secs.max(0.01);
     let markers = entry.markers.iter().map(|m| (m.time_secs / length).clamp(0.0, 1.0) as f32).collect();
@@ -525,6 +534,20 @@ pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, cx: &mut Contex
                 .child(canvas(move |bounds, _, _| seen.set(bounds), |_, (), _, _| {}).absolute().inset_0())
                 .child(waveform_to(loudest(&entry.peaks), entry.peaks.clone(), played, theme::compressor(), markers, cuts, voices(app, length)))
                 .when(played.is_none(), |s| s.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(theme::text())))
+                .children(app.lab.part().filter(|_| landscape).map(|[from, to]| {
+                    let [from, to] = [from, to].map(|t| (t / length).clamp(0.0, 1.0) as f32);
+                    div()
+                        .debug_selector(|| "shown-part".into())
+                        .absolute()
+                        .top(px(-6.))
+                        .bottom(px(-6.))
+                        .left(relative(from))
+                        .w(relative(to - from))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::cream().opacity(0.8))
+                        .bg(theme::cream().opacity(0.10))
+                }))
                 .into_any_element()
         });
     let by = step(length);
@@ -562,8 +585,14 @@ pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, cx: &mut Contex
             .child(hop("play-back", "-10 s", -10.0, "Ten seconds back", cx))
             .child(hop("play-on", "+10 s", 10.0, "Ten seconds on", cx))
     });
+    let speed = app.play_speed();
+    let speeds = (!still).then(|| {
+        let name = |speed: f64| format!("{speed}x");
+        let items = SPEEDS.map(|s| (name(s).into(), s == speed)).to_vec();
+        menu(app, "play-speed", name(speed), items, cx, |app, i, cx| app.set_play_speed(SPEEDS[i], cx))
+    });
     let time = format!("{} / {}", duration(played.map_or(0.0, |p| p as f64 * length)), duration(length));
-    let mut row = div().flex().flex_wrap().items_center().gap_2().child(play.min_h(px(36.)).px(px(16.))).children(hops).child(title(time, 21.).mx_2());
+    let mut row = div().flex().flex_wrap().items_center().gap_2().child(play.min_h(px(36.)).px(px(16.))).children(hops).children(speeds).child(title(time, 21.).mx_2());
     for (i, marker) in entry.markers.iter().enumerate() {
         let at = marker.time_secs;
         let marks::Named { label, from } = marks::name(marker, i, app.reading.transcript.as_ref());
@@ -589,6 +618,9 @@ pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, cx: &mut Contex
             if louder { format!("{words}. Save a copy makes it louder.") } else { words }
         }))))
 }
+
+/// How fast a recording can play, with the pitch it was spoken at.
+const SPEEDS: [f64; 4] = [1.0, 1.25, 1.5, 2.0];
 
 fn service(preset: ExportPreset) -> &'static str {
     match preset {

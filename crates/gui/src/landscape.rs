@@ -16,9 +16,11 @@ const AWAY: f32 = 3.5;
 const WORDS: f32 = 30.0;
 /// Room over a strip for its title.
 const TITLE: f32 = 40.0;
-/// The pitch line floats over the back edge.
-const LINE_LOW: f32 = 0.52;
+/// The pitch line floats over the back edge, clear of the loudest hill under it.
+const LINE_LOW: f32 = 0.66;
 const LINE_TALL: f32 = 0.20;
+/// The lowest and the highest usual pitch, as heights for [`Camera::point`].
+pub const BAND: [f32; 2] = [LINE_LOW / HIGH, (LINE_LOW + LINE_TALL) / HIGH];
 /// The middle of the pitch line, as a height for [`Camera::point`].
 pub const MELODY: f32 = (LINE_LOW + LINE_TALL * 0.5) / HIGH;
 
@@ -518,12 +520,18 @@ fn soften(from: &[Rgb], w: usize, h: usize, step: usize, line: usize, reach: usi
     out
 }
 
-/// The pitch from 0 to 1 between the lowest and the highest usual one, on the scale that ears use.
+/// The notes at the edges of the band for a voice with these usual ones, in Hz.
+pub fn band(low: f32, high: f32) -> [f32; 2] {
+    // At least a few notes, so that a flat voice does not look like a song.
+    [low * 0.92, (high * 1.08).max(low * 0.92 * 0.2f32.exp())]
+}
+
+/// The pitch from 0 to 1 between the edges of the band, on the scale that ears use.
 pub fn pitch_line(pitch: &[f32], low: f32, high: f32) -> Vec<f32> {
-    let (low, high) = ((low * 0.92).ln(), (high * 1.08).ln());
+    let [low, high] = band(low, high).map(f32::ln);
     pitch
         .iter()
-        .map(|hz| if *hz > 0.0 { ((hz.ln() - low) / (high - low).max(0.2)).clamp(0.0, 1.1) } else { -1.0 })
+        .map(|hz| if *hz > 0.0 { ((hz.ln() - low) / (high - low)).clamp(0.0, 1.02) } else { -1.0 })
         .collect()
 }
 
