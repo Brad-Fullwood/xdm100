@@ -35,6 +35,10 @@ You need Rust, the PipeWire and ALSA development files, `wireplumber`, `cmake`, 
 
 This builds the programs, puts them in `~/.local/bin`, adds a menu entry and starts the user service `xdm100.service`. It asks for your password once, to install a udev rule that lets you open the microphone's controls.
 
+## Update
+
+Running `./install.sh` again on an existing installation replaces the programs and restarts `xdm100.service`, interrupting the live audio service. Wait until any call has ended and its notes have finished saving, and any manual recording has been stopped and finished saving, before updating.
+
 ## Firmware 1.1.0
 
 Microphones shipped with 1.0.0 work. Version 1.1.0 makes the noise gate dials take effect inside the microphone and lets you hear yourself in headphones plugged into it. The Firmware page installs it.
