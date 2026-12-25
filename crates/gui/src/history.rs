@@ -322,6 +322,13 @@ pub fn paint_zones(area: Bounds<Pixels>, history: &History, zones: [([f32; 2], H
     }
 }
 
+/// Only what is quieter than this.
+pub fn paint_under(area: Bounds<Pixels>, history: &History, under: f32, colour: Hsla, window: &mut Window) {
+    let high = area.size.height * level_height(under);
+    let part = Bounds::new(point(area.left(), area.bottom() - high), size(area.size.width, high));
+    paint_lines(area, part, history, &View { levels: |r| [r.input; 2], colour, on: true }, window);
+}
+
 fn paint_lines(area: Bounds<Pixels>, seen: Bounds<Pixels>, history: &History, view: &View, window: &mut Window) {
     let readings: Vec<&Reading> = history.readings.iter().collect();
     if readings.len() < 2 {

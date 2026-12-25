@@ -100,7 +100,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         Step::Equaliser => {
             let starts = choose(studio_view::curves(app), match () {
                 () if small => Starts::Row,
-                () if wide(window) => Starts::Cards,
+                // On a laptop the picture needs the height more than their words do.
+                () if wide(window) && crate::page::tall(window) => Starts::Cards,
                 () => Starts::Line,
             }, cx);
             let (above, below) = if small { (Some(starts), None) } else { (None, Some(starts)) };
@@ -230,7 +231,24 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
         _ => app.needles.compressor,
     };
     let meter = (levels && in_mic).then(|| Meter { face: needle(on.then_some(taken)), words: if on { "Turned down, now".into() } else { idle(app, step).into() } }.fit(window));
-    let picture = if levels {
+    let rows = stacked && !wide && rule_height(app, window) > 700.0;
+    let picture = if rows {
+        // On half of a large monitor the voice goes over the whole width, and what the step did stands under it.
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(levels_plot(app, step, small, window, cx).flex_1().min_h_0())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap_3()
+                    .h(px(360.))
+                    .child(rule_plot(app, step).flex_1().min_w_0())
+                    .child(sums(app, step).min_w_0()),
+            )
+    } else if levels {
         div()
             .flex()
             .gap_3()
@@ -257,7 +275,9 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
     let sound = app.sound();
     let few = face.dials.len() < 3;
     let diameter = dial_size(small, window);
-    let mut dials = div().flex().flex_none().items_center().gap_x(px(if small { 2. } else if wide { 8. } else { 3. }));
+    let mut dials = div().flex().flex_none().items_center().gap_x(px(if small { 2. } else if wide { 8. } else { 3. }))
+        // On a line of their own they stand under the whole picture.
+        .when(!wide && !few, |s| s.w_full().justify_between());
     for &param in face.dials {
         dials = dials.child(dial(Control::Param(param), Some(sound.get(param)), diameter, on_plate().lit(on), cx));
     }
@@ -399,9 +419,9 @@ pub fn outcome(app: &MicApp) -> [(&'static str, String, String); 3] {
     let spread = two(&|i| past.spread(|r| r.ends()[i]));
     let mut even = say(spread, apart, "closer, which is good");
     if spread.is_some_and(|[a, b]| (b.round() - a.round()).abs() < 3.0) {
-        even.1 = "About the same.".into();
+        even.1 = "About the same. Smaller is more even.".into();
     }
-    [("Your words", words.0, words.1), ("Between words", room.0, room.1), ("Loud to soft words", even.0, even.1)]
+    [("Your words", words.0, words.1), ("Between words", room.0, room.1), ("Gap, loud to soft words", even.0, even.1)]
 }
 
 /// Large numbers beside each other, each with its name.
@@ -711,6 +731,8 @@ pub fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &
         .map(|db| (place(db), if db == 0.0 { "0 dB".into() } else { format!("{}{db:.0}", if db > 0.0 { "+" } else { "" }).into() }))
         .collect();
     let there = app.state.mic.is_some();
+    // What a gate that is off would take, at the threshold it has now.
+    let would = (step == Step::Gate && !on).then(|| app.sound().get(GateThreshold) as f32);
     // Without a mic the last voice does not stay on the screen as if it were heard.
     let past: Shared<history::History> = if there { app.history.clone() } else { Shared::default() };
     let (levels, changes) = (past.clone(), past);
@@ -728,7 +750,12 @@ pub fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &
             app.turn_to(Control::Param(param), spec.position(to) as f32, cx);
         }))
         .child(
-            canvas(|_, _, _| (), move |area, (), window, _| history::paint(area, &levels.borrow(), &view, window))
+            canvas(|_, _, _| (), move |area, (), window, _| {
+                history::paint(area, &levels.borrow(), &view, window);
+                if let Some(under) = would {
+                    history::paint_under(area, &levels.borrow(), under, colour, window);
+                }
+            })
                 .absolute()
                 .inset_0(),
         )
@@ -792,6 +819,9 @@ pub fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &
         if on {
             keys.push((colour, if step == Step::Out { "After all steps" } else { "After this step" }.into()));
         }
+        if would.is_some() {
+            keys.push((colour, "Would be turned down".into()));
+        }
         // The dial says the same where there is no room for it here.
         keys.extend(threshold.filter(|_| wide).map(|(param, words)| {
             (theme::glow(), format!("{words} {}", format(&param.spec(), app.sound().get(param))).into())
@@ -803,6 +833,8 @@ pub fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &
             (true, ..) => None,
             // The strip over it says it in large words.
             (_, false, _) => None,
+            // The key says what it would do.
+            _ if would.is_some() => None,
             (_, _, false) => Some("Off: your voice goes through as it is".into()),
             _ => None,
         },

@@ -567,10 +567,6 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
     let row = if let Some(why) = silent.filter(|_| !checking) {
         row.child(blocked("mic-check", hear, why))
             .child(blocked("tune", if small { "Set up" } else { "Set up my voice" }, why))
-            // Without a mic the picture under it says what to do.
-            .when(there && roomy, |s| {
-                s.child(div().ml_2().px(px(6.)).rounded_sm().bg(theme::well().opacity(0.72)).text_size(px(14.)).child("Unmute to use these."))
-            })
     } else if app.confirm == Some(Confirm::TuneInCall) && !busy {
         let who = app.hearing().join(" and ");
         let words = if small { format!("{who} will hear this.") } else { format!("{who} will hear you during the set-up. Mute yourself in {who}, but leave this mic live.") };
@@ -650,6 +646,10 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
                 .opacity(0.5)
                 .child(compare)
                 .child(div().id("compare-waits").absolute().inset_0().occlude().cursor_not_allowed().tooltip(tip(why))),
+        })
+        // Without a mic the picture under it says what to do.
+        .when(there && roomy && silent.is_some(), |s| {
+            s.child(div().ml_2().px(px(6.)).rounded_sm().bg(theme::well().opacity(0.72)).text_size(px(14.)).child("Unmute to use these."))
         })
     })
     .when(small || !checking, |s| s.child(div().flex_1()))
@@ -926,19 +926,19 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
         .child(
             div().flex().flex_none().items_center().gap(px(6.)).child(title("Sounds", 23.).flex_1()).when(app.naming.is_none(), |s| {
                 s.when(xdm, |s| {
-                    s.child(
+                    s.child(if !able {
+                        blocked("compare-sounds", "Compare", "It needs your voice. Unmute the mic first.")
+                    } else {
                         button("compare-sounds", (!tight).then_some("headphones"), "Compare", if live { Look::Lit(theme::amber()) } else { Look::Quiet }, cx, |app, window, cx| {
                             window.focus(&app.ground, cx);
                             app.open_compare(cx)
                         })
-                        .tooltip(tip(if !able {
-                            "It needs your voice. Unmute the mic first."
-                        } else if app.muted() || app.state.mic.is_none() {
+                        .tooltip(tip(if !live {
                             "Plays the words you said before through every sound."
                         } else {
                             "Talk once, and hear the same words through every sound."
-                        })),
-                    )
+                        }))
+                    })
                 })
                 .child(
                     button("save-preset", Some("plus"), if tight { "New" } else { "Save new" }, Look::Quiet, cx, |app, window, cx| {

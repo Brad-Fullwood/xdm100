@@ -189,6 +189,7 @@ pub fn format(spec: &Spec, value: f64) -> String {
         "%" => format!("{value:.0}%"),
         "s" if spec.max > 60.0 => format!("{value:.2} s"),
         "s" => format!("{value:.1} s"),
+        "st" if value.abs() < 0.05 => "No change".into(),
         "st" => format!("{value:+.1}"),
         "ms" if value < 10.0 => format!("{value:.1} ms"),
         "ms" => format!("{value:.0} ms"),

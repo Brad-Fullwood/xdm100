@@ -109,12 +109,13 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .child(note("It delays your voice by 62 milliseconds, too little to notice in a call.").max_w_full());
     let tall = page::tall(window);
     let shows_log = !small && (tall || width == Width::Large);
-    let state = std::iter::once(first).chain(update).chain([health(app, small, !shows_log, cx)]);
+    let log = (!shows_log && app.show_log).then(|| lately(app, false, cx));
+    let state = std::iter::once(first).chain(update).chain([health(app, small, !shows_log, cx)]).chain(log);
     let sound = [computer, knob, recordings(app, cx), speech(app, cx)];
     // Folded, one card stands for both kinds of keys.
     let folds = small || header::low(window);
     let everywhere = (!folds || app.show_keys).then(|| commands(app, cx));
-    let help = [Some(keys(app, folds, page::grand(window), cx)), everywhere, Some(about(app, cx))];
+    let help = [Some(keys(app, folds, cx)), everywhere, Some(about(app, cx))];
     // One order at every size: the state, then what is set, then what is only read.
     if small {
         return page::stack().children(state).children(sound).children(help.into_iter().flatten());
@@ -122,16 +123,19 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     // Every panel is as high as what it holds. Only the log takes the room that is left.
     let stand = |id: &'static str, width: Option<f32>, parts: Vec<Div>| page::column(id, width).children(parts.into_iter().map(|p| p.flex_none()));
     if tall {
-        // Two balanced columns: what the mic and this computer hold on the left, how they behave on the right.
-        let [computer, knob, recordings, speech] = sound;
         let column = |parts: Vec<Div>| div().flex().flex_col().flex_1().min_w_0().gap_4().children(parts.into_iter().map(|p| p.flex_none()));
-        let settings = [knob].into_iter().chain(help.into_iter().flatten()).collect();
-        let both = div().flex().flex_none().items_start().gap_4()
-            .child(column(state.chain([recordings, speech, computer]).collect()))
-            .child(column(settings));
-        // The log stands under both and takes the height that is left.
+        let [keys, commands, about] = help;
+        // How it is, what is set, and what is only read. Half a monitor has the keys under how it is.
+        let columns = if width == Width::Large {
+            vec![column(state.chain(about).collect()), column(sound.into()), column(keys.into_iter().chain(commands).collect())]
+        } else {
+            vec![column(state.chain(keys).collect()), column(sound.into_iter().chain(commands).chain(about).collect())]
+        };
+        // The log stands under them and takes the height that is left.
         return div().size_full().flex().justify_center().child(
-            page::column("settings-main", None).max_w(px(2400.)).child(both).child(lately(app, true, cx)).scrolls("settings-main"),
+            page::column("settings-main", None).max_w(px(2400.))
+                .child(div().flex().flex_none().items_start().gap_4().children(columns))
+                .child(lately(app, true, cx)).scrolls("settings-main"),
         );
     }
     if width == Width::Middle {
@@ -143,7 +147,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .child(stand("settings-main", None, left).scrolls("settings-main"))
             .child(stand("settings-keys", Some(500.), right).scrolls("settings-keys"));
     }
-    let state = stand("settings-main", None, state.collect()).child(lately(app, false, cx)).scrolls("settings-main");
+    let state = stand("settings-main", None, state.collect()).child(lately(app, true, cx)).scrolls("settings-main");
     let [keys_card, commands_card, about_card] = help;
     let middle = sound.into_iter().chain(about_card).collect();
     page::columns()
@@ -184,6 +188,21 @@ fn is_problem(says: &str) -> bool {
     .any(|word| lower.contains(word))
 }
 
+/// What to say when the USB connection was lost more than once in the three days of the log, newest first. A mic that
+/// comes back by itself still leaves a call without a voice for as long as it is gone.
+fn came_off(log: &[(String, String)]) -> Option<String> {
+    let lost: Vec<&str> = log.iter().filter(|(_, says)| says.starts_with("Lost the mic")).map(|(when, _)| when.as_str()).collect();
+    if lost.len() < 2 {
+        return None;
+    }
+    let (day, clock) = log_day_time(lost[0]);
+    let clock = clock.get(..5).unwrap_or(clock);
+    Some(format!(
+        "Connected. Its USB connection was lost {} times in three days, last on {day} at {clock}. If you did not unplug it, try another cable or another USB port.",
+        lost.len()
+    ))
+}
+
 /// Splits `Dec 24 13:02:47` into `("24 Dec", "13:02:47")`.
 fn log_day_time(when: &str) -> (String, &str) {
     let Some((day, clock)) = when.rsplit_once(' ') else {
@@ -205,9 +224,9 @@ fn save_log_button(cx: &mut Context<MicApp>) -> Stateful<Div> {
 const NEWEST: usize = 60;
 
 /// What the program in the background wrote down, newest first. Problems alone take only the height they need.
-/// A `tall` window has the room for all of them, until the switch says otherwise.
-fn lately(app: &MicApp, tall: bool, cx: &mut Context<MicApp>) -> Div {
-    let problems = app.log_problems.unwrap_or(!tall);
+/// The rest `fills` the height that is left, or has one of its own among other cards.
+fn lately(app: &MicApp, fills: bool, cx: &mut Context<MicApp>) -> Div {
+    let problems = app.log_problems;
     let mut rows = Vec::new();
     let mut last_day = String::new();
     for (i, (when, says)) in app.facts.lately.iter().enumerate().filter(|(i, (_, says))| if problems { is_problem(says) } else { *i < NEWEST }) {
@@ -246,18 +265,18 @@ fn lately(app: &MicApp, tall: bool, cx: &mut Context<MicApp>) -> Div {
         "No problems in the last three days."
     };
     let filter = toggle("log-problems", "Problems only", problems, on_rack(theme::live()), cx, move |app, cx| {
-        app.log_problems = Some(!problems);
+        app.log_problems = !problems;
         cx.notify();
     });
     let empty = rows.is_empty();
-    let whole = !problems;
+    let whole = !problems && fills;
     let list = div()
         .id("lately")
         .debug_selector(|| "lately".into())
         .flex()
         .flex_col()
         .w_full()
-        .map(|s| if whole { s.h_full().pb_6() } else { s.max_h(px(520.)).pb_1() })
+        .map(|s| if whole { s.h_full().pb_6() } else { s.max_h(px(if fills { 520. } else { 380. })).pb_1() })
         .px_3()
         .pt_1()
         .text_size(px(14.5))
@@ -330,7 +349,11 @@ fn health(app: &MicApp, small: bool, with_log: bool, cx: &mut Context<MicApp>) -
     let mic = match &app.state.mic {
         None => row(bad, "The mic", "Not connected. Try the other end of its cable, or another USB port.".into()),
         Some(m) if m.muted => row(quiet, "The mic", "Connected, and muted. Nobody hears you.".into()),
-        Some(_) => row(good, "The mic", "Connected over USB, 48 kHz.".into()),
+        Some(_) => match came_off(&app.facts.lately) {
+            // Unplugging it by hand looks the same from here, so this informs and does not warn.
+            Some(story) => row(quiet, "The mic", story).debug_selector(|| "mic-came-off".into()),
+            None => row(good, "The mic", "Connected over USB, 48 kHz.".into()),
+        },
     };
     let mut other: Vec<&str> = app.state.listeners.iter().filter(|l| matches!(l.hears, Hears::Other(_))).map(|l| l.name.as_str()).collect();
     other.dedup();
@@ -391,15 +414,17 @@ fn health(app: &MicApp, small: bool, with_log: bool, cx: &mut Context<MicApp>) -
                 .gap_3()
                 .pb_3()
                 .child(title("Is everything working?", 22.).flex_1().min_w_0())
-                .when(with_log, |s| s.child(save_log_button(cx))),
+                .when(with_log, |s| {
+                    s.child(button("show-log", None, if app.show_log { "Hide the log" } else { "Show the log" }, Look::Quiet, cx, |app, _, cx| {
+                        app.show_log = !app.show_log;
+                        cx.notify();
+                    }).tooltip(tip("What the program in the background wrote down in the last three days, and a button to save it.")))
+                }),
         )
         .child(mic)
         .child(apps)
         .child(dropouts)
         .child(model)
-        .when(with_log, |s| {
-            s.children(app.log_saved.clone().map(|told| row(if told.is_ok() { good } else { bad }, "The log", told.unwrap_or_else(|why| why))))
-        })
 }
 
 /// Where recordings are, and how much room they take.
@@ -445,7 +470,7 @@ fn recordings(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
 }
 
 /// The keys of this window. Where there is little room they are shown on demand.
-fn keys(app: &MicApp, folds: bool, two_cols: bool, cx: &mut Context<MicApp>) -> Div {
+fn keys(app: &MicApp, folds: bool, cx: &mut Context<MicApp>) -> Div {
     let cap = |key: &'static str| {
         div()
             .px_2()
@@ -494,16 +519,7 @@ fn keys(app: &MicApp, folds: bool, two_cols: bool, cx: &mut Context<MicApp>) -> 
         row("Change sound while comparing", &["1 to 6"]),
         row("Play and stop while comparing", &["Space"]),
     ];
-    let list = if two_cols {
-        // Down the first column, then down the second.
-        let mut items = items.into_iter();
-        let first: Vec<Div> = items.by_ref().take(6).collect();
-        let half = |rows: Vec<Div>| div().flex().flex_col().flex_1().min_w_0().children(rows);
-        div().flex().gap_x(px(28.)).child(half(first)).child(half(items.collect()))
-    } else {
-        div().flex().flex_col().children(items)
-    };
-    panel().gap(px(0.)).child(head.pb_2()).child(list)
+    panel().gap(px(0.)).child(head.pb_2()).children(items)
 }
 
 /// What a key of the desktop can do while this window is closed.

@@ -620,6 +620,14 @@ pub fn always(app: &MicApp, id: &'static str, cx: &mut Context<MicApp>) -> gpui:
     })
 }
 
+/// Whether the whole text has room in the Library of a large monitor, under the wave.
+pub fn fits(app: &MicApp, window: &Window) -> bool {
+    crate::page::grand(window)
+        && app.page == Page::Recordings
+        && app.reading.height > 0.
+        && app.reading.height < f32::from(window.viewport_size().height) - if crate::header::huge(window) { 750. } else { 640. }
+}
+
 fn pane(
     app: &MicApp,
     entry: &RecordingEntry,
@@ -678,6 +686,7 @@ fn pane(
         .map(|s| match small {
             // The rest of the page beside it needs about this much.
             true => s.h(px(height.min(HEIGHT.max(f32::from(window.viewport_size().height) - 640.)))),
+            false if fits(app, window) => s.flex_none().h(px((height + 24.).max(240.))),
             false => filled(s).min_h(px(height.min(240.))),
         })
         // Without this the page scrolls along with the text.

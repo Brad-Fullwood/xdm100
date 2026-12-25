@@ -1,9 +1,11 @@
 //! The sentences to come back to after a call: a choice above the transcript, or a list beside it on a large monitor.
 use crate::{
     bar::Scrolls,
-    app::MicApp,
+    Page, app::MicApp,
     controls::{Look, choices_by_id, panel, title},
-    header, page, theme,
+    header,
+    page::{self, Width},
+    theme,
     transcript_view::copy_button,
     when,
 };
@@ -62,11 +64,17 @@ pub fn beside_width(window: &Window) -> f32 {
     if header::huge(window) { 1080. } else { 440. }
 }
 
+/// Whether there is room for the lists beside the text. The Library has its own column on the right there, so on a
+/// window that is wide but low only Calls has it.
+fn room(app: &MicApp, window: &Window) -> bool {
+    page::grand(window) || (app.page == Page::Calls && Width::of(window) == Width::Large)
+}
+
 /// Both lists at once, beside the whole text. Nothing when the transcript has neither a promise nor a question, or when
 /// the window has no room for it. True when it is as high as its sentences and leaves the rest of the column free.
 pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Context<MicApp>) -> Option<(Div, bool)> {
     let (reading, large) = (&app.reading, header::huge(window));
-    let transcript = reading.transcript.as_ref().filter(|_| page::grand(window))?;
+    let transcript = reading.transcript.as_ref().filter(|_| room(app, window))?;
     let found = &reading.follow_up;
     let kinds = [
         (Shown::Promised, &found.promised, "back-promised"),
@@ -187,7 +195,7 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
 /// Nothing when the transcript has neither a promise nor a question, or when `card` shows them.
 pub fn row(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Context<MicApp>) -> Option<Div> {
     let reading = &app.reading;
-    if page::grand(window) && reading.shown == Shown::Everything {
+    if room(app, window) && reading.shown == Shown::Everything {
         return None;
     }
     let found = &reading.follow_up;

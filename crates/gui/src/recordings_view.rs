@@ -43,6 +43,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         let text = panel().child(
             transcript_view::render(app, entry, window, cx).pt_0().border_0().id("what-was-said").anchor_scroll(Some(app.finding.text.clone())),
         );
+        // A short text needs no box to the foot of the window.
+        let text = if transcript_view::fits(app, window) { text.self_start() } else { text };
         let share = (!app.state.recorder.recording || app.beside_take).then(|| share(app, entry, false, cx).flex_none());
         let after = followup_view::card(app, entry, window, cx).map(|(card, _)| card);
         let side: Vec<Div> = if huge {
@@ -101,7 +103,7 @@ fn wave_height(app: &MicApp, width: Width, window: &Window) -> f32 {
         return usual;
     }
     // What the strip, the heading, the play row and the offer of a transcript take.
-    (f32::from(window.viewport_size().height) - 470.).clamp(usual, 900.)
+    (f32::from(window.viewport_size().height) - 470.).clamp(usual, 420.)
 }
 
 /// Recording and all recordings, beside what is open.

@@ -29,7 +29,7 @@ use xdm100_core::{
 
 const WEEK: u64 = 7 * 24 * 3600;
 /// The chart of a call begins this wide and fills from the left, then uses the full width.
-const FIRST_SECONDS: f64 = 20.;
+const FIRST_SECONDS: f64 = 60.;
 /// Past calls shown before "Show all" is pressed: in a column of their own, and in a small window.
 const FEW: [usize; 2] = [40, 5];
 /// Seconds the button stays lit after a mark.
@@ -67,6 +67,7 @@ impl MicApp {
         self.finding.calls.set_offset(point(px(0.), px(0.)));
         self.call_settings_open = false;
         self.confirm = None;
+        self.naming_call = None;
         self.follow_call(cx);
         cx.notify();
     }
@@ -148,7 +149,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             main = main.child(live(app, call, window, cx).flex_none());
             if !small {
                 if call.notes {
-                    main = main.child(flags(app, call));
+                    main = main.children(flags(app, call));
                 }
                 // The XDM-100's monitor cannot tell you what a call on another microphone hears.
                 if call.notes && header::low(window) {
@@ -173,8 +174,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                     .and_then(|entry| followup_view::card(app, entry, window, cx));
                 main = main.child(match after {
                     // A few sentences leave most of the column empty: the calls before it stand there.
-                    Some((card, true)) => page::beside(below, followup_view::beside_width(window), [card, filled(trend(app, Some(call.started_unix), !header::huge(window), cx)).min_h(px(300.))]),
-                    Some((card, false)) => page::beside(below, followup_view::beside_width(window), [card]),
+                    Some((card, true)) if tall => page::beside(below, followup_view::beside_width(window), [card, filled(trend(app, Some(call.started_unix), !header::huge(window), cx)).min_h(px(300.))]),
+                    Some((card, _)) => page::beside(below, followup_view::beside_width(window), [card]),
                     None => below,
                 });
             }
@@ -188,9 +189,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let history = &app.finding.call_history;
     let more = history.max_offset().y + history.offset().y > px(4.);
     let fade = gpui::linear_gradient(180., gpui::linear_color_stop(theme::panel().opacity(0.), 0.), gpui::linear_color_stop(theme::panel(), 1.));
-    // Without room for a third column the settings stand in place of the list, so that the call stays in sight.
+    // The settings stand in place of the list, under the button that opens them, so that the call stays as it was.
     let (mut setup, mut list) = (setup, list);
-    if width == Width::Middle && !empty && let Some(setup) = setup.take() {
+    if !empty && let Some(setup) = setup.take() {
         list = setup.flex_none();
     }
     let list = div().relative().flex_none().w(px(left)).h_full()
@@ -200,10 +201,6 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let columns = page::columns().child(list);
     let mut body = page::column("calls-main", None);
     if let Some(setup) = setup {
-        if width == Width::Large {
-            return columns.child(body.child(filled(main)).scrolls_with("calls-main", &app.finding.calls))
-                .child(page::column("calls-setup", Some(360.)).child(setup.flex_none()).scrolls("calls-setup"));
-        }
         body = body.child(setup.flex_none());
     }
     columns.child(body.child(filled(main)).scrolls_with("calls-main", &app.finding.calls))
@@ -349,7 +346,7 @@ fn whole_secs<const N: usize>(parts: [f64; N], all: f64) -> [f64; N] {
     whole
 }
 
-/// The whole call as one bar with its times under it. Each second belongs to just one of these four groups, even if
+/// The times of the call so far. The chart over them has no numbers. Each second belongs to just one of these four groups, even if
 /// people speak over each other.
 fn division(call: &Call) -> Div {
     let talk = &call.talk;
@@ -359,21 +356,13 @@ fn division(call: &Call) -> Div {
         ("Them alone", (talk.them_secs - talk.both_secs).max(0.), them()),
         ("Neither", (call.secs - talk.you_secs - talk.them_secs + talk.both_secs).max(0.), theme::dim()),
     ];
-    // What is written as 0:00 is not drawn either.
     let shown = whole_secs(times.map(|(_, secs, _)| secs), call.secs);
-    let whole = shown.iter().sum::<f64>().max(1.);
-    let bar = div().flex().flex_none().h(px(22.)).p(px(3.)).gap(px(2.)).rounded_sm().bg(theme::well()).children(
-        times.iter().zip(shown).filter(|(_, secs)| *secs > 0.).map(|((_, _, colour), secs)| {
-            div().h_full().w(relative((secs / whole) as f32)).bg(*colour)
-        }),
-    );
-    let names = div().flex().flex_none().flex_wrap().gap_x_4().gap_y_1().children(times.into_iter().zip(shown).map(|((label, _, colour), secs)| {
+    div().debug_selector(|| "call-division".into()).flex().flex_none().flex_wrap().gap_x_4().gap_y_1().children(times.into_iter().zip(shown).map(|((label, _, colour), secs)| {
         div().flex().flex_1().items_center().gap_2()
             .child(div().flex_none().size(px(10.)).rounded_full().bg(colour).border_1().border_color(theme::ink()))
             .child(div().whitespace_nowrap().child(label))
             .child(title(duration(secs), 21.))
-    }));
-    div().debug_selector(|| "call-division".into()).flex().flex_col().flex_none().gap_2().child(bar).child(names)
+    }))
 }
 
 /// One side of the call: lamp, name and meter.
@@ -390,7 +379,10 @@ fn side(name: &'static str, talking: bool, colour: Hsla, level: f32) -> Div {
 }
 
 /// The moments marked so far, while notes run.
-fn flags(app: &MicApp, call: &Call) -> Div {
+fn flags(app: &MicApp, call: &Call) -> Option<Div> {
+    if call.mark_secs.is_empty() {
+        return None;
+    }
     let from = call.started_unix;
     let marks = call.mark_secs.iter().enumerate().rev().map(|(i, at)| {
         div()
@@ -412,17 +404,12 @@ fn flags(app: &MicApp, call: &Call) -> Div {
     } else {
         "When the call ends you can play it here and get its text. Each mark is then named by the words just before it."
     };
-    if call.mark_secs.is_empty() {
-        return panel().flex_none().flex_row().items_center().gap_3().child(icon("flag", 18., theme::exciter())).child(
-            note(format!("Press M when something matters. {after}")).max_w_full().flex_1().min_w_0(),
-        );
-    }
-    panel()
+    Some(panel()
         .flex_none()
         .child(div().flex().items_center().justify_between().gap_4()
             .child(title(format!("Marked moments ({})", call.mark_secs.len()), 21.).flex_none())
             .child(note(after).max_w(px(900.)).min_w_0().text_size(px(13.5)).line_height(px(18.))))
-        .child(div().flex().flex_wrap().gap_2().children(marks))
+        .child(div().flex().flex_wrap().gap_2().children(marks)))
 }
 
 /// The notes button, with what it does said before it is pressed.
@@ -460,7 +447,7 @@ fn notes(app: &MicApp, call: &Call, small: bool, cx: &mut Context<MicApp>) -> Di
             },
             div().child(button("notes", Some("file-text"), if call.kept_secs.is_some() { "Take notes again" } else { "Take notes" }, Look::InkChosen, cx, |app, _, _| {
                 app.send(Request::CallNotes(true))
-            }).min_h(px(38.)).px_4()),
+            }).min_h(px(46.)).px_5().text_size(px(18.))),
         )
     };
     div()
@@ -482,8 +469,8 @@ fn keeping(call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div {
     // The next picture takes the light away again. One comes at least once a second in a call.
     let fresh = last.is_some_and(|at| now.saturating_sub(at) < MARK_LIT);
     let marks = match last.map(when::clock) {
-        // The panel under it says what M does, where there is one.
-        None => small.then(|| "Or press the M key".to_owned()),
+        None if small => Some("Or press the M key".to_owned()),
+        None => Some("Or press M when something matters".to_owned()),
         Some(at) if call.marks == 1 => Some(format!("1 mark, at {at}")),
         Some(at) => Some(format!("{} marks, the last at {at}", call.marks)),
     };
@@ -655,7 +642,7 @@ fn share(talk: &Talk) -> Div {
                 .child(part(yours, you()))
                 .child(part(1.0 - yours, them())),
         )
-        .child(title(format!("{:.0}% them", 100.0 - percent), 21.).flex_none())
+        .child(title(format!("Them {:.0}%", 100.0 - percent), 21.).flex_none())
 }
 
 fn options(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
@@ -934,7 +921,7 @@ fn history(app: &MicApp, small: bool, compact: bool, tall: bool, cx: &mut Contex
             day = this;
         }
         let recording = call.recording.as_ref().and_then(|dir| app.recordings.iter().find(|r| &r.dir == dir));
-        let name = recording.map_or_else(|| short_name(&call.app), |r| undated(&r.name, call.started_unix));
+        let name = recording.map_or_else(|| if call.name.is_empty() { short_name(&call.app) } else { &call.name }, |r| undated(&r.name, call.started_unix));
         let words = call.recording.as_ref().filter(|_| tall).and_then(|dir| app.openings.get(dir));
         list = list.child(row(i, call, name, words, open == Some(call.started_unix), if compact { None } else { Some(if tall { 40. } else { 24. }) }, cx));
     }
@@ -1198,11 +1185,33 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
     };
     let end = id.saturating_add(call.secs as u64);
     let recording = entry.and_then(|entry| recorded(call, entry));
-    let name = entry.map_or_else(|| format!("{} call", short_name(&call.app)), |entry| entry.name.clone());
+    let name = entry.map_or_else(
+        || if call.name.is_empty() { format!("{} call", short_name(&call.app)) } else { call.name.clone() },
+        |entry| entry.name.clone(),
+    );
+    let heading = if app.naming_call.as_ref().is_some_and(|(of, _)| *of == id) {
+        div().flex().items_center().gap_2()
+            .child(app.text_field("call-name", InputField::CallName, "Name", px(280.), window, cx))
+            .child(button("call-name-save", Some("check"), "Save", Look::InkChosen, cx, |app, _, cx| app.accept(InputField::CallName, cx)))
+    } else {
+        let now = name.clone();
+        div().flex().items_center().gap_1().min_w_0().child(title(name, 28.).min_w_0().truncate()).child(
+            button("call-name-edit", Some("pencil"), "", Look::Ink, cx, move |app, window, cx| {
+                app.naming_call = Some((id, now.clone()));
+                app.type_over(InputField::CallName, window, cx);
+            })
+            .border_color(gpui::transparent_black())
+            .tooltip(tip("Name this call")),
+        )
+    };
     let read = entry.is_some_and(|entry| app.selected_recording.as_ref() == Some(&entry.dir));
     // Below the height of a large monitor the text needs the room more than the chart, which is then a strip beside the notes.
     let folded = read && !page::tall(window) && width != Width::Small;
     let low = header::low(window) && width != Width::Small;
+    // Without room for the strip, the line under the name says what the notes cover.
+    let said = (folded && width == Width::Middle).then(|| entry.map(|entry| {
+        format!(". Notes: {}", duration(entry.duration_secs))
+    })).flatten();
     let facts = plate(theme::cream())
         .px_5()
         .py_3()
@@ -1215,12 +1224,13 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .child(div().min_w_0().max_w_full().child(title(name, 28.).truncate()).child(div().child(format!(
-                    "{}, {} to {}, {}",
+                .child(div().min_w_0().max_w_full().child(heading).child(div().child(format!(
+                    "{}, {} to {}, {}{}",
                     when::day(id),
                     when::clock(id),
                     when::clock(end),
-                    spoken(call.secs)
+                    spoken(call.secs),
+                    said.clone().unwrap_or_default()
                 ))))
                 .child(actions),
         )
@@ -1243,7 +1253,7 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
         );
     let notes = match entry {
         Some(entry) if app.selected_recording.as_ref() == Some(&entry.dir) => panel()
-            .child(div().flex().items_center().gap_2()
+            .when(said.is_none(), |s| s.child(div().flex().items_center().gap_2()
                 .child(icon("file-text", 17., theme::live()))
                 .child(title(format!("Notes cover {} of {}", duration(entry.duration_secs), duration(call.secs)), 19.))
                 .when(recording.is_some(), |s| s.child(note(format!("From {}", when::clock(entry.created_unix)))))
@@ -1252,7 +1262,7 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
                         div().absolute().top_0().bottom_0().left(relative(from)).w(relative(to - from)).min_w(px(3.))
                             .border_2().border_color(theme::red()).bg(theme::red().opacity(0.17)),
                     ))
-                })))
+                }))))
             .child(recordings_view::listen(app, entry, if header::low(window) { 60. } else { 84. }, cx))
             .child(transcript_view::render(app, entry, window, cx)),
         Some(_) => panel().child(note("Another recording is open.")).child(div().flex().child(button(

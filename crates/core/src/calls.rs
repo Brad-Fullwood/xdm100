@@ -210,6 +210,9 @@ pub struct Call {
 #[serde(default)]
 pub struct PastCall {
     pub app: String,
+    /// Given by the user. Empty until then.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub started_unix: u64,
     pub secs: f64,
     pub talk: Talk,

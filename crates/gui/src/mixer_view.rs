@@ -257,11 +257,11 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let lane = if tall { 96. } else if high >= 900. && !small { 52. } else { 0. };
     // All eight in a row where each is still as wide as it is high.
     let row = if wide >= 1800. { 8 } else { 4 };
-    let pad = if beside { 380. } else if row == 8 { 240. } else { 180. };
+    let pad = if beside { 220. } else if row == 8 { 240. } else { 180. };
     let around = AROUND - if beside { UNDER } else { 0. } + lane + if tall { 90.0 + pad * (8 / row) as f32 } else { 0.0 };
     let shown = (app.state.apps.len(), app.state.listeners.len(), app.mixer.channels.len(), not_on_call_mix(app).is_some());
     let less = app.mixer_fit.less((app.active_mix, shown), window);
-    let fader = if small { 144. } else { (high - around - less).clamp(if low { 92. } else { 148. }, if beside { 400. } else { 360. }) };
+    let fader = if small { 144. } else { (high - around - less).clamp(if low { 92. } else { 148. }, if beside { 600. } else if tall { 520. } else { 360. }) };
     let fit = Fit { fader, form, scale: small || each >= SCALED, master, lane, small, low, beside };
     let programs = programs(app, small || beside, cx);
     if beside {
@@ -692,7 +692,7 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
     let link = if !included && echoes(&source, mix) {
         Some(
             div().id(format!("no-echo-{index}")).debug_selector(move || format!("no-echo-{index}")).w_full().h(px(LINK_LINE - 8.)).flex().items_center().justify_center()
-                .text_size(px(12.5)).text_color(theme::dim()).whitespace_nowrap().child(if tight { "Left out" } else { "Would echo" })
+                .text_size(px(12.5)).text_color(theme::dim()).whitespace_nowrap().child("Would echo")
                 .tooltip(tip("Callers would hear their own voices, so this channel stays out of what they get.")),
         )
     } else if !included {
@@ -813,7 +813,8 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
     let stripe = if mix == Mix::Stream { colour } else { mix_look(mix).1 };
     let faders = faders(Control::Fader(index), value, peaks, stripe, fit.scale, fit, cx).when(!included, |s| s.opacity(0.45));
     let numbers = numbers(Control::Fader(index), value, peaks, cx);
-    let link_row = (mix != Mix::Stream || !included).then(|| div().w_full().h(px(LINK_LINE - 8.)).children(link));
+    // Its place stays in the Stream mix, so that the faders are as long in every mix.
+    let link_row = (mix != Mix::Stream || !included || !(fit.low || fit.small)).then(|| div().w_full().h(px(LINK_LINE - 8.)).children(link));
     let body = div().flex().flex_col().gap_2().px(px(if tight { 8. } else { 12. })).py(px(10.));
     let body = body.items_center()
         .child(caption)
@@ -1164,13 +1165,14 @@ fn heard_by(app: &MicApp, mix: Mix, cx: &mut Context<MicApp>) -> Div {
             div().flex().items_center().gap_2().child(lamp(true, theme::live(), 10.)).child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(name))
         }));
     }
-    let block = block.child(div().font_weight(FontWeight::SEMIBOLD).child("No app"));
-    match (mix, not_on_call_mix(app)) {
-        (Mix::Chat, Some(name)) => block
+    let missed = not_on_call_mix(app);
+    let nobody = || div().font_weight(FontWeight::SEMIBOLD).child("No app");
+    match (mix, missed) {
+        (Mix::Chat, Some(name)) => div().flex().flex_col().items_start().gap_2()
             .child(small(format!("{name} hears your mic alone.")))
             .children(give_call_mix(app, "give-call-mix", |name| format!("Use in {name}"), cx).map(|s| s.px_2().text_size(px(13.)))),
-        (Mix::Chat, None) => block.child(small("In the call's settings, choose \"Mixer: Call microphone\".".into())),
-        _ => block.child(small("In OBS, choose \"Mixer: Stream microphone\".".into())),
+        (Mix::Chat, None) => block.child(nobody()).child(small("In the call's settings, choose \"Mixer: Call microphone\".".into())),
+        _ => block.child(nobody()).child(small("In OBS, choose \"Mixer: Stream microphone\".".into())),
     }
 }
 

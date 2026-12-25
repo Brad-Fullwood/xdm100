@@ -677,9 +677,9 @@ fn keys(armed: bool) -> Div {
         .border_color(theme::line())
         .text_size(px(13.))
         .text_color(theme::dim())
-        .child(key(&["\u{2191}", "\u{2193}"], "choose"))
+        .child(key(&["\u{2191}", "\u{2193}"], "move"))
         // Nothing is chosen in a box that just opened, and there Enter does nothing.
-        .when(armed, |s| s.child(key(&["Enter"], "do it")))
+        .when(armed, |s| s.child(key(&["Enter"], "choose")))
         .child(key(&["Esc"], "close"))
 }
 

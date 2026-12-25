@@ -129,6 +129,8 @@ pub enum Request {
     ClearCalls,
     /// Forget the past call that started then. Its recording stays.
     ForgetCall(u64),
+    /// Give the past call that started then a name, or none.
+    NameCall { started: u64, name: String },
     SetWords(WordsSettings),
     DownloadModel,
     /// Delete the speech model, or stop its download.

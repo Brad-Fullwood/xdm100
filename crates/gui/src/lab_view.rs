@@ -43,18 +43,18 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let width = Width::of(window);
     // What it looks like, the dials, and what was measured. Without room for all three the last two take turns, so that
     // the landscape stays in sight while a dial is turned.
-    let turns = width == Width::Small || !page::tall(window);
+    let turns = !page::tall(window);
     let under = study.map(|study| {
-        let measured = |cx: &mut Context<MicApp>| readings(app, study, if crate::header::huge(window) { 460. } else if turns { 340. } else { 420. }, cx);
+        let measured = |cx: &mut Context<MicApp>| readings(app, study, if crate::header::huge(window) { 460. } else if turns || width == Width::Small { 340. } else { 420. }, cx);
         let stack = page::stack().gap(px(if turns { 12. } else { 16. }));
         if !turns {
             let huge = crate::header::huge(window);
-            return stack.child(sounds(app, false, huge, if huge { 92. } else if width == Width::Large { 84. } else { 64. }, cx)).child(measured(cx));
+            return stack.child(sounds(app, width == Width::Small, huge, if huge { 92. } else if width == Width::Large { 84. } else { 64. }, cx)).child(measured(cx));
         }
         let whose_voice = if study.speaker == Some(Who::Them) { "About their voice" } else { "About your voice" };
-        // Its best known number stands on it, so that nobody has to guess what is behind it.
+        // What was found stands on it, so that nobody has to guess what is behind it.
         let measured_voice = match study.portrait.pitch {
-            Some([_, middle, _]) if width != Width::Small => format!("{whose_voice}: {middle:.0} Hz"),
+            Some([_, middle, _]) if width != Width::Small => format!("{whose_voice}: {}", kind_of_pitch(middle)),
             _ => whose_voice.to_owned(),
         };
         let parts = [(false, "Studio sound".into()), (true, measured_voice.into())];
@@ -221,8 +221,8 @@ fn switches(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> (Div, Di
 
 /// Whose sound the dials stand on, and the way to give it to everyone.
 fn whose(app: &MicApp, dark: bool, cx: &mut Context<MicApp>) -> Div {
-    let words = |words: String| div().text_size(px(14.5)).child(words);
-    let row = div().flex().items_center().gap_3();
+    let words = |words: String| div().min_w_0().text_size(px(14.5)).child(words);
+    let row = div().flex().min_w_0().items_center().gap_3();
     if app.lab.studio == app.studio {
         let text = if app.lab.processed {
             "Everyone hears this sound now."
@@ -795,18 +795,22 @@ fn along(value: f32, low: f32, high: f32) -> f32 {
     ((value - low) / (high - low)).clamp(0.0, 1.0)
 }
 
+fn kind_of_pitch(middle: f32) -> &'static str {
+    match middle {
+        m if m < 100.0 => "deep",
+        m if m < 135.0 => "low",
+        m if m < 180.0 => "in the middle",
+        m if m < 230.0 => "high",
+        _ => "very high",
+    }
+}
+
 fn list(study: &Study) -> Vec<Reading> {
     let (portrait, change) = (&study.portrait, &study.change);
     let early = !portrait.is_enough();
     let mut list = vec![];
     if let Some([low, middle, high]) = portrait.pitch {
-        let kind = match middle {
-            m if m < 100.0 => "deep",
-            m if m < 135.0 => "low",
-            m if m < 180.0 => "in the middle",
-            m if m < 230.0 => "high",
-            _ => "very high",
-        };
+        let kind = kind_of_pitch(middle);
         let at = |hz: f32| along(hz.ln(), 60f32.ln(), 350f32.ln());
         list.push(Reading {
             name: "Pitch",
@@ -1059,7 +1063,7 @@ fn tone(study: &Study, theirs: bool) -> Div {
         let (low, high) = (tone[0].0.ln(), tone[tone.len() - 1].0.ln());
         let at = |freq: f32, db: f32| {
             let x = area.left() + px(NAMES + (freq.ln() - low) / (high - low) * wide);
-            let y = area.top() + (area.size.height - px(FEET)) * (0.5 - db.clamp(-20.0, 20.0) / 42.0);
+            let y = area.top() + (area.size.height - px(FEET)) * (0.5 - db.clamp(-20.0, 20.0) / 46.0);
             point(x, y)
         };
         // Within 3 dB nobody would call it different.

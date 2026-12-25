@@ -109,12 +109,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 // The tools stand under the paper instead of beside a lot of nothing.
                 return div().size_full().flex().justify_center().child(
                     div().flex().flex_col().gap_4().w_full().h_full().max_w(px(1960.))
-                        .child(start)
-                        .child(
-                            div().id("dictate-main").flex().flex_col().min_h_0().flex_1()
-                                .child(page::filled(sheet(app, empty, true, window, cx)))
-                                .scrolls("dictate-main"),
-                        )
+                        .child(start.flex_grow_1().max_h(px(660.)))
+                        .child(paper(sheet(app, empty, true, window, cx)))
                         .child(
                             div().flex().flex_none().gap_4()
                                 .child(shortcut(app, width, cx).flex_1().min_w_0())
@@ -126,13 +122,11 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             let shown = !header::low(window);
             let names = vocabulary(app, shown, window, cx).flex_none();
             let shortcut = shortcut(app, width, cx).flex_none();
-            let paper = div().id("dictate-main").flex().flex_col().flex_1().min_w_0().min_h_0().h_full()
-                .child(page::filled(sheet(app, empty, true, window, cx)))
-                .scrolls("dictate-main");
+            let paper = paper(sheet(app, empty, true, window, cx));
             // Keep Start and Stop in reach while the passage history scrolls.
             let side = if width == Width::Large { 516. } else if header::tight(window) { 390. } else { 424. };
             let main = div().flex().flex_col().gap_4().flex_1().min_w_0().min_h_0()
-                .child(start)
+                .child(start.flex_grow_1().max_h(px(420.)))
                 .child(paper);
             div().size_full().flex().justify_center().child(
                 page::columns()
@@ -149,6 +143,11 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             )
         }
     }
+}
+
+/// It ends where its words end, and scrolls when they need more than the window has. The live picture takes the rest.
+fn paper(sheet: Div) -> Stateful<Div> {
+    div().id("dictate-main").flex().flex_col().flex_initial().min_h_0().child(sheet.flex_none()).scrolls("dictate-main")
 }
 
 fn module(name: &'static str, story: &'static str) -> Div {
@@ -363,19 +362,20 @@ fn dictate(app: &MicApp, width: Width, tall: bool, cx: &mut Context<MicApp>) -> 
         .child(note(story));
     let top = div().flex().flex_wrap().items_center().gap_x(px(20.)).gap_y(px(12.)).child(start);
     // A wide window has the room for the voice in the same line.
-    let line = if width == Width::Large {
-        div().child(top.flex_nowrap().child(state.gap_2().flex_none().w(px(490.)).child(goes)).child(live(app, on, if tall { 116. } else { 92. }).flex_1().min_w_0()))
+    let line = if width == Width::Large && !tall {
+        let state = state.gap_2().flex_none().w(px(490.)).child(goes);
+        div().flex().flex_col().child(top.flex_nowrap().flex_grow_1().child(state).child(live(app, on, 92.).flex_1().min_w_0().self_stretch()))
     } else {
         div()
             .flex()
             .flex_col()
             .gap_3()
             .child(top.child(state.flex_1().min_w(px(240.))).child(goes))
-            .child(live(app, on, if small { 56. } else if tall { 110. } else { 84. }))
+            .child(live(app, on, if small { 56. } else if tall { 110. } else { 84. }).flex_grow_1())
     };
     panel()
         .gap_4()
-        .child(line)
+        .child(line.flex_none().flex_grow_1())
         .map(|s| {
             if app.muted() {
                 s.child(muted_warning("You are muted, so nothing you say is heard.", cx))
@@ -413,8 +413,8 @@ fn live(app: &MicApp, on: bool, height: f32) -> Div {
                 .child(div().text_size(px(13.)).text_color(theme::dim()).child("Last 8 seconds")),
         )
         .child(
-            div().relative().flex_none().debug_selector(|| "dictate-meter".into())
-                .h(px(height))
+            div().relative().flex_none().flex_grow_1().debug_selector(|| "dictate-meter".into())
+                .min_h(px(height))
                 .rounded_md()
                 .overflow_hidden()
                 .bg(if on { theme::mix(theme::well(), colour, 0.16) } else { theme::well() })
@@ -460,15 +460,13 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
     if empty {
         let types = types(app);
         let compact = header::low(window) || !roomy;
-        let scale = if compact { 0.75 } else if page::grand(window) { 1.3 } else if tall { 1.2 } else { 1.0 };
+        let scale = if compact { 0.75 } else { 1.0 };
         return sheet
             .child(line())
-            .when(tall, |s| s.gap(px(30.)))
-            .child(steps(types, header::low(window), if header::tight(window) { 0.75 } else if Width::of(window) == Width::Middle { if tall { 1.15 } else { 0.9 } } else { scale }))
+            .child(steps(types, header::low(window), if header::tight(window) { 0.75 } else if Width::of(window) == Width::Middle { 0.9 } else { scale }))
             .child(line())
             .child(example(!compact, scale))
-            .child(div().text_size(px(14.)).text_color(soft()).child("Punctuation and capitals are automatic in 25 languages."))
-            .when(roomy, |s| s.child(ruled("What you say appears here, the newest first.")));
+            .child(div().text_size(px(14.)).text_color(soft()).child("Punctuation and capitals are automatic in 25 languages. What you say takes the place of this page, the newest first."));
     }
     let find = if on {
         blocked("find-passage", "Find a passage", "Stop first to search passages.")
@@ -541,22 +539,6 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
     sheet.child(list).when(!found, |s| {
         s.child(div().debug_selector(|| "no-passage".into()).text_color(soft()).child("No passage contains those words."))
     })
-    .when(roomy, |s| s.child(ruled("")))
-}
-
-/// The rest of the paper, with lines for what is still to be said. It takes no room that the words need.
-fn ruled(hint: &'static str) -> Div {
-    const APART: f32 = 44.;
-    let lines = gpui::canvas(|_, _, _| (), |area, (), window, _| {
-        let mut y = area.top() + px(APART);
-        while y < area.bottom() {
-            window.paint_quad(gpui::fill(gpui::Bounds::new(gpui::point(area.left(), y), gpui::size(area.size.width, px(1.))), theme::ink().opacity(0.13)));
-            y += px(APART);
-        }
-    });
-    div().relative().flex_1().min_h_0().overflow_hidden()
-        .child(lines.absolute().inset_0())
-        .child(div().absolute().left_0().top(px(APART - 28.)).text_size(px(16.)).text_color(soft()).child(hint))
 }
 
 /// The words of a passage that are being put right.
@@ -698,11 +680,11 @@ fn passage(app: &MicApp, i: Option<usize>, said: &Passage, size: f32, roomy: boo
         None => {
             let highlight = HighlightStyle { background_color: Some(theme::paint(7).opacity(0.32)), ..Default::default() };
             let marked = StyledText::new(text).with_highlights(marks.iter().cloned().map(|r| (r, highlight)));
-            // Up to the buttons, and never wider than a line that is easy to read.
-            body.child(div().max_w(px(1240.)).child(marked))
+            body.child(marked)
         }
     };
-    let body = body.when(live, |s| s.child(hearing_you(app, size)));
+    // Never wider than a line that is easy to read, with the buttons at its end.
+    let body = body.max_w(px(1240.)).when(live, |s| s.child(hearing_you(app, size)));
     div()
         .debug_selector(move || row)
         .flex()

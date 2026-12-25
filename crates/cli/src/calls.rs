@@ -56,6 +56,8 @@ pub struct Muted {
 pub enum Do {
     Settings(CallSettings),
     Muted(Muted),
+    /// The XDM-100 is connected, or its connection was lost.
+    Mic(bool),
     Notes(bool),
     /// Stop the notes and keep them.
     KeepNotes,
@@ -64,6 +66,8 @@ pub enum Do {
     Clear,
     /// The past call that started then.
     Forget(u64),
+    /// Name the past call that started then.
+    Name(u64, String),
     Programs(Programs),
     /// Music players waiting for the end.
     Paused(Vec<String>),
@@ -136,6 +140,10 @@ struct Live {
     recorder: Option<Recorder>,
     nudged: bool,
     other: OtherMic,
+    /// The call has heard the XDM-100, and was not seen on another microphone since.
+    on_ours: bool,
+    /// The user was told that the XDM-100 is gone.
+    told_gone: bool,
     now: [Slot; 2],
     /// Taken up after a restart, and its program not seen since.
     restarted: bool,
@@ -161,6 +169,8 @@ impl Live {
             recorder: None,
             nudged: false,
             other: OtherMic::default(),
+            on_ours: false,
+            told_gone: false,
             now: [SILENCE; 2],
             restarted: false,
         }
@@ -385,6 +395,7 @@ impl Calls {
                 self.look();
             }
             Do::Muted(muted) => self.muted = muted,
+            Do::Mic(there) => self.tell_of_connection(there),
             Do::Paused(players) => {
                 if let Some(live) = self.live.as_mut().filter(|l| l.is_call) {
                     live.saved.paused = players;
@@ -420,7 +431,13 @@ impl Calls {
                 self.tell_past();
             }
             Do::Forget(started) => {
-                if let Err(e) = forget(started) {
+                if let Err(e) = change(|text| without(text, started)) {
+                    self.tell(News::Error(format!("{e:#}")));
+                }
+                self.tell_past();
+            }
+            Do::Name(started, name) => {
+                if let Err(e) = change(|text| named(text, started, name.trim())) {
                     self.tell(News::Error(format!("{e:#}")));
                 }
                 self.tell_past();
@@ -441,6 +458,7 @@ impl Calls {
                     ..Default::default()
                 };
                 let mut live = Live::new(saved);
+                live.on_ours = found.xdm100;
                 live.found = Some(found);
                 live.listen();
                 self.live = Some(live);
@@ -452,6 +470,9 @@ impl Calls {
             live.restarted = false;
         } else {
             live.lost.get_or_insert(Instant::now());
+        }
+        if let Some(found) = &found {
+            live.on_ours = found.xdm100 || (live.on_ours && found.other_mic.is_none());
         }
         live.found = found;
         live.listen();
@@ -535,6 +556,7 @@ impl Calls {
         if secs >= SHORTEST {
             let past = PastCall {
                 app: title(&live.saved.app),
+                name: String::new(),
                 started_unix: live.saved.started_unix,
                 secs,
                 talk: live.saved.log.talk(),
@@ -620,6 +642,19 @@ impl Calls {
                 text: "A pause or a question gives the others a turn.".into(),
             });
         }
+    }
+
+    /// A call goes quiet without a word when the cable comes loose, and the window of this app may be closed.
+    fn tell_of_connection(&mut self, there: bool) {
+        let Some(live) = self.live.as_mut().filter(|l| l.is_call && l.on_ours && l.told_gone == there) else { return };
+        live.told_gone = !there;
+        let app = title(&live.saved.app);
+        let (title, text) = if there {
+            ("The XDM-100 is back".into(), format!("Say something in {app} to check that they hear you."))
+        } else {
+            ("The XDM-100 lost its connection".into(), format!("{app} may hear nothing, or another microphone. Check the USB cable."))
+        };
+        let _ = self.desktop.send(Ask::Notify { title, text });
     }
 
     /// Once in each call.
@@ -711,12 +746,23 @@ fn without(text: &str, started: u64) -> String {
     text.lines().filter(stays).flat_map(|line| [line, "\n"]).collect()
 }
 
-fn forget(started: u64) -> Result<()> {
+/// The same calls, with this name for the one that started then.
+fn named(text: &str, started: u64, name: &str) -> String {
+    let line = |line: &str| match serde_json::from_str::<PastCall>(line) {
+        Ok(call) if call.started_unix == started => {
+            serde_json::to_string(&PastCall { name: name.to_owned(), ..call }).unwrap_or_else(|_| line.to_owned())
+        }
+        _ => line.to_owned(),
+    };
+    text.lines().flat_map(|old| [line(old), "\n".to_owned()]).collect()
+}
+
+fn change(edit: impl FnOnce(&str) -> String) -> Result<()> {
     let path = file("calls.jsonl")?;
     let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     // Written beside it first, so that a crash leaves one of the two whole.
     let part = path.with_extension("part");
-    fs::write(&part, without(&text, started)).with_context(|| format!("write {}", part.display()))?;
+    fs::write(&part, edit(&text)).with_context(|| format!("write {}", part.display()))?;
     fs::rename(&part, &path).with_context(|| format!("write {}", path.display()))
 }
 
@@ -763,7 +809,7 @@ mod tests {
     fn a_call_after_a_line_that_was_cut_off_is_kept() {
         let path = std::env::temp_dir().join(format!("xdm100-calls-cut-{}.jsonl", std::process::id()));
         fs::write(&path, "{\"app\":\"Teams\",\"started_un").unwrap();
-        let call = PastCall { app: "Zoom".into(), started_unix: 7, secs: 60.0, talk: Talk::default(), recording: None };
+        let call = PastCall { app: "Zoom".into(), started_unix: 7, secs: 60.0, ..PastCall::default() };
         remember_in(&path, &call).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         fs::remove_file(&path).unwrap();
@@ -798,6 +844,24 @@ mod tests {
     }
 
     #[test]
+    fn a_call_is_told_once_that_the_mic_is_gone_and_once_that_it_is_back() {
+        let ((news, _told), (desktop, asked)) = (channel(), channel());
+        let mut calls = Calls::new(CallSettings::default(), news, desktop);
+        let titles = |calls: &mut Calls, there: &[bool]| {
+            there.iter().for_each(|there| calls.handle(Do::Mic(*there)));
+            let titles = asked.try_iter().map(|ask| if let Ask::Notify { title, .. } = ask { title } else { String::new() });
+            titles.collect::<Vec<_>>()
+        };
+        assert!(titles(&mut calls, &[true, false, true]).is_empty(), "no call, so nobody misses it");
+        let mut live = Live::new(Saved { app: "teams".into(), ..Saved::default() });
+        live.is_call = true;
+        calls.live = Some(live);
+        assert!(titles(&mut calls, &[false, true]).is_empty(), "the call is on another mic");
+        calls.live.as_mut().unwrap().on_ours = true;
+        assert_eq!(titles(&mut calls, &[true, false, false, true, true]), ["The XDM-100 lost its connection", "The XDM-100 is back"]);
+    }
+
+    #[test]
     fn kept_notes_are_not_recorded_on_after_a_restart() {
         let saved = Saved { kept: Some(("/notes".into(), 60.0)), ..Saved::default() };
         let text = serde_json::to_string(&saved).unwrap();
@@ -823,5 +887,16 @@ mod tests {
         let text = format!("{}\nfrom a newer version\n{}\n", line(5), line(9));
         assert_eq!(without(&text, 5), format!("from a newer version\n{}\n", line(9)));
         assert_eq!(without(&text, 7), text);
+    }
+
+    #[test]
+    fn one_call_gets_a_name_and_the_rest_stays_as_it_was() {
+        let line = |started_unix, name: &str| {
+            serde_json::to_string(&PastCall { started_unix, name: name.into(), ..PastCall::default() }).unwrap()
+        };
+        let text = format!("{}\nfrom a newer version\n{}\n", line(5, ""), line(9, ""));
+        assert_eq!(named(&text, 5, "Go live"), format!("{}\nfrom a newer version\n{}\n", line(5, "Go live"), line(9, "")));
+        assert_eq!(named(&named(&text, 5, "Go live"), 5, ""), text);
+        assert_eq!(named(&text, 7, "Nobody"), text);
     }
 }

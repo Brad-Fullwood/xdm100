@@ -462,7 +462,7 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
     findings.push(finding(
         grade,
         "Noise",
-        format!("{how}: your voice is {over:.0} dB louder than the room."),
+        format!("{how}: your voice is {over:.0} dB above it."),
         format!("Noise removal is on at {:.0}%, for fans and also for keys.", clean_for(over)),
     ));
 

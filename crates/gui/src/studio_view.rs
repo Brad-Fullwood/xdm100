@@ -151,7 +151,7 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
     let row = || div().flex().flex_none().items_center().gap_5();
     let page = div().flex().flex_col().gap(px(if small { 6. } else { 12. }));
     let screen = screen(app, on, small, !wide, cx);
-    let names = points(app, here, !wide && !small, cx);
+    let names = points(app, here, cx);
     if !wide {
         // Without the width for one row the names have one of their own.
         let names = row().child(names.flex_none()).when(!crate::header::tight(window), |s| s.child(about(words).flex_1().min_w_0()));
@@ -162,7 +162,7 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
         let screen = if small { screen.flex_none().h(px(140.)) } else { screen.flex_1().min_h(px(crate::editors::lowest(window))) };
         return page.child(screen).child(names).child(turns).children(starts.map(|s| s.flex_none()));
     }
-    let chosen = div().flex_none().w(px(480.)).child(names).child(about(words).mt(px(4.)));
+    let chosen = div().flex_none().w(px(570.)).child(names).child(about(words).mt(px(4.)));
     let row = row().child(chosen).child(dials).child(tools);
     let page = page.child(screen.flex_1().min_h(px(crate::editors::lowest(window))));
     if crate::header::huge(window) {
@@ -175,8 +175,8 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
 /// Change which modules run. When studio sound as a whole was off, only the changed one comes on, so
 /// what is heard is what was asked for.
 /// The five points by name, in their colours in the picture, and the switch of the chosen one, whose dials follow.
-/// `gains`: with what each of them does, where the picture has no room to say it.
-fn points(app: &MicApp, here: Stateful<Div>, gains: bool, cx: &mut Context<MicApp>) -> Div {
+/// Each says what it does.
+fn points(app: &MicApp, here: Stateful<Div>, cx: &mut Context<MicApp>) -> Div {
     let all = BANDS.iter().enumerate().map(|(i, (name, words))| {
         let on = i == app.band;
         let id = format!("pick-band-{i}");
@@ -203,7 +203,7 @@ fn points(app: &MicApp, here: Stateful<Div>, gains: bool, cx: &mut Context<MicAp
             .py(px(1.))
             .child(title(
                 match &app.studio.eq.bands[i] {
-                    band if gains && band.on && band.gain.abs() >= 0.5 => format!("{name} {:+.0}", band.gain),
+                    band if band.on && band.gain.abs() >= 0.5 => format!("{name} {:+.0}", band.gain),
                     _ => (*name).to_owned(),
                 },
                 17.,

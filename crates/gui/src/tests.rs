@@ -1322,6 +1322,7 @@ fn past_calls_open_and_are_forgotten_after_a_yes(cx: &mut TestAppContext) {
         secs: 100.0,
         talk: talk(),
         recording: recording.map(Into::into),
+        ..PastCall::default()
     };
     let folder = std::env::temp_dir();
     let kept = past(5, folder.to_str());
@@ -1716,7 +1717,7 @@ fn last_taste(sent: &Sent) -> Option<Taste> {
 fn the_voice_page_draws_a_recording_at_every_size(cx: &mut TestAppContext) {
     let (_, _, cx) = voice_page(cx);
     // With the height for both, the dials and what was measured need no tabs.
-    for (width, height, tabs) in [(1280., 3600., false), (1160., 3600., false), (1280., 900., true), (760., 3600., true)] {
+    for (width, height, tabs) in [(1280., 3600., false), (1160., 3600., false), (1280., 900., true), (760., 3600., false)] {
         cx.simulate_resize(size(px(width), px(height)));
         cx.run_until_parked();
         assert_eq!(on_screen(cx, "lab-part-1"), tabs, "{width} x {height}");
@@ -1897,6 +1898,22 @@ fn dictation_toolbar_stays_put_while_listening_and_shows_elapsed_time(cx: &mut T
 }
 
 #[gpui::test]
+fn settings_tells_when_the_mic_keeps_losing_its_connection(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, Firmware::CURRENT, Page::Firmware);
+    let lost = |when: &str| (when.to_owned(), "Lost the mic: write to the mic: Broken pipe (os error 32)".to_owned());
+    let mut log = |lines: Vec<(String, String)>| {
+        app.update(cx, |app, cx| {
+            app.facts.lately = lines;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        on_screen(cx, "mic-came-off")
+    };
+    assert!(!log(vec![lost("Dec 25 07:23:15")]), "once can be a hand that unplugged it");
+    assert!(log(vec![lost("Dec 25 07:23:15"), lost("Dec 24 22:32:21")]));
+}
+
+#[gpui::test]
 fn settings_log_filters_to_problems_only(cx: &mut TestAppContext) {
     let (app, _, cx) = open(cx, Firmware::CURRENT, Page::Firmware);
     cx.simulate_resize(size(px(1896.), px(1000.)));
@@ -1909,9 +1926,13 @@ fn settings_log_filters_to_problems_only(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(on_screen(cx, "log-problems"));
-    // A page of routine lines tells nobody anything, so the problems are what it opens with.
-        assert!(!on_screen(cx, "log-line-0") && on_screen(cx, "log-line-1"));
-    click(cx, "log-problems");
     assert!(on_screen(cx, "log-line-0") && on_screen(cx, "log-line-1"));
-    app.read_with(cx, |app, _| assert_eq!(app.log_problems, Some(false)));
+    click(cx, "log-problems");
+    assert!(!on_screen(cx, "log-line-0") && on_screen(cx, "log-line-1"));
+    // A small window has it behind a button, with the same filter.
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    cx.run_until_parked();
+    assert!(!on_screen(cx, "log-line-1"));
+    click(cx, "show-log");
+    assert!(on_screen(cx, "log-line-1"));
 }

@@ -386,9 +386,10 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
         // What helps to decide stands apart from the decision.
         .child(div().flex_1())
         .when(app.state.check.is_none(), |s| {
-            s.child(button("tune-hear", Some("play"), "Hear yourself back", Look::Ink, cx, |app, _, _| {
+            s.child(button("tune-hear", Some("play"), "Hear yourself", Look::Ink, cx, |app, _, _| {
                 app.send(Request::MicCheck(true))
-            }))
+            })
+            .tooltip(tip("Say something, and it plays back to you alone what the lit sound made of it.")))
         })
         .when(app.before_tune.is_some(), |s| {
             // The one that is lit goes out, so it says to whom.
@@ -486,7 +487,7 @@ fn keep(app: &MicApp, wide: bool, cx: &mut Context<MicApp>) -> Vec<gpui::Statefu
 
 /// One finding as a line. What was done about it is said where someone has to do something, and otherwise in its tip.
 fn line(app: &MicApp, found: &Finding, small: bool) -> Div {
-    let (colour, grade) = judged(found);
+    let (colour, grade) = judged(found, app.kept.is_some());
     let id = format!("found-{}", found.what.to_lowercase().replace(' ', "-"));
     let selector = id.clone();
     div()
@@ -498,26 +499,27 @@ fn line(app: &MicApp, found: &Finding, small: bool) -> Div {
                 .id(SharedString::from(id))
                 .debug_selector(move || selector)
                 .flex()
-                .items_center()
+                .items_start()
                 .gap_2()
-                .h(px(25.))
+                .py(px(1.))
                 .tooltip(tip(format!("{} {}", found.heard, found.advice)))
-                .child(lamp(true, colour, 11.))
-                .child(title(SharedString::from(found.what.clone()), 17.).flex_none().w(px(if small { 66. } else { 78. })))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).child(found.heard.clone()))
-                .child(div().flex_none().text_size(px(13.5)).text_color(colour).child(grade)),
+                .child(div().flex_none().pt(px(5.)).child(lamp(true, colour, 11.)))
+                .child(title(SharedString::from(found.what.clone()), 17.).line_height(px(21.)).flex_none().w(px(if small { 66. } else { 78. })))
+                .child(div().flex_1().min_w_0().text_size(px(14.)).line_height(px(21.)).child(found.heard.clone()))
+                .child(div().flex_none().text_size(px(13.5)).line_height(px(21.)).text_color(colour).child(grade)),
         )
         .when(found.grade == Grade::Poor || colour == theme::amber(), |s| {
             s.child(div().pl(px(if small { 85. } else { 97. })).pb_1().text_size(px(14.)).line_height(px(18.)).text_color(theme::dim()).child(found.advice.clone()))
         })
-        .when(found.what == "Tone" && app.in_use().studio.eq.on, |s| s.child(old_and_new(app, 44.)))
+        .when(found.what == "Tone" && app.in_use().studio.eq.on, |s| s.child(old_and_new(app, 32.)))
 }
 
-fn judged(found: &Finding) -> (Hsla, &'static str) {
+/// `waits`: the old sound is still on, so nothing is fixed yet.
+fn judged(found: &Finding, waits: bool) -> (Hsla, &'static str) {
     match found.grade {
         Grade::Good => (theme::live(), "Good"),
         // What the new sound takes care of asks nothing of anyone.
-        Grade::Fair if matches!(found.what.as_str(), "Noise" | "Tone" | "S sounds") => (theme::live(), "Fixed"),
+        Grade::Fair if matches!(found.what.as_str(), "Noise" | "Tone" | "S sounds") => (theme::live(), if waits { "Will fix" } else { "Fixed" }),
         // The computer makes up what little is missing, and the lamp beside the gain is green for it too.
         Grade::Fair if found.what == "Level" && found.heard.starts_with("Loud enough") => (theme::live(), "Good"),
         Grade::Fair => (theme::amber(), "Could be better"),
@@ -544,7 +546,7 @@ fn old_and_new(app: &MicApp, high: f32) -> Div {
 }
 
 fn card(app: &MicApp, found: &Finding) -> Div {
-    let (colour, grade) = judged(found);
+    let (colour, grade) = judged(found, app.kept.is_some());
     div()
         .flex_1()
         .min_w_0()

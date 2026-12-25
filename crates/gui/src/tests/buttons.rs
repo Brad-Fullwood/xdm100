@@ -152,6 +152,7 @@ fn the_library_is_narrowed_by_kind_and_by_name(cx: &mut TestAppContext) {
         secs: 60.0,
         talk: talk(),
         recording: Some("/recordings/Meeting".into()),
+        ..PastCall::default()
     };
     tell(&app, cx, Event::PastCalls(vec![call]));
     // The rows of the list, whatever else is on the page.
@@ -429,4 +430,22 @@ fn a_take_ends_with_its_own_button_and_plays_by_its_own(cx: &mut TestAppContext)
     click(cx, "compare-through-1");
     let second = last_comparing(&sent);
     assert!(first != second, "{first:?}");
+}
+
+#[gpui::test]
+fn any_past_call_can_be_named(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    let past = PastCall { app: "Teams".into(), started_unix: 5, secs: 600.0, talk: talk(), ..PastCall::default() };
+    tell(&app, cx, Event::PastCalls(vec![past]));
+    requests(&sent);
+    click(cx, "call-name-edit");
+    cx.simulate_input("Go live");
+    click(cx, "call-name-save");
+    assert_eq!(requests(&sent), [Request::NameCall { started: 5, name: "Go live".into() }]);
+    // Escape leaves the name as it was.
+    click(cx, "call-name-edit");
+    cx.simulate_input("No");
+    cx.simulate_keystrokes("escape");
+    assert!(on_screen(cx, "call-name-edit"));
+    assert_eq!(requests(&sent), []);
 }

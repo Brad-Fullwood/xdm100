@@ -197,10 +197,10 @@ fn level_story(app: &MicApp) -> Div {
                     .inset_0(),
             )
         })
-        .child(words("Loud words belong in the green".into()).text_color(theme::text()).left(px(8.)).top(px(3.)))
+        .child(words("Loud words belong in the green".into()).text_color(theme::text()).left(px(58.)).top(px(3.)))
         .children(crate::header::GOOD.map(|db| {
-            // Inside the green at its two ends, clear of the words over it.
-            let at = words(format!("{db:.0} dB")).text_color(theme::text()).px(px(4.)).rounded_sm().bg(theme::well().opacity(0.8)).right(px(6.)).top(relative(1.0 - history::level_height(db)));
+            // Inside the green at its two ends, over the oldest voice and not the newest.
+            let at = words(format!("{db:.0} dB")).text_color(theme::text()).px(px(4.)).rounded_sm().bg(theme::well().opacity(0.8)).left(px(6.)).top(relative(1.0 - history::level_height(db)));
             if db == crate::header::GOOD[0] { at.mt(px(-15.)) } else { at.mt(px(2.)) }
         }))
 }
@@ -365,6 +365,7 @@ pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context
         .when(compact, |s| s.py_2().gap_2())
         .child(head)
         .when(!small && !huge, |s| s.child(crate::editors::choose(scenes(app), if compact { Starts::Bare } else { Starts::Dark }, cx).flex_none()))
+        .when(huge, |s| s.child(scene_cards(app, cx)))
         .map(|s| {
             let grid = div().grid().gap(gap).grid_cols(match (lines, wide) {
                 _ if compact => 2,
@@ -381,7 +382,6 @@ pub fn pedals(app: &MicApp, small: bool, window: &gpui::Window, cx: &mut Context
                 s.child(grid.map(|s| if lines && !pictures { s.flex_none() } else { s.flex_1().min_h_0() }).children(boxes))
             }
         })
-        .when(huge, |s| s.child(scene_cards(app, cx)))
 }
 
 /// Several effects at once, to start from.

@@ -57,7 +57,7 @@ fn the_settings_keep_their_controls_at_every_size(cx: &mut TestAppContext) {
         cx.run_until_parked();
         let folded = on_screen(cx, "show-keys");
         assert_eq!(on_screen(cx, "copy-mute"), !folded, "the commands at {width}");
-        for id in ["save-log", "studio", "source", if folded { "show-keys" } else { "copy-mute" }] {
+        for id in [if width < 1300. { "show-log" } else { "save-log" }, "studio", "source", if folded { "show-keys" } else { "copy-mute" }] {
             let at = centre(cx, id);
             assert!(at.x < px(width) && at.x > px(0.), "{id} is off the edge at {width}");
         }

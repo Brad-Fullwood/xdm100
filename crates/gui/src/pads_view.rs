@@ -160,8 +160,10 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let big = page::grand(window);
     let room = f32::from(window.viewport_size().height) - AROUND - less;
     // A sound is easy to cut in a picture of this height, matching the controls beside it. The pads get the rest, in two rows.
-    let picture = if small { if tall { 140. } else { 110. } } else { (room * if big { 0.25 } else { 0.3 }).clamp(if low { 70. } else { 84. }, if big { 400. } else if tall { 260. } else { 215. }) };
-    let high = if small { if tall { 140. } else { 96. } } else { ((room - picture) / 2.0).clamp(if low { 72. } else { 76. }, if big { 400. } else if tall { 230. } else { HIGHEST }) };
+    let picture = if small { if tall { 140. } else { 110. } } else { (room * 0.3).clamp(if low { 70. } else { 84. }, if tall { 260. } else { 215. }) };
+    let high = if small { if tall { 140. } else { 96. } } else { ((room - picture) / 2.0).clamp(if low { 72. } else { 76. }, if big { 300. } else if tall { 230. } else { HIGHEST }) };
+    // A pad needs only so much, so on a large monitor the sound that is cut gets the rest.
+    let picture = if big { (room - 2.0 * high).clamp(picture, 620.) } else { picture };
     // There is room for the ready pads on the page. A lower window has them in a menu.
     let cards = width == Width::Large || tall;
     let mut top = vec![head(app, width, low.then(|| banks(app, false, true, cx)), cards, cx)];
@@ -204,18 +206,21 @@ fn used(app: &MicApp, bank: u8) -> bool {
     app.pads.keys().any(|id| id / PADS_PER_BANK == bank)
 }
 
-/// The other banks in use, beside the open one where the window is large.
-fn others(app: &MicApp, cx: &mut Context<MicApp>) -> Vec<Div> {
-    (0..BANKS).filter(|&bank| bank != app.bank && used(app, bank)).map(|bank| {
+/// The other banks in use, beside the open one where the window is large: their pads, and the next free one.
+fn others(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
+    let banks: Vec<Div> = (0..BANKS).filter(|&bank| bank != app.bank && used(app, bank)).map(|bank| {
         let start = bank * PADS_PER_BANK;
-        let row = div().grid().grid_cols(4).gap(px(8.)).children((start..start + PADS_PER_BANK).map(|id| pad(app, id, 128., None, false, cx)));
+        let mut free = 0;
+        let shown = (start..start + PADS_PER_BANK).filter(|id| app.pads.contains_key(id) || { free += 1; free == 1 });
+        let row = div().grid().grid_cols(4).gap(px(8.)).children(shown.map(|id| pad(app, id, 128., None, false, cx)));
         let open = button(format!("open-bank-{bank}"), None, "Open bank", Look::Quiet, cx, move |app, _, cx| {
             open_bank(app, bank, cx)
         });
-        panel().flex_none()
+        div().flex().flex_col().gap_3()
             .child(div().flex().items_center().justify_between().child(title(format!("Bank {}", letter(bank)), 20.)).child(open))
             .child(row)
-    }).collect()
+    }).collect();
+    (!banks.is_empty()).then(|| panel().flex_none().gap_5().children(banks))
 }
 
 /// How the ready pads stand in their card.
@@ -719,7 +724,7 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, cx: &mut C
                 .gap_2()
                 .children(corner)
                 // An effect has its picture large in the middle, and once is enough.
-                .when(broken || low || slot.is_none() || sample.is_some() || picture.is_none(), |s| s.child(icon(
+                .when(broken || slot.is_none() || sample.is_some() || picture.is_none(), |s| s.child(icon(
                     if broken { "triangle-alert" } else { slot.map_or("plus", |p| action_glyph(&p.action)) },
                     20.,
                     if broken { theme::amber() } else if slot.is_none() { text } else { accent },
@@ -760,7 +765,7 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, cx: &mut C
                 .child(if on && !low {
                     title(story, 22.).truncate()
                 } else {
-                    div().text_size(px(13.5)).truncate().when(broken, |s| s.text_color(theme::amber())).child(story)
+                    div().text_size(px(13.5)).map(|s| if edits { s.truncate() } else { s.line_clamp(2) }).when(broken, |s| s.text_color(theme::amber())).child(story)
                 }),
         )
         .when(on && sample.is_some(), |s| {
@@ -1311,19 +1316,21 @@ fn sound(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, width: Width, c
                 app.edit_sample(cx, |s| s.resume = !s.resume)
             }))
         });
+    // As high as the picture beside them, on a monitor that makes it a high one.
+    let size = if high > 300. { 88. } else { 60. };
     let dials = div()
         .flex()
         .gap_3()
-        .child(dial(Control::PadGain, Some(sample.gain), 60., skin, cx))
-        .child(dial(Control::PadFadeIn, Some(sample.fade_in), 60., skin, cx))
-        .child(dial(Control::PadFadeOut, Some(sample.fade_out), 60., skin, cx));
+        .child(dial(Control::PadGain, Some(sample.gain), size, skin, cx))
+        .child(dial(Control::PadFadeIn, Some(sample.fade_in), size, skin, cx))
+        .child(dial(Control::PadFadeOut, Some(sample.fade_out), size, skin, cx));
     // A large window has the width for them beside the picture.
     if width == Width::Large {
-        let beside = div().flex().flex_col().flex_none().w(px(340.)).gap(px(22.)).child(press).child(dials).child(switches);
+        let beside = div().flex().flex_col().flex_none().w(px(340.)).gap(px(if high > 300. { 44. } else { 22. })).child(press).child(dials).child(switches);
         return div().flex().gap(px(28.)).child(picture.flex_1().min_w_0()).child(beside);
     }
     let below = div().flex().flex_wrap().items_center().justify_between().gap_x(px(36.)).gap_y(px(12.));
-    div().flex().flex_col().gap(px(if small { 16. } else { 12. })).child(picture).child(below.child(press).child(dials).child(switches))
+    div().flex().flex_col().gap(px(if small { 16. } else { 12. })).child(picture).child(below.child(div().flex().flex_wrap().items_end().gap_x(px(28.)).gap_y(px(12.)).child(press).child(switches)).child(dials))
 }
 
 fn latch_choice(latch: bool, colour: Hsla, cx: &mut Context<MicApp>) -> Div {

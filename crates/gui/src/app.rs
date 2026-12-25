@@ -164,6 +164,8 @@ pub enum InputField {
     PresetName,
     /// Another name for a saved sound.
     SoundName,
+    /// The name of a past call.
+    CallName,
     PadName,
     MarkerLabel,
     RecordingName,
@@ -352,7 +354,8 @@ pub struct MicApp {
     pub(crate) update_tool: bool,
     pub(crate) facts: firmware_view::Facts,
     /// Only show problems in the recent log on Settings.
-    pub(crate) log_problems: Option<bool>,
+    pub(crate) log_problems: bool,
+    pub(crate) show_log: bool,
     /// Where the log was saved, or why not.
     pub(crate) log_saved: Option<Result<String, String>>,
     /// When the newest version was last looked up, in seconds since 1970.
@@ -381,6 +384,8 @@ pub struct MicApp {
     pub(crate) naming: Option<String>,
     /// A sound that gets another name, and what is typed so far.
     pub(crate) renaming_sound: Option<(String, String)>,
+    /// When the past call being named started, and the name so far.
+    pub(crate) naming_call: Option<(u64, String)>,
     pub(crate) comparing: Option<Comparison>,
     /// Seconds into the take that are heard now.
     pub(crate) compare_played: Option<f32>,
@@ -522,7 +527,8 @@ impl MicApp {
             list_open: false,
             update_tool: false,
             facts: Default::default(),
-            log_problems: None,
+            log_problems: false,
+            show_log: false,
             log_saved: None,
             checked: None,
             copied: None,
@@ -543,6 +549,7 @@ impl MicApp {
             presets,
             naming: None,
             renaming_sound: None,
+            naming_call: None,
             before_tune: None,
             solo: false,
             solo_waits: false,
@@ -1535,6 +1542,7 @@ impl MicApp {
         match field {
             InputField::PresetName => self.naming.clone().unwrap_or_default(),
             InputField::SoundName => self.renaming_sound.as_ref().map(|(_, to)| to.clone()).unwrap_or_default(),
+            InputField::CallName => self.naming_call.as_ref().map(|(_, to)| to.clone()).unwrap_or_default(),
             InputField::PadName => self
                 .pads
                 .get(&self.selected_pad)
@@ -1558,6 +1566,11 @@ impl MicApp {
             InputField::PresetName => self.naming = Some(value),
             InputField::SoundName => {
                 if let Some((_, to)) = &mut self.renaming_sound {
+                    *to = value;
+                }
+            }
+            InputField::CallName => {
+                if let Some((_, to)) = &mut self.naming_call {
                     *to = value;
                 }
             }
@@ -1640,6 +1653,17 @@ impl MicApp {
                     self.rename_sound(from, text, cx);
                 }
             }
+            InputField::CallName => {
+                self.active_input = None;
+                if let Some((started, _)) = self.naming_call.take() {
+                    // The recording of a call goes by the same name.
+                    let dir = self.past_calls.iter().find(|c| c.started_unix == started).and_then(|c| c.recording.clone());
+                    if let Some(dir) = dir.filter(|dir| !text.is_empty() && self.recordings.iter().any(|r| r.dir == *dir)) {
+                        self.send(Request::RenameRecording { dir, name: text.clone() });
+                    }
+                    self.send(Request::NameCall { started, name: text });
+                }
+            }
             InputField::MarkerLabel => {
                 self.marker_label.clear();
                 self.send(Request::RecordMarker(text));
@@ -1717,6 +1741,7 @@ impl MicApp {
             "escape" => {
                 self.naming = None;
                 self.renaming_sound = None;
+                self.naming_call = None;
                 self.renaming = None;
                 self.typed = None;
                 self.active_input = None;

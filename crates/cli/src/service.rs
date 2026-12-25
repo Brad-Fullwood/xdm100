@@ -518,6 +518,7 @@ impl Service {
                     println!("connected, firmware {}", mic.firmware);
                     let fw = mic.firmware;
                     self.mic = Some(mic);
+                    self.call(Do::Mic(true));
                     if let Some(audio) = &self.audio {
                         audio.set_hardware(Some(fw), self.state.settings.sound.clone());
                     }
@@ -607,6 +608,7 @@ impl Service {
     fn lost(&mut self, error: anyhow::Error) {
         eprintln!("lost the mic: {error:#}");
         self.mic = None;
+        self.call(Do::Mic(false));
         self.reapply_at = None;
         if let Some(audio) = &self.audio {
             audio.set_hardware(None, self.state.settings.sound.clone());
@@ -935,6 +937,7 @@ impl Service {
             Request::ListCalls => return self.call(Do::List),
             Request::ClearCalls => self.call(Do::Clear),
             Request::ForgetCall(started) => self.call(Do::Forget(started)),
+            Request::NameCall { started, name } => self.call(Do::Name(started, name)),
             // Speech to text
             Request::SetWords(settings) => {
                 if let Err(e) = settings::save_words(&settings) {

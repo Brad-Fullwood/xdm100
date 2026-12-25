@@ -212,11 +212,11 @@ fn scale(area: Bounds<Pixels>, live: bool, window: &mut Window, cx: &mut App) {
     let (left, wide) = (f32::from(area.left()), f32::from(area.size.width));
     let mut taken: Vec<[f32; 2]> = Vec::new();
     let good = (-18.0, "good", theme::live());
-    // Where the word would push out the numbers at both ends of the green part, the numbers say more.
+    // In a short one the ends of the green part come first, and the word stands between them.
     let short = wide < 330.0;
     let marks = [(LOWEST, "-60"), (0.0, "0 dB"), (-36.0, "-36"), (-12.0, "-12"), (-24.0, "-24"), (-48.0, "-48"), (-6.0, "-6")];
     let ends = GOOD.map(|db| (db, if db == GOOD[0] { "-24" } else { "-6" }, theme::live()));
-    for (db, words, colour) in ends.into_iter().filter(|_| live && short).chain((live && !short).then_some(good)).chain(marks.map(|(db, words)| (db, words, theme::dim()))) {
+    for (db, words, colour) in ends.into_iter().filter(|_| live && short).chain(live.then_some(good)).chain(marks.map(|(db, words)| (db, words, theme::dim()))) {
         let words = SharedString::from(words);
         let long = text_width(&words, POINTS, window);
         let from = (wide * along(db) - long / 2.0).clamp(0.0, (wide - long).max(0.0));
@@ -268,7 +268,13 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
                 )
             }),
         )
-        .child(div().flex().justify_between().mt(px(3.)).child(words("Last minute")).when(wide > 400.0, |s| s.child(words("30 seconds ago"))).child(words("Now")))
+        .child(div().flex().justify_between().mt(px(3.)).child(
+            div().flex().items_center().gap_3().child(words("Last minute")).when(wide > 400.0, |s| {
+                s.children([(theme::live(), "right"), (theme::amber(), "close to too loud"), (theme::red(), "distorts")].map(|(colour, name)| {
+                    div().flex().items_center().gap_1().child(div().size(px(7.)).rounded_sm().bg(colour)).child(words(name))
+                }))
+            }),
+        ).when(wide > 400.0, |s| s.child(words("30 seconds ago"))).child(words("Now")))
 }
 
 /// Its page, picture and name, and whether it is open. What goes on there now stands in the strip.

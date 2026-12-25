@@ -676,7 +676,9 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
                         "What its equaliser does to the tone, from low notes on the left to high ones on the right."
                     }))
                     .when(heard.is_some(), |s| {
-                        s.child(curve.w_full().flex_1().min_h_0()).child(
+                        s.child(curve.w_full().flex_1().min_h_0().relative().child(
+                            div().absolute().left_0().top_0().text_size(px(11.5)).line_height(px(13.)).text_color(theme::dim()).child(format!("\u{b1}{:.0} dB", xdm100_core::studio::EQ_GAIN.max)),
+                        )).child(
                             div().flex().flex_none().justify_between().text_size(px(11.5)).line_height(px(13.)).text_color(theme::dim()).children(["Low", "High"]),
                         )
                     })
