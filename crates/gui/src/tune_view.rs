@@ -55,7 +55,7 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
         Tune::Speak { .. } => sheet(2, small, wide, cx)
             .child(says("Working out your sound", "This takes a second.", small))
             .child(lights("Working out your sound", 1.0, "Nearly done".into()))
-            .child(levels(app, "Your voice, live", false, small)),
+            .child(levels(app, "Your voice, live", false, small, false)),
         Tune::Done(report) => done(app, report, small, wide, window, cx),
         Tune::Failed(why) => sheet(0, small, wide, cx)
             .child(says("That did not work", why.clone(), small))
@@ -87,13 +87,14 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
                     }),
                 ),
             )
-            .child(levels(app, "What the mic hears now", false, small)),
+            .child(levels(app, "What the mic hears now", false, small, false)),
     }
 }
 
 /// What the mic hears, with where to sit beside it, while that still can be changed.
 fn listening(app: &MicApp, name: &'static str, room: bool, small: bool, window: &Window) -> Div {
-    let heard = levels(app, name, room, small);
+    let tight = !small && crate::header::tight(window);
+    let heard = levels(app, name, room, small, tight);
     if small {
         return div().flex().flex_col().flex_none().gap_3().child(heard).child(where_to_speak(true, window));
     }
@@ -103,14 +104,14 @@ fn listening(app: &MicApp, name: &'static str, room: bool, small: bool, window: 
         .flex_1()
         .gap_4()
         .child(heard.flex_1().min_w_0())
-        .child(where_to_speak(zoned, window).flex_none().w(px(if zoned { 640. } else { 400. })))
+        .child(where_to_speak(zoned, window).flex_none().w(px(if zoned { 640. } else if tight { 290. } else { 400. })))
 }
 
 /// How far from the mic to speak, drawn to scale. The distances and the end to speak into are from RØDE's own guide.
 fn where_to_speak(zoned: bool, window: &Window) -> Div {
     /// Centimetres from one side of the picture to the other.
     const SHOWN: f32 = 34.0;
-    let mic = 150.;
+    let mic = if !crate::header::narrow(window) && crate::header::tight(window) { 100. } else { 150. };
     let zones = [(5.0, theme::amber()), (15.0, theme::live()), (30.0, theme::phones())];
     let picture = canvas(|_, _, _| (), move |area, (), window, _| {
         let scale = f32::from(area.size.width) / SHOWN;
@@ -170,10 +171,16 @@ fn where_to_speak(zoned: bool, window: &Window) -> Div {
         .child(hero::portrait(mic, Some(theme::live()), window).absolute().right(px(10.)).top(gpui::relative(0.5)).mt(px(-0.31 * mic * hero::TALL)))
         .child(div().absolute().top_0().bottom_0().left(px(12.)).right(px(mic + 6.)).child(picture.absolute().size_full()).child(mark(5., "5 cm").mt(px(-52.)).mr(px(-30.))).child(mark(15., "15 cm")).child(mark(30., "30 cm")));
     panel()
+        // The plate around it writes in black.
+        .text_color(theme::text())
         .child(title("Where to speak", 22.))
         .child(note(intro).max_w_full())
         .child(picture)
-        .when(zoned, |s| s.child(div().flex().gap_3().children(zones)))
+        .map(|s| {
+            // Under each other in the narrower panel, where the window has the height for it.
+            let below = f32::from(window.viewport_size().height) > 950.0;
+            if zoned { s.child(div().flex().gap_3().children(zones)) } else if below { s.child(div().flex().flex_col().gap_2().children(zones.map(|z| z.flex_none()))) } else { s }
+        })
 }
 
 fn step(step: TuneStep) -> impl Fn(&mut MicApp, &mut gpui::Window, &mut Context<MicApp>) + 'static {
@@ -288,7 +295,8 @@ fn lights(name: &'static str, part: f32, left: String) -> AnyElement {
 }
 
 /// What the mic hears, so that a noise that is in the way can be seen.
-fn levels(app: &MicApp, name: &'static str, room: bool, small: bool) -> Div {
+/// In a `tight` place the level of the room takes the place of the name.
+fn levels(app: &MicApp, name: &'static str, room: bool, small: bool, tight: bool) -> Div {
     let past = app.history.clone();
     // A room is far quieter than a voice, so its picture shows lower levels.
     const LOWER: f32 = 24.0;
@@ -308,9 +316,10 @@ fn levels(app: &MicApp, name: &'static str, room: bool, small: bool) -> Div {
                 .inset_0(),
         )
         .into_any_element();
+    let key = now.filter(|_| tight).map_or(name.into(), |db| format!("Your room: {db:.0} dB").into());
     Frame {
-        keys: vec![(theme::live(), name.into())],
-        corner: now.map(|db| format!("Your room: {db:.0} dB{}", if db < -55.0 { ", quiet enough" } else { "" }).into()),
+        keys: vec![(theme::live(), key)],
+        corner: now.filter(|_| !tight).map(|db| format!("Your room: {db:.0} dB{}", if db < -55.0 { ", quiet enough" } else { "" }).into()),
         rows: vec![Row { left, plot: Some(plot), ..Row::default() }],
         below: vec![(0.0, "8 seconds ago".into()), (1.0, "Now".into())],
     }
