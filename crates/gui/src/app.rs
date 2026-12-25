@@ -522,7 +522,7 @@ impl MicApp {
             list_open: false,
             update_tool: false,
             facts: Default::default(),
-            log_problems: false,
+            log_problems: true,
             log_saved: None,
             checked: None,
             copied: None,

@@ -57,9 +57,6 @@ impl Shown {
     }
 }
 
-/// So many sentences in the longer list stand there without scrolling.
-const FEW: usize = 11;
-
 /// How wide the column with these lists is beside a text. On a large monitor the text needs no more than its own width.
 pub fn beside_width(window: &Window) -> f32 {
     if header::huge(window) { 1080. } else { 440. }
@@ -164,7 +161,9 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
             .join("\n")
     });
     let head = div().flex().flex_none().items_center().justify_between().child(title("To come back to", 22.)).child(copy);
-    if rows.max(other) <= FEW {
+    // So many sentences in the longer list stand there without scrolling, with what belongs under them.
+    let few = ((f32::from(window.viewport_size().height) - 850.) / 45.).max(0.) as usize;
+    if rows.max(other) <= few {
         return Some((panel().flex_none().child(head).child(lists.font_weight(FontWeight::NORMAL)), true));
     }
     // The list scrolls inside the height that the column has left. It fades out where more of it follows.

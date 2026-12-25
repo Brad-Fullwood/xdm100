@@ -630,7 +630,7 @@ pub fn layer(app: &mut MicApp, window: &mut Window, cx: &mut Context<MicApp>) ->
                 }),
         )
         .child(list)
-        .when(high, |s| s.child(keys().when(sounds_left, |s| s.child(div().flex_1()).child("Type to find more sounds"))));
+        .when(high, |s| s.child(keys(armed).when(sounds_left, |s| s.child(div().flex_1()).child("Type to find more sounds"))));
     Some(
         div()
             .absolute()
@@ -661,7 +661,7 @@ fn cap(key: impl Into<SharedString>) -> Div {
 }
 
 /// What the keys do, under the list.
-fn keys() -> Div {
+fn keys(armed: bool) -> Div {
     let key = |keys: &'static [&'static str], does: &'static str| {
         div().flex().items_center().gap(px(5.)).children(keys.iter().map(|key| cap(*key))).child(does)
     };
@@ -678,7 +678,8 @@ fn keys() -> Div {
         .text_size(px(13.))
         .text_color(theme::dim())
         .child(key(&["\u{2191}", "\u{2193}"], "choose"))
-        .child(key(&["Enter"], "do it"))
+        // Nothing is chosen in a box that just opened, and there Enter does nothing.
+        .when(armed, |s| s.child(key(&["Enter"], "do it")))
         .child(key(&["Esc"], "close"))
 }
 

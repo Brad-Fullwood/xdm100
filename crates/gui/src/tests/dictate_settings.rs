@@ -55,7 +55,9 @@ fn the_settings_keep_their_controls_at_every_size(cx: &mut TestAppContext) {
     for (width, height) in [(3052., 1648.), (2196., 1648.), (1896., 1000.), (1518., 1648.), (1280., 800.), (760., 3600.)] {
         cx.simulate_resize(size(px(width), px(height)));
         cx.run_until_parked();
-        for id in ["save-log", "studio", "source", "copy-mute"] {
+        let folded = on_screen(cx, "show-keys");
+        assert_eq!(on_screen(cx, "copy-mute"), !folded, "the commands at {width}");
+        for id in ["save-log", "studio", "source", if folded { "show-keys" } else { "copy-mute" }] {
             let at = centre(cx, id);
             assert!(at.x < px(width) && at.x > px(0.), "{id} is off the edge at {width}");
         }

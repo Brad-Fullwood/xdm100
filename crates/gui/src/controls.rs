@@ -433,7 +433,8 @@ pub fn dial_in(
     let spec = control.spec();
     // With nothing to control it rests at its default, dimmed.
     let position = spec.position(value.unwrap_or(spec.default)) as f32;
-    let from = if spec.min == -spec.max { 0.5 } else { 0.0 };
+    // What goes both ways is lit from where it changes nothing.
+    let from = if spec.min < 0.0 && spec.max > 0.0 { spec.position(0.0) as f32 } else { 0.0 };
     adjustable(control, value, 200.0, cx)
         .flex()
         .flex_col()
@@ -587,7 +588,8 @@ fn led(i: usize, count: usize, level: f32, held: f32) -> Hsla {
 }
 
 /// LED meters side by side, one for each `[level, held]` in dB.
-pub fn led_column<const N: usize>(peaks: [[f32; 2]; N], height: f32) -> Div {
+/// Two columns of lights, each this `wide`.
+pub fn led_column<const N: usize>(peaks: [[f32; 2]; N], height: f32, wide: f32) -> Div {
     div().p(px(3.)).rounded_sm().bg(theme::well()).child(
         canvas(|_, _, _| (), move |area, (), window, _| {
             const PITCH: f32 = 7.0;
@@ -606,16 +608,16 @@ pub fn led_column<const N: usize>(peaks: [[f32; 2]; N], height: f32) -> Div {
                     let lit = (level > from && level > place(-59.0)) || (held > from && held <= to && held > place(-59.0));
                     let segment = Bounds::new(
                         point(
-                            area.left() + px(column as f32 * 9.0),
+                            area.left() + px(column as f32 * (wide + 2.0)),
                             area.bottom() - px((i + 1) as f32 * PITCH),
                         ),
-                        size(px(7.), px(PITCH - 2.)),
+                        size(px(wide), px(PITCH - 2.)),
                     );
                     window.paint_quad(fill(segment, if lit { colour } else { colour.opacity(0.14) }).corner_radii(px(1.)));
                 }
             }
         })
-        .w(px(N as f32 * 9.0 - 2.0))
+        .w(px(N as f32 * (wide + 2.0) - 2.0))
         .h(px(height - 6.0)),
     )
 }
@@ -982,26 +984,6 @@ pub fn toggle(
         })
 }
 
-/// A rocker switch that cannot be used now, with the reason in its tooltip.
-pub fn toggle_off(id: &'static str, label: &'static str, why: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .role(Role::Switch)
-        .aria_label(label)
-        .aria_toggled(Toggled::False)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_2()
-        .py_1()
-        .opacity(0.5)
-        .cursor(CursorStyle::OperationNotAllowed)
-        .tooltip(tip(why))
-        .child(switch_box(false, theme::live()))
-        .child(div().text_size(px(14.)).text_color(theme::text()).child(label))
-}
-
 /// A sunken row of choices, one chosen.
 pub fn choices<T: PartialEq + Clone + 'static>(
     id: impl Into<SharedString>,
@@ -1103,7 +1085,7 @@ pub fn menu_and(
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .max_w(px(320.))
+                .max_w(px(420.))
                 .px(px(11.))
                 .min_h(px(30.))
                 .rounded_md()

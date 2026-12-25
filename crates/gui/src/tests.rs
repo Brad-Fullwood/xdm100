@@ -1865,6 +1865,8 @@ fn settings_log_filters_to_problems_only(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(on_screen(cx, "log-problems"));
-    click(cx, "log-problems");
+    // A page of routine lines tells nobody anything, so the problems are what it opens with.
     app.read_with(cx, |app, _| assert!(app.log_problems));
+    click(cx, "log-problems");
+    app.read_with(cx, |app, _| assert!(!app.log_problems));
 }

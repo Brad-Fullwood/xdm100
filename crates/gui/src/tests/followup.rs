@@ -242,8 +242,13 @@ fn the_calls_stand_side_by_side_in_a_tall_window(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(3052.), px(1648.)));
     click(cx, "call-column-1");
     app.read_with(cx, |app, _| assert_eq!(app.selected_call, Some(5)));
-    // During a call its own chart takes the place of the last ones.
+    // During a call the last ones stand under it where there is room.
     tell(&app, cx, Event::Call(Some(Call { app: "Teams".into(), secs: 60.0, ..Call::default() })));
     cx.run_until_parked();
-    assert!(!on_screen(cx, "call-column-1") && on_screen(cx, "call-settings"));
+    app.update(cx, |app, cx| app.choose_call(None, cx));
+    cx.run_until_parked();
+    assert!(on_screen(cx, "call-column-1") && on_screen(cx, "call-settings"));
+    cx.simulate_resize(size(px(1896.), px(1000.)));
+    cx.run_until_parked();
+    assert!(!on_screen(cx, "call-column-1"));
 }

@@ -154,14 +154,14 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 if call.notes && header::low(window) {
                     // The marks need the room.
                 } else if call.other_mic.is_none() && app.state.mic.is_some() {
-                    // Half of a large monitor is higher than it is wide, and most of a picture that filled it would be black.
-                    let share = tall && !header::huge(window) && !call.notes && app.past_calls.len() > 1;
+                    // Most of a picture that filled a high window would be black.
+                    let share = tall && app.past_calls.len() > 1;
                     main = main.child(filled(editors::voice(app)).min_h(px(180.)).when(share, |s| s.max_h(px(480.))));
                     if share {
-                        main = main.child(filled(trend(app, None, cx)).min_h(px(240.)));
+                        main = main.child(filled(trend(app, None, false, cx)).min_h(px(240.)));
                     }
                 } else if tall && app.past_calls.len() > 1 {
-                    main = main.child(filled(trend(app, None, cx)).min_h(px(240.)));
+                    main = main.child(filled(trend(app, None, false, cx)).min_h(px(240.)));
                 }
             }
         }
@@ -173,7 +173,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                     .and_then(|entry| followup_view::card(app, entry, window, cx));
                 main = main.child(match after {
                     // A few sentences leave most of the column empty: the calls before it stand there.
-                    Some((card, true)) => page::beside(below, followup_view::beside_width(window), [card, filled(trend(app, Some(call.started_unix), cx)).min_h(px(300.))]),
+                    Some((card, true)) => page::beside(below, followup_view::beside_width(window), [card, filled(trend(app, Some(call.started_unix), !header::huge(window), cx)).min_h(px(300.))]),
                     Some((card, false)) => page::beside(below, followup_view::beside_width(window), [card]),
                     None => below,
                 });
@@ -329,7 +329,7 @@ fn live(app: &MicApp, call: &Call, window: &Window, cx: &mut Context<MicApp>) ->
         .child(timeline(&call.talk, call.secs, true, call.notes_from.map(|from| [(from / call.secs.max(0.1)).min(1.) as f32, 1.]), &call.mark_secs)
             .debug_selector(|| "call-timeline".into())
             .flex_none()
-            .h(px(if small { 126. } else if low { 170. } else if page::tall(window) { 520. } else { 250. })))
+            .h(px(if small { 126. } else if low { 170. } else if page::tall(window) { 280. } else { 250. })))
         .child(side_by_side)
         .child(division(call))
 }
@@ -406,14 +406,13 @@ fn flags(app: &MicApp, call: &Call) -> Div {
             .child(div().text_size(px(14.)).text_color(theme::dim()).child(format!("at {}", when::clock(from + *at as u64))))
     });
     let after = if app.state.words_settings.transcribe_new {
-        "The text of the call is written after it ends, and each mark is then named by the words just before it."
+        "The call is written down when it ends, not while it goes on. Each mark is then named by the words just before it."
     } else {
         "When the call ends you can play it here and get its text. Each mark is then named by the words just before it."
     };
     if call.mark_secs.is_empty() {
         return panel().flex_none().flex_row().items_center().gap_3().child(icon("flag", 18., theme::exciter())).child(
-            note("Press M when something matters. Its flag shows here and on the chart, named by the words just before it.")
-                .max_w(px(900.)).min_w_0(),
+            note(format!("Press M when something matters. {after}")).max_w_full().flex_1().min_w_0(),
         );
     }
     panel()
@@ -708,7 +707,7 @@ fn options(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                 .flex_col()
                 .gap_2()
                 .child("Tell me when I talk without a break for")
-                .child(div().flex().child(choices("call-nudge", nudges, &calls.nudge_minutes, theme::live(), cx, |app, to, cx| {
+                .child(div().flex().child(choices("call-nudge", nudges, &calls.nudge_minutes, theme::cream(), cx, |app, to, cx| {
                     app.edit_calls(cx, |c| c.nudge_minutes = to)
                 }))),
             "One silent notification each time. The others do not see it.",
@@ -931,8 +930,9 @@ fn history(app: &MicApp, small: bool, compact: bool, tall: bool, cx: &mut Contex
             day = this;
         }
         let recording = call.recording.as_ref().and_then(|dir| app.recordings.iter().find(|r| &r.dir == dir));
-        let name = recording.map_or(&call.app, |r| &r.name);
-        list = list.child(row(i, call, name, open == Some(call.started_unix), if compact { None } else { Some(if tall { 40. } else { 24. }) }, cx));
+        let name = recording.map_or_else(|| short_name(&call.app), |r| &r.name);
+        let words = call.recording.as_ref().filter(|_| tall).and_then(|dir| app.openings.get(dir));
+        list = list.child(row(i, call, name, words, open == Some(call.started_unix), if compact { None } else { Some(if tall { 40. } else { 24. }) }, cx));
     }
     page.child(head)
         .children(clear)
@@ -944,6 +944,11 @@ fn history(app: &MicApp, small: bool, compact: bool, tall: bool, cx: &mut Contex
                 cx.notify();
             })))
         })
+}
+
+/// Everybody here runs Linux, so a program's name does not need to say so.
+fn short_name(app: &str) -> &str {
+    app.strip_suffix(" for Linux").unwrap_or(app)
 }
 
 /// The last seven days in one sentence.
@@ -975,7 +980,7 @@ fn spoken(secs: f64) -> String {
     if parts.is_empty() { "less than a minute".into() } else { parts.join(" ") }
 }
 
-fn row(i: usize, call: &PastCall, name: &str, open: bool, lane_height: Option<f32>, cx: &mut Context<MicApp>) -> Stateful<Div> {
+fn row(i: usize, call: &PastCall, name: &str, words: Option<&String>, open: bool, lane_height: Option<f32>, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let id = call.started_unix;
     let share = call.talk.your_share().map(|s| format!("You {:.0}%", s * 100.0)).unwrap_or_default();
     let small = || div().text_size(px(13.)).text_color(if open { theme::ink() } else { theme::dim() });
@@ -1007,6 +1012,7 @@ fn row(i: usize, call: &PastCall, name: &str, open: bool, lane_height: Option<f3
                 })
                 .child(small().child(when::clock(id))),
         )
+        .children(words.map(|words| small().w_full().truncate().child(words.clone())))
         .map(|s| if let Some(height) = lane_height { s.child(lane(&call.talk, height)) } else {
             let mine = call.talk.your_share().unwrap_or(0.);
             s.child(div().flex().h(px(5.)).rounded_sm().overflow_hidden().bg(theme::well())
@@ -1018,8 +1024,9 @@ fn row(i: usize, call: &PastCall, name: &str, open: bool, lane_height: Option<f3
 }
 
 /// How the last calls compare: a column for each, as high as the call was long, split by who talked.
-fn trend(app: &MicApp, open: Option<u64>, cx: &mut Context<MicApp>) -> Div {
-    const MOST: usize = 24;
+fn trend(app: &MicApp, open: Option<u64>, narrow: bool, cx: &mut Context<MicApp>) -> Div {
+    // In a side column, as many as have room for their day and length.
+    let most = if narrow { 6 } else { 24 };
     panel()
         .child(
             div()
@@ -1028,9 +1035,9 @@ fn trend(app: &MicApp, open: Option<u64>, cx: &mut Context<MicApp>) -> Div {
                 .items_center()
                 .justify_between()
                 .child(title("Your last calls", 21.))
-                .child(note("A higher column is a longer call. Click one to open it.").text_size(px(13.5))),
+                .when(!narrow, |s| s.child(note("A higher column is a longer call. Click one to open it.").text_size(px(13.5)))),
         )
-        .child(call_columns(app, MOST, true, open, cx))
+        .child(call_columns(app, most, true, open, cx))
 }
 
 /// The columns. With `scale` they stand over the whole width before lines that say how long a call was.
@@ -1178,10 +1185,11 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
     };
     let end = id.saturating_add(call.secs as u64);
     let recording = entry.and_then(|entry| recorded(call, entry));
-    let name = entry.map_or_else(|| format!("{} call", call.app), |entry| entry.name.clone());
+    let name = entry.map_or_else(|| format!("{} call", short_name(&call.app)), |entry| entry.name.clone());
     let read = entry.is_some_and(|entry| app.selected_recording.as_ref() == Some(&entry.dir));
-    // In a low window the text needs the height more than the chart, which is then a strip beside the notes.
-    let folded = read && header::low(window) && width != Width::Small;
+    // Below the height of a large monitor the text needs the room more than the chart, which is then a strip beside the notes.
+    let folded = read && !page::tall(window) && width != Width::Small;
+    let low = header::low(window) && width != Width::Small;
     let facts = plate(theme::cream())
         .px_5()
         .py_3()
@@ -1212,11 +1220,11 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
                 .items_center()
                 .gap_x_6()
                 .gap_y_1()
-                .child(share(talk).flex_1().min_w(px(300.)))
+                .child(share(talk).flex_1().min_w(px(if low { 200. } else { 300. })))
                 .child(fact("You talked", talk.you_secs))
                 .child(fact("They talked", talk.them_secs))
                 .child(fact("Both at once", talk.both_secs))
-                .child(fact("Your longest turn", talk.longest_you_secs)
+                .child(fact(if low { "Longest turn" } else { "Your longest turn" }, talk.longest_you_secs)
                     .id("longest-turn")
                     .tooltip(tip("A turn includes short pauses. It ends after 3 seconds without your voice or 1.5 seconds of the other side speaking alone."))),
         );
@@ -1255,7 +1263,7 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
         // The text is what the page is for.
         return (facts.flex_none(), Some(filled(notes)));
     }
-    let trend = filled(trend(app, Some(id), cx)).min_h(px(230.));
+    let trend = filled(trend(app, Some(id), false, cx)).min_h(px(230.));
     (facts.flex_none(), Some(filled(page::stack().gap(px(16.))).child(notes.flex_none()).child(trend.max_h(px(560.)))))
 }
 

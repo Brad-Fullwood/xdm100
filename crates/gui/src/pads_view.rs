@@ -4,7 +4,6 @@ use crate::{
     app::{Confirm, InputField, MicApp, Page},
     controls::{
         Control, Look, blocked, button, choices, dial, duration, icon, lamp, menu, note, on_rack, panel, tip, title, toggle,
-        toggle_off,
     },
     mic_view::pedal_row,
     header,
@@ -162,12 +161,12 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let room = f32::from(window.viewport_size().height) - AROUND - less;
     // A sound is easy to cut in a picture of this height, matching the controls beside it. The pads get the rest, in two rows.
     let picture = if small { if tall { 140. } else { 110. } } else { (room * if big { 0.25 } else { 0.3 }).clamp(if low { 70. } else { 84. }, if big { 330. } else if tall { 260. } else { 215. }) };
-    let high = if small { if tall { 140. } else { 96. } } else { ((room - picture) / 2.0).clamp(if low { 72. } else { 76. }, if big { 420. } else if tall { 230. } else { HIGHEST }) };
+    let high = if small { if tall { 140. } else { 96. } } else { ((room - picture) / 2.0).clamp(if low { 72. } else { 76. }, if big { 300. } else if tall { 230. } else { HIGHEST }) };
     // There is room for the ready pads on the page. A lower window has them in a menu.
     let cards = width == Width::Large || tall;
-    let mut top = vec![head(app, width, low.then(|| banks(app, false, cx)), cards, cx)];
+    let mut top = vec![head(app, width, low.then(|| banks(app, false, true, cx)), cards, cx)];
     if !low {
-        top.push(banks(app, small, cx));
+        top.push(banks(app, small, false, cx));
     }
     let pads = grid(app, high, PADS_PER_BANK / 2, true, cx);
     let edit = editor(app, picture, width, cards, window, cx);
@@ -189,13 +188,13 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
                     .children(top.into_iter().map(|part| part.flex_none()))
                     .child(pads.flex_none())
                     .child(edit.flex_none())
+                    .when(big, |s| s.children(others(app, cx)))
                     .scrolls_with("pads-page", &app.pads_fit.scroll),
             )
             .child(
                 page::column("pads-side", Some(if header::huge(window) { 500. } else if big { 460. } else { 380. }))
                     .child(heard(app, false, cx).flex_none())
                     .child(ready_cards(app, Cards::Rows, cx).flex_none())
-                    .when(big, |s| s.children(others(app, cx)))
                     .scrolls("pads-side"),
             ),
     }
@@ -210,7 +209,7 @@ fn others(app: &MicApp, cx: &mut Context<MicApp>) -> Vec<Div> {
     (0..BANKS).filter(|&bank| bank != app.bank && used(app, bank)).map(|bank| {
         let start = bank * PADS_PER_BANK;
         let ids = (start..start + PADS_PER_BANK).filter(|id| app.pads.contains_key(id));
-        let row = div().grid().grid_cols(2).gap_2().children(ids.map(|id| pad(app, id, 110., None, false, cx)));
+        let row = div().grid().grid_cols(u16::from(PADS_PER_BANK)).gap(px(10.)).children(ids.map(|id| pad(app, id, 128., None, false, cx)));
         let open = button(format!("open-bank-{bank}"), None, "Open bank", Look::Quiet, cx, move |app, _, cx| {
             open_bank(app, bank, cx)
         });
@@ -420,7 +419,7 @@ fn heard(app: &MicApp, across: bool, cx: &mut Context<MicApp>) -> Div {
                             format!("People on a call do not: {name} hears your mic alone.")
                         })),
                 )
-                .children(mixer_view::give_call_mix(app, "pads-to-call", true, cx)),
+                .children(mixer_view::give_call_mix(app, "pads-to-call", |name| if across { "Use Call mix".into() } else { format!("Switch {name} to the Call mix") }, cx)),
         );
     }
     let called = missed_call(app);
@@ -462,7 +461,7 @@ fn lost(app: &MicApp, bank: u8) -> bool {
     })
 }
 
-fn banks(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
+fn banks(app: &MicApp, small: bool, brief: bool, cx: &mut Context<MicApp>) -> Div {
     let mut line = div().flex().gap(px(if small { 5. } else { 8. }));
     let last = (0..BANKS).rev().find(|bank| used(app, *bank)).map_or(0, |bank| bank + 1);
     for bank in 0..=last.max(app.bank).min(BANKS - 1) {
@@ -531,7 +530,7 @@ fn banks(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(warn)
                             .child(icon("triangle-alert", 14., warn))
-                            .child(if small { "Missing" } else { "Missing file" }),
+                            .when(!brief, |s| s.child(if small { "Missing" } else { "Missing file" })),
                     )
                 })
                 .child(dots),
@@ -1295,16 +1294,8 @@ fn sound(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, width: Width, c
             app.edit_sample(cx, |s| s.repeat = !s.repeat)
         }))
         // A press never stops a sound that plays to the end, so there is no place to carry on from.
-        .child(if sample.play == Play::OneShot {
-            div()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap(px(2.))
-                .child(toggle_off("pad-resume", "Carry on where it stopped", "For a sound that a press or letting go stops"))
-                .child(div().text_size(px(12.5)).text_color(theme::dim()).child("Only with \"Again to stop\" or \"Only while held\""))
-        } else {
-            div().child(toggle("pad-resume", "Carry on where it stopped", sample.resume, skin, cx, |app, cx| {
+        .when(sample.play != Play::OneShot, |s| {
+            s.child(toggle("pad-resume", "Carry on where it stopped", sample.resume, skin, cx, |app, cx| {
                 app.edit_sample(cx, |s| s.resume = !s.resume)
             }))
         });

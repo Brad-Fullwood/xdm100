@@ -3,7 +3,6 @@ use crate::{
     bar::Scrolls,
     app::{Confirm, MicApp, Page},
     controls::{Look, blocked, button, icon, lamp, note, on_rack, panel, plate, tip, title, toggle},
-    dictation_view::SIZE,
     header, hero, mic_view,
     page::{self, Width},
     sound_view::Step as Part,
@@ -61,7 +60,8 @@ impl Facts {
             _ => None,
         });
         let lines = log().unwrap_or_default();
-        let lately = String::from_utf8_lossy(&lines).lines().rev().filter_map(log_line).take(60).collect();
+        let lately = String::from_utf8_lossy(&lines).lines().rev().filter_map(log_line).enumerate()
+            .filter(|(i, (_, says))| *i < NEWEST || is_problem(says)).map(|(_, line)| line).take(4 * NEWEST).collect();
         Self { kept, starts, lately }
     }
 
@@ -111,18 +111,22 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let shows_log = !small && (tall || width == Width::Large);
     let state = std::iter::once(first).chain(update).chain([health(app, small, !shows_log, cx)]);
     let sound = [computer, knob, recordings(app, cx), speech(app, cx)];
-    let help = [keys(app, small || header::low(window), page::grand(window), cx), commands(app, cx), about(app, cx)];
+    // Folded, one card stands for both kinds of keys.
+    let folds = small || header::low(window);
+    let everywhere = (!folds || app.show_keys).then(|| commands(app, cx));
+    let help = [Some(keys(app, folds, page::grand(window), cx)), everywhere, Some(about(app, cx))];
     // One order at every size: the state, then what is set, then what is only read.
     if small {
-        return page::stack().children(state).children(sound).children(help);
+        return page::stack().children(state).children(sound).children(help.into_iter().flatten());
     }
     // Every panel is as high as what it holds. Only the log takes the room that is left.
     let stand = |id: &'static str, width: Option<f32>, parts: Vec<Div>| page::column(id, width).children(parts.into_iter().map(|p| p.flex_none()));
     if tall {
-        // Two balanced columns down to the edge: status and log on the left, settings and keys on the right.
-        let left = stand("settings-main", None, state.collect()).child(lately(app, cx)).scrolls("settings-main");
+        // Two balanced columns: what the mic and this computer hold on the left, how they behave on the right.
+        let [computer, knob, recordings, speech] = sound;
+        let left = stand("settings-main", None, state.chain([recordings, speech]).collect()).child(lately(app, cx)).scrolls("settings-main");
         let right = if width == Width::Middle { Some(580.) } else { None };
-        let settings = sound.into_iter().chain(help).collect();
+        let settings = [computer, knob].into_iter().chain(help.into_iter().flatten()).collect();
         return div().size_full().flex().justify_center().child(
             page::columns()
                 .w_full()
@@ -135,18 +139,18 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         // Split evenly at 1280x800 so neither column overflows while the other sits half empty.
         let [computer, knob, recordings, speech] = sound;
         let left = state.chain([computer, knob]).collect();
-        let right = [recordings, speech].into_iter().chain(help).collect();
+        let right = [recordings, speech].into_iter().chain(help.into_iter().flatten()).collect();
         return page::columns()
             .child(stand("settings-main", None, left).scrolls("settings-main"))
             .child(stand("settings-keys", Some(500.), right).scrolls("settings-keys"));
     }
     let state = stand("settings-main", None, state.collect()).child(lately(app, cx)).scrolls("settings-main");
     let [keys_card, commands_card, about_card] = help;
-    let middle = sound.into_iter().chain([about_card]).collect();
+    let middle = sound.into_iter().chain(about_card).collect();
     page::columns()
         .child(state)
         .child(stand("settings-sound", None, middle).scrolls("settings-sound"))
-        .child(stand("settings-keys", Some(440.), vec![keys_card, commands_card]).scrolls("settings-keys"))
+        .child(stand("settings-keys", Some(440.), [keys_card, commands_card].into_iter().flatten().collect()).scrolls("settings-keys"))
 }
 
 /// Whether a line from the service log looks like a problem worth filtering to.
@@ -197,11 +201,14 @@ fn save_log_button(cx: &mut Context<MicApp>) -> Stateful<Div> {
         .tooltip(tip("The last three days of what the program in the background wrote down, to look into a problem or to send with a question."))
 }
 
-/// What the program in the background wrote down, newest first, in the room that is left.
+/// So many of the newest lines are shown. Problems count from the whole time.
+const NEWEST: usize = 60;
+
+/// What the program in the background wrote down, newest first. Problems alone take only the height they need.
 fn lately(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     let mut rows = Vec::new();
     let mut last_day = String::new();
-    for (when, says) in app.facts.lately.iter().filter(|(_, says)| !app.log_problems || is_problem(says)) {
+    for (when, says) in app.facts.lately.iter().enumerate().filter(|(i, (_, says))| if app.log_problems { is_problem(says) } else { *i < NEWEST }).map(|(_, line)| line) {
         let (day, clock) = log_day_time(when);
         if !day.is_empty() && day != last_day {
             rows.push(
@@ -240,15 +247,16 @@ fn lately(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         cx.notify();
     });
     let empty = rows.is_empty();
+    let whole = !app.log_problems;
     let list = div()
         .id("lately")
         .debug_selector(|| "lately".into())
         .flex()
         .flex_col()
-        .size_full()
+        .w_full()
+        .map(|s| if whole { s.h_full().pb_6() } else { s.max_h(px(520.)).pb_1() })
         .px_3()
         .pt_1()
-        .pb_6()
         .text_size(px(14.5))
         .children(rows)
         .when(empty, |s| s.child(div().py_2().child(note(empty_note))))
@@ -261,8 +269,7 @@ fn lately(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         .h(px(26.))
         .bg(linear_gradient(180., linear_color_stop(theme::well().opacity(0.0), 0.), linear_color_stop(theme::well(), 1.)));
     panel()
-        .flex_1()
-        .min_h(px(240.))
+        .map(|s| if whole { s.flex_1().min_h(px(240.)) } else { s.flex_none() })
         .child(
             div()
                 .flex()
@@ -284,13 +291,12 @@ fn lately(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         .child(
             div()
                 .relative()
-                .flex_1()
-                .min_h_0()
+                .when(whole, |s| s.flex_1().min_h_0())
                 .rounded_md()
                 .bg(theme::well())
                 .overflow_hidden()
                 .child(list)
-                .when(!empty, |s| s.child(fade)),
+                .when(whole && !empty, |s| s.child(fade)),
         )
 }
 
@@ -373,7 +379,7 @@ fn health(app: &MicApp, small: bool, with_log: bool, cx: &mut Context<MicApp>) -
     });
     let dropouts = row(state, "Dropouts", told).children(lighter).debug_selector(move || format!("kept-{}", state.0));
     let model = if app.state.words.model == Model::Ready {
-        row(good, "Speech to text", format!("Ready. 25 languages, on this computer only, {SIZE}."))
+        row(good, "Speech to text", "Ready. 25 languages, on this computer only.".into())
     } else {
         row(quiet, "Speech to text", "Not downloaded. You need it to dictate and for transcripts.".into())
     };
@@ -469,14 +475,14 @@ fn keys(app: &MicApp, folds: bool, two_cols: bool, cx: &mut Context<MicApp>) -> 
             .children(keys.iter().map(|key| cap(key)))
     };
     let shown = !folds || app.show_keys;
-    let head = div().flex().items_center().gap_3().child(title("Keys in this window", 22.).flex_1().min_w_0()).when(folds, |s| {
+    let head = div().flex().items_center().gap_3().child(title(if folds { "Keys" } else { "Keys in this window" }, 22.).flex_1().min_w_0()).when(folds, |s| {
         s.child(button("show-keys", None, if shown { "Hide" } else { "Show" }, Look::Quiet, cx, |app, _, cx| {
             app.show_keys = !app.show_keys;
             cx.notify();
         }))
     });
     if !shown {
-        return panel().child(head);
+        return panel().child(head).child(note("The keys of this window, and commands for keys that work everywhere."));
     }
     let items = [
         row("Mute and unmute", &["Ctrl", "M"]),
@@ -492,7 +498,11 @@ fn keys(app: &MicApp, folds: bool, two_cols: bool, cx: &mut Context<MicApp>) -> 
         row("Play and stop while comparing", &["Space"]),
     ];
     let list = if two_cols {
-        div().grid().grid_cols(2).gap_x(px(28.)).children(items)
+        // Down the first column, then down the second.
+        let mut items = items.into_iter();
+        let first: Vec<Div> = items.by_ref().take(6).collect();
+        let half = |rows: Vec<Div>| div().flex().flex_col().flex_1().min_w_0().children(rows);
+        div().flex().gap_x(px(28.)).child(half(first)).child(half(items.collect()))
     } else {
         div().flex().flex_col().children(items)
     };
@@ -506,6 +516,8 @@ fn commands(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             .flex()
             .items_center()
             .gap_3()
+            .w_full()
+            .max_w(px(560.))
             .pl_3()
             .rounded_md()
             .bg(theme::well())

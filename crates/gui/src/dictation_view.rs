@@ -109,7 +109,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             let names = vocabulary(app, shown, window, cx).flex_none();
             let shortcut = shortcut(app, width, cx).flex_none();
             let paper = div().id("dictate-main").flex().flex_col().flex_1().min_w_0().min_h_0().h_full()
-                .child(sheet(app, empty, true, window, cx).flex_none())
+                .child(sheet(app, empty, true, window, cx).map(|s| if page::tall(window) { page::filled(s) } else { s.flex_none() }))
                 .scrolls("dictate-main");
             // Keep Start and Stop in reach while the passage history scrolls.
             let side = if width == Width::Large { 516. } else if header::tight(window) { 390. } else { 424. };
@@ -125,7 +125,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                         page::column("dictate-settings", Some(side))
                             .child(shortcut)
                             .child(names)
-                            .when(!empty, |s| s.child(commands().flex_none()))
+                            .when(!empty && !page::tall(window), |s| s.child(commands().flex_none()))
                             .scrolls("dictate-settings"),
                     ),
             )
@@ -238,7 +238,7 @@ fn dictate(app: &MicApp, width: Width, tall: bool, cx: &mut Context<MicApp>) -> 
         Dictation::Off if app.state.words.no_typing => ("Ready", "Speak, then paste. This desktop does not let apps type."),
         Dictation::Off => ("Ready", "Speak, then paste."),
         Dictation::Starting => ("Getting ready", "You can start speaking. Nothing you say is lost."),
-        Dictation::Listening if types => ("Listening", "Typing into the focused window each time you pause."),
+        Dictation::Listening if types => ("Listening", "Typing into the window you are in each time you pause."),
         Dictation::Listening => ("Listening", "Copying to the clipboard each time you pause."),
         Dictation::Finishing => ("Finishing", "Writing down your last words."),
     };
@@ -345,14 +345,14 @@ fn dictate(app: &MicApp, width: Width, tall: bool, cx: &mut Context<MicApp>) -> 
     let top = div().flex().flex_wrap().items_center().gap_x(px(20.)).gap_y(px(12.)).child(start);
     // A wide window has the room for the voice in the same line.
     let line = if width == Width::Large {
-        div().child(top.flex_nowrap().child(state.gap_2().flex_none().w(px(490.)).child(goes)).child(live(app, on, if tall { 200. } else { 92. }).flex_1().min_w_0()))
+        div().child(top.flex_nowrap().child(state.gap_2().flex_none().w(px(490.)).child(goes)).child(live(app, on, if tall { 116. } else { 92. }).flex_1().min_w_0()))
     } else {
         div()
             .flex()
             .flex_col()
             .gap_3()
             .child(top.child(state.flex_1().min_w(px(240.))).child(goes))
-            .child(live(app, on, if small { 56. } else if tall { 180. } else { 84. }))
+            .child(live(app, on, if small { 56. } else if tall { 110. } else { 84. }))
     };
     panel()
         .gap_4()
@@ -431,22 +431,22 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
         .items_center()
         .gap_x_3()
         .gap_y_1()
-        .child(title("What you said", 24.))
+        .child(title(if empty { "How it works" } else { "What you said" }, 24.))
         .children(saved.map(|saved| div().debug_selector(|| "words-saved".into()).child(saved)))
         .child(div().flex_1())
-        .child(div().text_color(soft()).text_size(px(14.)).child("Kept in memory until you clear it or log out."));
+        .when(!empty, |s| s.child(div().text_color(soft()).text_size(px(14.)).child("Kept in memory until you clear it or log out.")));
     let sheet = div().debug_selector(|| "dictate-sheet".into()).flex().flex_col().gap_3().p_5()
         .rounded_lg().bg(theme::cream()).text_color(theme::ink()).child(head);
     if empty {
         let types = types(app);
         let compact = header::low(window) || !roomy;
-        let scale = if compact { 0.75 } else if tall { 1.5 } else { 1.0 };
+        let scale = if compact { 0.75 } else if page::grand(window) { 1.8 } else if tall { 1.5 } else { 1.0 };
         return sheet
             .child(line())
             .when(tall, |s| s.gap(px(30.)))
             .child(steps(types, header::low(window), if header::tight(window) { 0.75 } else if Width::of(window) == Width::Middle { if tall { 1.15 } else { 0.9 } } else { scale }))
             .child(line())
-            .child(example(!compact, scale))
+            .child(example(!compact, scale).when(tall, |s| page::filled(s.items_stretch())))
             .child(div().text_size(px(14.)).text_color(soft()).child("Punctuation and capitals are automatic in 25 languages."));
     }
     let find = if on {
@@ -456,7 +456,12 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
             .border_color(theme::ink().opacity(0.35))
             .text_color(theme::ink())
     } else {
+        // Pale like the paper it stands on, as while it is blocked.
+        let looks = !app.dictation.query.is_empty();
         app.text_field("find-passage", InputField::Passages, "Find a passage", px(250.), window, cx)
+            .bg(theme::mix(theme::cream(), gpui::white(), 0.6))
+            .border_color(theme::ink().opacity(0.35))
+            .text_color(if looks { theme::ink() } else { soft() })
     };
     let clear = if on {
         blocked("clear-words", "Clear all", "Stop first. Then you can clear them.")
@@ -514,6 +519,14 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
     }
     sheet.child(list).when(!found, |s| {
         s.child(div().debug_selector(|| "no-passage".into()).text_color(soft()).child("No passage contains those words."))
+    })
+    // A high window has the room to keep showing how to start a line and a paragraph.
+    .when(tall, |s| {
+        s.child(div().flex_1())
+            .child(line())
+            .child(title("Say it while you dictate", 22.))
+            .child(example(true, 0.9))
+            .child(div().text_size(px(14.)).text_color(soft()).child("Punctuation and capitals are automatic in 25 languages."))
     })
 }
 
@@ -656,8 +669,8 @@ fn passage(app: &MicApp, i: Option<usize>, said: &Passage, size: f32, roomy: boo
         None => {
             let highlight = HighlightStyle { background_color: Some(theme::paint(7).opacity(0.32)), ..Default::default() };
             let marked = StyledText::new(text).with_highlights(marks.iter().cloned().map(|r| (r, highlight)));
-            // Every passage wraps at one right edge, regardless of type size.
-            body.child(div().max_w(px(960.)).child(marked))
+            // Up to the buttons, and never wider than a line that is easy to read.
+            body.child(div().max_w(px(1240.)).child(marked))
         }
     };
     let body = body.when(live, |s| s.child(hearing_you(app, size)));
@@ -828,6 +841,7 @@ fn example(roomy: bool, scale: f32) -> Div {
         .child(
             side("It writes").child(
                 words(written)
+                    .flex_grow_1()
                     .p(px(18. * scale))
                     .rounded_md()
                     .bg(theme::mix(theme::cream(), gpui::white(), 0.6))

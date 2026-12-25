@@ -131,6 +131,8 @@ fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     
     page::filled(div())
         .relative()
+        // In a narrow window more height would only be black above it.
+        .when(Width::of(window) == Width::Small, |s| s.max_h(px(330.)))
         .h(px(stage_height(live && !app.state.recorder.recording, page::tall(window) && Width::of(window) == Width::Middle, f32::from(window.viewport_size().height))))
         .rounded_lg()
         .overflow_hidden()
@@ -645,7 +647,7 @@ fn strip(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> impl IntoElem
                 app.show_part((at * total - secs / 2.0).clamp(0.0, total - secs), cx);
             }),
         )
-        .child(recordings_view::waveform(peaks, None, theme::dim(), vec![], vec![]))
+        .child(recordings_view::waveform_to(recordings_view::loudest(&peaks), peaks, None, theme::dim(), vec![], vec![], recordings_view::voices(app, total)))
         .child(
             canvas(move |bounds, _, _| seen.set(bounds), move |area, (), window, _| {
                 let x = area.left() + area.size.width * left;
@@ -701,7 +703,7 @@ fn sounds(app: &MicApp, small: bool, huge: bool, side: f32, cx: &mut Context<Mic
         }));
     }
     let surface = if lab.processed { after() } else { theme::faded(after()) };
-    let deck = grouped(dials, small);
+    let deck = grouped(dials, small).when(!lab.processed, |s| s.opacity(0.7));
     if huge {
         return plate(surface)
             .p(px(20.))
@@ -1043,17 +1045,19 @@ fn tone(study: &Study, theirs: bool) -> Div {
     let graph = canvas(|_, _, _| (), move |area, (), window, cx| {
         // The names of the levels stand left of the curves.
         const NAMES: f32 = 62.0;
+        // And those of the notes under them.
+        const FEET: f32 = 24.0;
         let wide = f32::from(area.size.width) - NAMES;
         let (low, high) = (tone[0].0.ln(), tone[tone.len() - 1].0.ln());
         let at = |freq: f32, db: f32| {
             let x = area.left() + px(NAMES + (freq.ln() - low) / (high - low) * wide);
-            let y = area.center().y - area.size.height * (db.clamp(-15.0, 15.0) / 32.0);
+            let y = area.top() + (area.size.height - px(FEET)) * (0.5 - db.clamp(-20.0, 20.0) / 42.0);
             point(x, y)
         };
         // Within 3 dB nobody would call it different.
         let usual = Bounds::from_corners(at(tone[0].0, 3.0), at(tone[tone.len() - 1].0, -3.0));
         window.paint_quad(fill(usual, theme::text().opacity(0.09)));
-        for db in [-10.0, 0.0, 10.0] {
+        for db in [-20.0, -10.0, 0.0, 10.0, 20.0] {
             let place = at(tone[0].0, db);
             let line = Bounds::new(place, size(px(wide), px(1.)));
             window.paint_quad(fill(line, theme::text().opacity(if db == 0.0 { 0.22 } else { 0.08 })));
@@ -1071,7 +1075,7 @@ fn tone(study: &Study, theirs: bool) -> Div {
             }
         }
         for (freq, name) in [(100.0, "100 Hz"), (300.0, "300"), (1000.0, "1 kHz"), (3000.0, "3 kHz"), (8000.0, "8 kHz")] {
-            let place = at(freq, -15.0);
+            let place = at(freq, -20.0);
             paint_text(name.into(), 13.5, theme::dim(), [f32::from(place.x) + 4.0, f32::from(area.bottom()) - 19.0], window, cx);
         }
     });
@@ -1083,7 +1087,7 @@ fn tone(study: &Study, theirs: bool) -> Div {
             div()
                 .flex()
                 .flex_wrap()
-                .items_baseline()
+                .items_center()
                 .gap_3()
                 .child(title("Tone", 20.).w(px(78.)).flex_none())
                 .child(div().flex_1().min_w(px(300.)).text_size(px(15.)).child(says))
@@ -1092,7 +1096,7 @@ fn tone(study: &Study, theirs: bool) -> Div {
                 .child(key("With studio sound", after(), 4.)),
         )
         .when(early, |s| s.opacity(0.75))
-        .child(div().h(px(170.)).rounded_md().bg(theme::well()).overflow_hidden().child(graph.size_full()))
+        .child(div().h(px(196.)).rounded_md().bg(theme::well()).overflow_hidden().child(graph.size_full()))
 }
 
 fn key(name: &'static str, colour: Hsla, high: f32) -> Div {

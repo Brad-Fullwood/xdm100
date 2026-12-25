@@ -44,13 +44,14 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             transcript_view::render(app, entry, window, cx).pt_0().border_0().id("what-was-said").anchor_scroll(Some(app.finding.text.clone())),
         );
         let share = (!app.state.recorder.recording || app.beside_take).then(|| share(app, entry, false, cx).flex_none());
-        let after = followup_view::card(app, entry, window, cx).map(|(card, _)| filled(card));
-        let about = about(entry, cx).flex_none();
+        let after = followup_view::card(app, entry, window, cx).map(|(card, _)| card);
         let side: Vec<Div> = if huge {
-            let pair = div().flex().flex_none().gap(px(16.)).children(share.map(|s| s.flex_1().min_w_0())).child(about.flex_1().min_w_0());
+            let pair = div().flex().flex_none().gap(px(16.)).children(share.map(|s| s.flex_1().min_w_0())).child(about(entry, cx).flex_1().min_w_0());
             after.into_iter().chain([pair]).collect()
         } else {
-            after.into_iter().chain(share).chain([about]).collect()
+            // The facts stand under the name. Only a recording that kept the plain voice has more to say.
+            let more = entry.voice_file.is_some().then(|| about(entry, cx).flex_none());
+            after.into_iter().chain(share).chain(more).collect()
         };
         return page::columns().child(library_column(app, window, cx)).child(
             page::column("library-main", None)
@@ -282,12 +283,12 @@ fn describe_loudness(entry: &RecordingEntry) -> Option<String> {
     })
 }
 
-fn loudest(peaks: &[f32]) -> f32 {
+pub(crate) fn loudest(peaks: &[f32]) -> f32 {
     peaks.iter().copied().fold(0.0f32, f32::max).max(0.02)
 }
 
 /// Who speaks when in the open recording, in the colours of the call.
-fn voices(app: &MicApp, length: f64) -> Vec<([f32; 2], Hsla)> {
+pub(crate) fn voices(app: &MicApp, length: f64) -> Vec<([f32; 2], Hsla)> {
     let Some(transcript) = &app.reading.transcript else { return vec![] };
     let part = |said: &Said| {
         let (from, to) = (said.words.first()?.start, said.words.last()?.end);
@@ -307,7 +308,7 @@ pub fn waveform(peaks: Vec<f32>, played: Option<f32>, colour: Hsla, markers: Vec
 }
 
 /// The same, with `top` as the peak that fills the height, and parts in a colour of their own, in order.
-fn waveform_to(
+pub(crate) fn waveform_to(
     top: f32,
     peaks: Vec<f32>,
     played: Option<f32>,
@@ -401,6 +402,10 @@ pub fn head(app: &MicApp, entry: Option<&RecordingEntry>, between: Vec<Div>, win
     }
     if entry.tracks == Tracks::Multi {
         facts.push(format!("{} channel files", entry.track_files.len()));
+    }
+    if page::grand(window) && !crate::header::huge(window) && app.page == Page::Recordings {
+        facts.extend(entry.loudness.map(|l| if l < -60.0 { "silent".into() } else { format!("{l:.0} LUFS") }));
+        facts.push(format!("{:.0} kHz, 24 bit", f64::from(entry.sample_rate) / 1000.0));
     }
     let actions = if sure {
         div()
@@ -565,6 +570,8 @@ pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, cx: &mut Contex
             .tooltip(tip(if from < at { "Play the words before this mark" } else { "Play from here" })),
         );
     }
+    // Copies are saved in the Library, so only there it helps to know.
+    let loudness = describe_loudness(entry).filter(|_| app.page != Page::Calls);
     div()
         .flex()
         .flex_col()
@@ -572,7 +579,7 @@ pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, cx: &mut Contex
         .gap_2()
         .child(wave)
         .child(ruler)
-        .child(row.child(div().flex_1()).child(div().text_color(theme::dim()).children(describe_loudness(entry).map(|words| {
+        .child(row.child(div().flex_1()).child(div().max_w_full().text_color(theme::dim()).children(loudness.map(|words| {
             // What to do about it stands on the same page.
             let louder = entry.loudness.is_some_and(|l| l > -60.0 && l < -20.0 && app.export_target().loudness().0 > l + 2.0);
             if louder { format!("{words}. Save a copy makes it louder.") } else { words }
@@ -728,7 +735,7 @@ fn share(app: &MicApp, entry: &RecordingEntry, strip: bool, cx: &mut Context<Mic
         } else {
             button("export", Some("upload"), "Save a copy", Look::Lit(theme::compressor()), cx, |app, _, cx| app.export(cx))
                 .min_h(px(38.))
-                .map(|s| if strip { s.self_end().px_5() } else { s.max_w(px(320.)) })
+                .map(|s| if strip { s.self_end().px_5() } else { s.max_w(px(420.)) })
                 .into_any_element()
         })
         .children(app.export_result.as_ref().map(transcript_view::result_line))

@@ -101,10 +101,10 @@ pub(crate) fn not_on_call_mix(app: &MicApp) -> Option<String> {
 }
 
 /// The button for it. It names the mix where the mix does not stand beside it.
-pub(crate) fn give_call_mix(app: &MicApp, id: &'static str, named: bool, cx: &mut Context<MicApp>) -> Option<Stateful<Div>> {
+pub(crate) fn give_call_mix(app: &MicApp, id: &'static str, label: impl FnOnce(&str) -> String, cx: &mut Context<MicApp>) -> Option<Stateful<Div>> {
     not_on_call_mix(app)?;
     let (name, ids) = alone(app).into_iter().next()?;
-    let press = button(id, Some("phone"), if named { format!("Switch {name} to the Call mix") } else { format!("Use in {name}") }, Look::Lit(theme::amber()), cx, move |app, _, cx| {
+    let press = button(id, Some("phone"), label(&name), Look::Lit(theme::amber()), cx, move |app, _, cx| {
         for id in &ids {
             if let Some(l) = app.state.listeners.iter_mut().find(|l| l.id == *id) {
                 l.hears = Hears::Mix(Mix::Chat);
@@ -429,7 +429,7 @@ fn destination(app: &MicApp, mix: Mix, low: bool, small: bool, cx: &mut Context<
     let soft = if chosen { theme::ink() } else { theme::dim() };
     let names = if output.enabled { hear_it(app, mix) } else { vec![] };
     let missed = (mix == Mix::Chat && output.enabled).then(|| not_on_call_mix(app)).flatten();
-    let put = (missed.is_some() && !small && !chosen).then(|| give_call_mix(app, "tile-call-mix", false, cx)).flatten();
+    let put = (missed.is_some() && !small && !chosen).then(|| give_call_mix(app, "tile-call-mix", |name| format!("Use in {name}"), cx)).flatten();
     let warn = if chosen { theme::mix(theme::amber(), theme::ink(), 0.65) } else { theme::amber() };
     let (what, told): (SharedString, Hsla) = match (&missed, names.as_slice()) {
         (Some(name), _) => (format!("{name} hears the mic alone").into(), warn),
@@ -497,8 +497,8 @@ fn destination(app: &MicApp, mix: Mix, low: bool, small: bool, cx: &mut Context<
                     (true, _) if missed.is_some() => s.child(icon("triangle-alert", 16., warn)),
                     (false, _) => s.child(div().text_size(px(13.)).text_color(soft).child("Off")),
                     (true, true) => s.child(icon("volume-x", 18., if chosen { theme::ink() } else { theme::red() })),
-                    // Enabled and unmuted matches "Mix on"; the subtitle says when no app uses it yet.
-                    (true, false) => s.child(lamp(true, theme::live(), 13.)),
+                    // Lit only where the sound arrives somewhere.
+                    (true, false) => s.child(lamp(!names.is_empty() || !matches!(mix, Mix::Stream | Mix::Chat), theme::live(), 13.)),
                 }),
         )
         .when(!small, |s| s.child(div().text_size(px(13.5)).line_height(px(16.)).text_color(told).truncate().child(what.clone())))
@@ -587,7 +587,7 @@ fn faders(control: Control, value: Option<f64>, peaks: [[f32; 2]; 2], colour: Hs
         .gap(px(6.))
         .when(numbers, |s| s.child(fader_scale(fit.fader)))
         .child(fader(control, value, colour, fit.fader, cx))
-        .child(led_column(peaks, fit.fader))
+        .child(led_column(peaks, fit.fader, if matches!(control, Control::MixLevel(_)) && fit.master > 230. && !fit.low && !fit.small { 16. } else { 7. }))
 }
 
 fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div {
@@ -872,7 +872,7 @@ fn goes_to(app: &MicApp, index: usize, Fit { form, .. }: Fit, cx: &mut Context<M
                 .bg(match (on, mix == app.active_mix) {
                     // The mix that is being set stands out from the others.
                     (true, true) => theme::mix(theme::raised(), colour, 0.42),
-                    (true, false) => theme::raised(),
+                    (true, false) => theme::mix(theme::raised(), colour, 0.16),
                     _ => gpui::transparent_black(),
                 })
                 .border_1()
@@ -901,7 +901,8 @@ fn goes_to(app: &MicApp, index: usize, Fit { form, .. }: Fit, cx: &mut Context<M
                 }))
                 .when(wide, |s| s.child(icon(glyph, 14., if on { colour } else { text })))
                 .child(div().min_w_0().truncate().when(!on, |s| s.line_through()).child(name))
-                // Colour and strike distinguish a send from the mix being edited.
+                // Every mix it goes to has a lit edge, so that only what is left out looks off.
+                .when(on, |s| s.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(colour)))
                 .when(mix == app.active_mix, |s| {
                     s.child(div().absolute().left_0().right_0().bottom_0().h(px(3.)).bg(if on { colour } else { theme::dim().opacity(0.45) }))
                 }),
@@ -1024,6 +1025,9 @@ fn master(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Div {
             );
     }
     if fit.low {
+        // Down to where the channels beside it end: their buttons, and a row for every two mixes they can go to.
+        let mixes = shown_mixes(&app.mixer).into_iter().filter(|mix| app.mixer.output(*mix).enabled).count();
+        let fit = Fit { fader: fit.fader + 88. + 32. * mixes.div_ceil(2) as f32, ..fit };
         let mut tools = div().flex().flex_col().flex_1().min_w_0().gap_2().child(power).children(mute);
         if enabled {
             if mix.is_output() {
@@ -1146,7 +1150,7 @@ fn heard_by(app: &MicApp, mix: Mix, cx: &mut Context<MicApp>) -> Div {
     match (mix, not_on_call_mix(app)) {
         (Mix::Chat, Some(name)) => block
             .child(small(format!("{name} hears your mic alone.")))
-            .children(give_call_mix(app, "give-call-mix", false, cx).map(|s| s.px_2().text_size(px(13.)))),
+            .children(give_call_mix(app, "give-call-mix", |name| format!("Use in {name}"), cx).map(|s| s.px_2().text_size(px(13.)))),
         (Mix::Chat, None) => block.child(small("In the call's settings, choose \"Mixer: Call microphone\".".into())),
         _ => block.child(small("In OBS, choose \"Mixer: Stream microphone\".".into())),
     }
@@ -1341,7 +1345,8 @@ fn playing(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                 .flex()
                 .flex_1()
                 .min_w(px(270.))
-                .max_w(px(520.))
+                .min_h(px(61.))
+                .when(app.state.apps.len() > 1, |s| s.max_w(px(520.)))
                 .items_center()
                 .gap_3()
                 .px_3()
