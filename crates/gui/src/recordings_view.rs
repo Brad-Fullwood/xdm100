@@ -46,15 +46,14 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         );
         // A short text needs no box to the foot of the window.
         let text = if transcript_view::fits(app, window) { text.self_start() } else { text };
-        let share = (!app.state.recorder.recording || app.beside_take).then(|| share(app, entry, false, cx).flex_none());
+        let share = (!app.state.recorder.recording || app.beside_take).then(|| share(app, entry, huge, cx).flex_none());
+        // The facts stand under the name. Only a recording that kept the plain voice has more to say.
+        let more = (entry.voice_file.is_some() && !huge).then(|| about(entry, cx).flex_none());
         let after = followup_view::card(app, entry, window, cx).map(|(card, _)| card);
         let side: Vec<Div> = if huge {
-            let pair = div().flex().flex_none().gap(px(16.)).children(share.map(|s| s.flex_1().min_w_0())).child(about(entry, cx).flex_1().min_w_0());
-            // The voice takes what the cards leave of the column.
-            after.into_iter().chain([pair]).chain(voice.map(|voice| filled(panel().child(voice)))).collect()
+            // The voice takes what the cards leave of the column. Its page has the other sounds.
+            after.into_iter().chain(share).chain(voice.map(|voice| filled(panel().child(voice)))).collect()
         } else {
-            // The facts stand under the name. Only a recording that kept the plain voice has more to say.
-            let more = entry.voice_file.is_some().then(|| about(entry, cx).flex_none());
             after.into_iter().chain(share).chain(more).collect()
         };
         return page::columns().child(library_column(app, window, cx)).child(
@@ -415,7 +414,8 @@ pub fn head(app: &MicApp, entry: Option<&RecordingEntry>, between: Vec<Div>, win
     if entry.tracks == Tracks::Multi {
         facts.push(format!("{} channel files", entry.track_files.len()));
     }
-    if Width::of(window) == Width::Large && !crate::header::huge(window) && app.page == Page::Recordings && (page::tall(window) || followup_view::any(app)) {
+    let beside = page::grand(window) && !app.reading.is_bare();
+    if Width::of(window) == Width::Large && app.page == Page::Recordings && (beside || followup_view::any(app)) {
         facts.extend(entry.loudness.map(|l| if l < -60.0 { "silent".into() } else { format!("{l:.0} LUFS") }));
         facts.push(format!("{:.0} kHz, 24 bit", f64::from(entry.sample_rate) / 1000.0));
     }

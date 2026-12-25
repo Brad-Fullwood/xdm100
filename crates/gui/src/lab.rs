@@ -414,6 +414,12 @@ impl Land {
         self.camera?.under(x, y)
     }
 
+    /// The part of the time that was clicked, on the land or in the air over it.
+    fn time_at(&self, at: Point<Pixels>) -> Option<f32> {
+        let (x, y) = (f32::from(at.x - self.area.left()), f32::from(at.y - self.area.top()));
+        self.under(at).map(|[time, _]| time).or_else(|| self.camera?.over(x, y))
+    }
+
     /// Where a place of the land is in the picture, on its surface.
     pub fn surface(&self, place: [f32; 2]) -> Option<[f32; 2]> {
         let part = self.second.get((place[0] * (self.second.len() - 1) as f32) as usize)?;
@@ -714,9 +720,9 @@ impl MicApp {
         if clicks == 2 {
             self.lab.land.borrow_mut().eye_to = Eye::default();
         }
-        let place = self.lab.land.borrow().under(at);
+        let place = self.lab.land.borrow().time_at(at);
         let Some(study) = self.lab.study.as_ref().filter(|s| !self.lab.live && s.error.is_none()) else { return };
-        if let Some([time, _]) = place {
+        if let Some(time) = place {
             let secs = f64::from(time) * study.secs;
             if self.lab.library {
                 let at = study.from + secs;

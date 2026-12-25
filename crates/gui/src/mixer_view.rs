@@ -268,7 +268,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let around = AROUND - if beside { UNDER } else { 0. } + lane + if tall { 90.0 + pad * (8 / row) as f32 } else { 0.0 };
     let shown = (app.state.apps.len(), app.state.listeners.len(), (app.mixer.channels.len(), away), not_on_call_mix(app).is_some());
     let less = app.mixer_fit.less((app.active_mix, shown), window);
-    let fader = if small { 120. } else { (high - around - less).clamp(if low { 92. } else { 148. }, if beside { 460. } else { 440. }) };
+    let fader = if small { 120. } else { (high - around - less).clamp(if low { 92. } else { 148. }, if beside { 460. } else { 580. }) };
     // In the Stream mix the faders take that line, so that a channel is as high as in the other mixes.
     let links = !low && !small && (app.active_mix != Mix::Stream || app.mixer.channels.iter().any(|c| c.send(Mix::Stream) == Send::Off));
     let fader = if links || low || small { fader } else { fader + LINK_LINE };

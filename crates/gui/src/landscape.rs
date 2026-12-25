@@ -182,6 +182,14 @@ impl Camera {
         ((-0.01..=1.01).contains(&time) && (-0.05..=1.05).contains(&note))
             .then(|| [time.clamp(0.0, 1.0), note.clamp(0.0, 1.0)])
     }
+
+    /// The part of the time over the back edge, for the pitch line and the peaks that stand out over the land.
+    pub fn over(&self, x: f32, y: f32) -> Option<f32> {
+        let (z, k) = (DEEP / 2.0, (x - self.middle[0]) / self.zoom[0]);
+        let gx = (z * self.sin + k * (AWAY + z * self.cos)) / (self.cos - k * self.sin);
+        let time = (gx / HALF + 1.0) / 2.0;
+        ((0.0..=1.0).contains(&time) && y < self.point(time, 0.0, 0.0)[1]).then_some(time)
+    }
 }
 
 /// The lamps of the desk for what the mic hears, and the paint of studio sound for the rest.

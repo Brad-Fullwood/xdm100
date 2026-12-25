@@ -680,9 +680,19 @@ pub fn fits(app: &MicApp, window: &Window) -> bool {
         && high < f32::from(window.viewport_size().height) - if crate::header::huge(window) { 730. } else { 620. }
 }
 
-/// The letters are larger on a large monitor, and the lines with them.
+/// The size of the letters, the height of a line and the width of 85 letters: larger on a large monitor.
+fn letters(app: &MicApp, window: &Window) -> [f32; 3] {
+    if header::huge(window) {
+        [20., 30., 770.]
+    } else if app.page == Page::Recordings && crate::page::grand(window) {
+        [18., 27., 695.]
+    } else {
+        [16., 24., 620.]
+    }
+}
+
 fn text_height(app: &MicApp, window: &Window) -> f32 {
-    app.reading.height * if header::huge(window) { 1.25 } else { 1. }
+    app.reading.height * letters(app, window)[1] / 24.
 }
 
 fn pane(
@@ -962,7 +972,7 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
     });
     let side = who.map(|(_, colour, inset)| (colour, inset));
     let at = clock(words.first().map_or(0., |w| w.start));
-    let huge = header::huge(window);
+    let [size, line_height, widest] = letters(app, window);
     let line = div()
         .flex()
         .w_full()
@@ -979,14 +989,14 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
             .flex_1()
             .min_w_0()
             .mr(px(14.))
-            .max_w(px(line_width(huge)))
+            .max_w(px(widest))
             .when_some(side, |s, (colour, inset)| s.ml(px(inset)).pl(px(12.)).border_l_3().border_color(colour.opacity(0.75)))
             .child(
             div()
                 .id(("said", index))
                 .debug_selector(move || format!("said-{index}"))
-                .text_size(px(if huge { 20. } else { 16. }))
-                .line_height(px(if huge { 30. } else { 24. }))
+                .text_size(px(size))
+                .line_height(px(line_height))
                 .map(|s| if whole { s.cursor_text() } else { s.cursor_pointer() })
                 .on_mouse_down(MouseButton::Left, {
                     let layout = layout.clone();
@@ -1024,10 +1034,6 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
     )
 }
 
-/// The width of 85 letters of the text.
-fn line_width(huge: bool) -> f32 {
-    if huge { 770. } else { 620. }
-}
 
 impl MicApp {
     fn word_at(&self, row: usize, layout: &TextLayout, position: Point<Pixels>) -> usize {

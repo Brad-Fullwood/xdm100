@@ -175,7 +175,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 if call.notes && header::low(window) {
                     // The marks need the room.
                 } else if call.other_mic.is_none() && app.state.mic.is_some() {
-                    main = main.child(filled(editors::voice(app)).min_h(px(180.)).max_h(px(300.)));
+                    main = main.child(filled(editors::voice(app)).min_h(px(180.)).max_h(px(500.)));
                 }
             }
         }

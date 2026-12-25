@@ -263,7 +263,8 @@ fn whose(app: &MicApp, dark: bool, cx: &mut Context<MicApp>) -> Div {
         };
         // It stands there from the start, so that nobody wonders whether a dial changes the microphone.
         let apply = blocked("use-try", "Apply to microphone", "This is the sound of your microphone already. Change something first.");
-        let apply = if dark { apply.border_color(theme::ink().opacity(0.35)).text_color(theme::ink().opacity(0.72)) } else { apply };
+        // Half strength on the light sheet is too little to read.
+        let apply = if dark { apply.opacity(1.).bg(gpui::transparent_black()).border_color(theme::ink().opacity(0.35)).text_color(theme::ink().opacity(0.72)) } else { apply };
         return row.child(words(text.into())).child(apply);
     }
     let name = match &app.lab.origin {

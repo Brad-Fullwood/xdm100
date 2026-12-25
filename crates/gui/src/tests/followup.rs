@@ -210,6 +210,7 @@ fn a_large_monitor_lists_both_kinds_beside_the_text(cx: &mut TestAppContext) {
     assert!(lines[6].starts_with("Questions, one, "), "{lines:?}");
     assert_eq!(lines[7..], ["0:01 Who tells the baker?"]);
     // The words are chosen in the text, and heard.
+    requests(&sent);
     click(cx, "back-promised-0");
     assert_eq!(requests(&sent), [Request::PlayRecording(Some("/recordings/one/mix.wav".into()))]);
     app.read_with(cx, |app, _| assert_eq!(app.reading.chosen, Some(((1, 4), (1, 9)))));
