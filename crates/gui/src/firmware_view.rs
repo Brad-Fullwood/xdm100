@@ -442,6 +442,8 @@ fn lately(app: &MicApp, grows: bool, all: bool, narrow: bool, cx: &mut Context<M
     });
     let problems = log_rows(app, true, cx);
     let fine = problems.is_empty();
+    // One line of good news needs no column of its own.
+    let narrow = narrow || fine;
     let wrong = div().flex().flex_col().flex_1().min_w_0()
         .when(!fine, |s| s.child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child("Problems")).children(problems))
         .when(fine, |s| {

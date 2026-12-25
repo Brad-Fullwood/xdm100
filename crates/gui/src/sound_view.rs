@@ -219,7 +219,7 @@ impl Step {
             }
             Self::Steady => match most(n.steady) {
                 db if db.abs() < 0.5 => ("Level".into(), 0.0),
-                db => (format!("{} {:.0} dB", if db > 0.0 { "Lifts" } else { "Lowers" }, db.abs()), db.abs().round() / 12.0),
+                db => (format!("{} {:.0} dB", if db > 0.0 { "Lifts" } else { "Cuts" }, db.abs()), db.abs().round() / 12.0),
             },
             Self::Effects => {
                 let on: Vec<_> =
