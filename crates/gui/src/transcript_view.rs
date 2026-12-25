@@ -587,14 +587,8 @@ pub fn render(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Co
                 "Get the text of this recording, to read along, search in, and cut words out of \
                  the copies you share. It is made on this computer and nothing is sent anywhere."
             };
-            let grand = crate::page::grand(window) && app.page == Page::Recordings;
             let make = if empty.is_some() { "Try again" } else { "Make a transcript" };
-            // The rest of a large page is this offer, in the place where the text will stand.
-            let section = if grand {
-                filled(section).child(title("What was said", 21.)).children(failed)
-            } else {
-                section.child(title("What was said", 21.)).child(note(story)).children(failed)
-            };
+            let section = section.debug_selector(|| "offer-transcript".into()).child(title("What was said", 21.)).child(note(story)).children(failed);
             let offer = if ready {
                     div().flex().flex_wrap().items_center().gap_4()
                         .child(button("transcribe", Some("captions"), make, Look::Lit(theme::live()), cx, move |app, _, _| {
@@ -612,16 +606,7 @@ pub fn render(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Co
                         }))
                         .child(note(more))
                 };
-            if !grand {
-                return section.child(offer);
-            }
-            section.child(
-                filled(div().debug_selector(|| "offer-transcript".into()).flex().flex_col().items_center().justify_center().gap_5().p_6().rounded_md().bg(theme::well()))
-                    .child(icon("captions", 56., theme::live()))
-                    .child(title(if empty.is_some() { "No words were found" } else { "Read what you said" }, 34.))
-                    .child(div().max_w(px(620.)).text_center().text_size(px(17.)).line_height(px(26.)).text_color(theme::dim()).child(story))
-                    .child(offer.justify_center()),
-            )
+            section.child(offer)
         }
     }
 }
@@ -639,7 +624,7 @@ pub fn fits(app: &MicApp, window: &Window) -> bool {
     crate::page::grand(window)
         && app.page == Page::Recordings
         && app.reading.height > 0.
-        && app.reading.height < f32::from(window.viewport_size().height) - if crate::header::huge(window) { 950. } else { 840. }
+        && app.reading.height < f32::from(window.viewport_size().height) - if crate::header::huge(window) { 730. } else { 620. }
 }
 
 fn pane(
@@ -879,41 +864,24 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
     let marks: Vec<_> = quiet.into_iter().chain(crossed).chain(chosen).chain(hits).chain(now).collect();
     let text = StyledText::new(row.text.clone()).with_highlights(layered(&marks));
     let layout = text.layout().clone();
-    let yours = who == Some(Who::You);
     let who = who.map(|who| match who {
         Who::You => ("You", theme::amber()),
         Who::Them => ("Them", theme::big_bottom()),
     });
     let at = clock(words.first().map_or(0., |w| w.start));
-    // A large monitor is too wide for one column of text, so a call stands there as a chat does: you on the right.
     let huge = header::huge(window);
-    let chat = huge && who.is_some();
-    // Keep short replies in reading order even when a call spans a whole monitor.
-    let mut line = div().flex().w_full().pb(px(if chat { 6. } else { 12. }));
-    let mut said = div();
-    if let Some((name, colour)) = who.filter(|_| chat) {
-        line = line.when(yours, Styled::justify_end);
-        said = said.max_w(relative(0.70)).px_3().py_1().rounded_lg().bg(theme::mix(theme::well(), colour, 0.13)).child(
-            div()
-                .flex()
-                .gap_2()
-                .text_size(px(14.))
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(colour).child(name))
-                .child(div().text_color(theme::dim()).child(at)),
-        );
-    } else {
-        line = line
-            .gap_3()
-            .child(div().flex_none().w(px(58.)).text_size(px(13.)).text_color(theme::dim()).child(at))
-            .children(who.map(|(name, colour)| {
-                div().flex_none().w(px(44.)).font_weight(FontWeight::SEMIBOLD).text_color(colour).child(name)
-            }));
-        // Clear of the scrollbar.
-        said = said.flex_1().min_w_0().mr(px(14.)).max_w(px(if huge { 1200. } else { 860. }));
-    }
-    // The eye must not cross the whole monitor from one speaker to the other.
-    let line = if chat { line.max_w(px(1000.)) } else { line };
-    let line = line.child(
+    let line = div()
+        .flex()
+        .w_full()
+        .pb(px(12.))
+        .gap_3()
+        .child(div().flex_none().w(px(58.)).text_size(px(13.)).text_color(theme::dim()).child(at))
+        .children(who.map(|(name, colour)| {
+            div().flex_none().w(px(44.)).font_weight(FontWeight::SEMIBOLD).text_color(colour).child(name)
+        }));
+    // Clear of the scrollbar, and no longer than an eye follows.
+    let said = div().flex_1().min_w_0().mr(px(14.)).max_w(px(if huge { 1100. } else { 860. }));
+    line.child(
             said
                 .id(("said", index))
                 .debug_selector(move || format!("said-{index}"))
@@ -950,8 +918,7 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
                     }
                 }))
                 .child(text),
-    );
-    if chat { div().flex().w_full().justify_center().child(line) } else { line }
+    )
 }
 
 impl MicApp {

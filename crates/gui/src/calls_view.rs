@@ -29,7 +29,9 @@ use xdm100_core::{
 
 const WEEK: u64 = 7 * 24 * 3600;
 /// The chart of a call begins this wide and fills from the left, then uses the full width.
-const FIRST_SECONDS: f64 = 60.;
+/// High enough to compare the calls. More height would not say more.
+const TREND: f32 = 280.;
+const FIRST_SECONDS: f64 = 15.;
 /// Past calls shown before "Show all" is pressed: in a column of their own, and in a small window.
 const FEW: [usize; 2] = [40, 5];
 /// Seconds the button stays lit after a mark.
@@ -141,8 +143,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .tooltip(tip("Close call settings")),
         ))
     });
-    let list = history(app, small, header::low(window), tall, cx);
-    let list = if small { list.flex_none() } else { filled(list) };
+    let list = history(app, small, header::low(window), cx);
+    let list = if small || app.past_calls.is_empty() { list.flex_none() } else { filled(list) };
     let mut main = page::stack().when(!small, |s| s.gap(px(16.)));
     match current {
         Shown::Live(call) => {
@@ -155,14 +157,13 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 if call.notes && header::low(window) {
                     // The marks need the room.
                 } else if call.other_mic.is_none() && app.state.mic.is_some() {
-                    // Most of a picture that filled a high window would be black.
                     let share = tall && app.past_calls.len() > 1;
-                    main = main.child(filled(editors::voice(app)).min_h(px(180.)).when(share, |s| s.max_h(px(480.))));
+                    main = main.child(filled(editors::voice(app)).min_h(px(180.)).max_h(px(300.)));
                     if share {
-                        main = main.child(filled(trend(app, None, false, cx)).min_h(px(240.)));
+                        main = main.child(trend(app, None, false, cx).flex_none().h(px(TREND)));
                     }
                 } else if tall && app.past_calls.len() > 1 {
-                    main = main.child(filled(trend(app, None, false, cx)).min_h(px(240.)));
+                    main = main.child(trend(app, None, false, cx).flex_none().h(px(TREND)));
                 }
             }
         }
@@ -174,7 +175,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                     .and_then(|entry| followup_view::card(app, entry, window, cx));
                 main = main.child(match after {
                     // A few sentences leave most of the column empty: the calls before it stand there.
-                    Some((card, true)) if tall => page::beside(below, followup_view::beside_width(window), [card, filled(trend(app, Some(call.started_unix), !header::huge(window), cx)).min_h(px(300.))]),
+                    Some((card, true)) if tall => page::beside(below, followup_view::beside_width(window), [card, trend(app, Some(call.started_unix), !header::huge(window), cx).flex_none().h(px(TREND))]),
                     Some((card, _)) => page::beside(below, followup_view::beside_width(window), [card]),
                     None => below,
                 });
@@ -286,7 +287,7 @@ pub(crate) fn speaking(call: &Call, muted: bool, there: bool) -> (&'static str, 
 fn live(app: &MicApp, call: &Call, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let small = header::narrow(window);
     let low = header::low(window) || small;
-    let muted = app.muted() && call.other_mic.is_none();
+    let muted = (app.muted() || app.private()) && call.other_mic.is_none();
     let there = call.other_mic.is_some() || app.state.mic.is_some();
     let turn = capital(speaking(call, muted, there).0);
     let with = if call.other_mic.is_some() { "on another microphone".into() } else { format!("with the sound {}", app.sound_name().0) };
@@ -296,7 +297,7 @@ fn live(app: &MicApp, call: &Call, window: &Window, cx: &mut Context<MicApp>) ->
         .flex_wrap()
         .gap_x_6()
         .gap_y_3()
-        .child(side(if muted { "You, muted" } else { "You" }, call.you_talking && !muted && there, you(), if muted || !there { 0.0 } else { call.you_level }))
+        .child(side(if app.private() { "You, private" } else if muted { "You, muted" } else { "You" }, call.you_talking && !muted && there, you(), if muted || !there { 0.0 } else { call.you_level }))
         .child(side("Them", call.them_talking, them(), call.them_level));
     plate(if muted { theme::red() } else { theme::live() })
         .px_5()
@@ -329,7 +330,7 @@ fn live(app: &MicApp, call: &Call, window: &Window, cx: &mut Context<MicApp>) ->
         .child(timeline(&call.talk, call.secs, true, call.notes_from.map(|from| [(from / call.secs.max(0.1)).min(1.) as f32, 1.]), &call.mark_secs)
             .debug_selector(|| "call-timeline".into())
             .flex_none()
-            .h(px(if small { 126. } else if low { 170. } else if page::tall(window) { 280. } else { 250. })))
+            .h(px(if small { 126. } else if low { 150. } else { 190. })))
         .child(side_by_side)
         .child(division(call))
 }
@@ -470,10 +471,9 @@ fn keeping(call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div {
     // The next picture takes the light away again. One comes at least once a second in a call.
     let fresh = last.is_some_and(|at| now.saturating_sub(at) < MARK_LIT);
     let marks = match last.map(when::clock) {
-        None if small => Some("Or press the M key".to_owned()),
-        None => Some("Or press M when something matters".to_owned()),
-        Some(at) if call.marks == 1 => Some(format!("1 mark, at {at}")),
-        Some(at) => Some(format!("{} marks, the last at {at}", call.marks)),
+        None => ("Or press M".to_owned(), 14.),
+        Some(at) if call.marks == 1 => (format!("1 mark, at {at}"), 18.),
+        Some(at) => (format!("{} marks, the last at {at}", call.marks), 18.),
     };
     let look = if fresh { Look::Lit(theme::cream()) } else { Look::InkChosen };
     div()
@@ -490,18 +490,18 @@ fn keeping(call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div {
                 .flex_none(),
         )
         // Not a tip of the button, where it would cover the count while the mouse is still on it.
-        .children(marks.map(|marks| {
-            title(marks, 18.)
+        .child(
+            title(marks.0, marks.1)
                 .id("call-marks")
                 .flex_none()
-                .tooltip(tip("Each mark is a flag on the notes, named afterwards by the words that were just said."))
-        }))
+                .tooltip(tip("Each mark is a flag on the notes, named afterwards by the words that were just said.")),
+        )
+        .child(div().flex_none().w(px(1.)).h(px(30.)).bg(theme::ink().opacity(0.28)))
         .child(
             div()
                 .id("notes-kept")
                 .flex()
-                .flex_1()
-                .when(!small, |s| s.min_w(px(190.)))
+                .flex_none()
                 .items_center()
                 .gap_2()
                 .child(lamp(true, theme::red(), 15.))
@@ -805,7 +805,7 @@ fn capital(name: &str) -> String {
 }
 
 /// The call going on now, then past ones by day.
-fn history(app: &MicApp, small: bool, compact: bool, tall: bool, cx: &mut Context<MicApp>) -> Div {
+fn history(app: &MicApp, small: bool, compact: bool, cx: &mut Context<MicApp>) -> Div {
     let open = match shown(app) {
         Shown::Past(call) => Some(call.started_unix),
         _ => None,
@@ -879,7 +879,7 @@ fn history(app: &MicApp, small: bool, compact: bool, tall: bool, cx: &mut Contex
                 .when(!small && !matches!(shown(app), Shown::Nothing), |s| s.child(settings_button(app, false, cx)))
                 .when(!app.past_calls.is_empty() && app.confirm != Some(Confirm::ClearCalls), |s| {
                     s.child(
-                        button("calls-clear", Some("trash-2"), "Clear", Look::Quiet, cx, |app, _, cx| {
+                        button("calls-clear", Some("trash-2"), "Clear all", Look::Quiet, cx, |app, _, cx| {
                             app.confirm = Some(Confirm::ClearCalls);
                             cx.notify();
                         })
@@ -923,8 +923,8 @@ fn history(app: &MicApp, small: bool, compact: bool, tall: bool, cx: &mut Contex
         }
         let recording = call.recording.as_ref().and_then(|dir| app.recordings.iter().find(|r| &r.dir == dir));
         let name = recording.map_or_else(|| if call.name.is_empty() { short_name(&call.app) } else { &call.name }, |r| undated(&r.name, call.started_unix));
-        let words = call.recording.as_ref().filter(|_| tall).and_then(|dir| app.openings.get(dir));
-        list = list.child(row(i, call, name, words, open == Some(call.started_unix), if compact { None } else { Some(if tall { 40. } else { 24. }) }, cx));
+        let words = call.recording.as_ref().filter(|_| !compact).and_then(|dir| app.openings.get(dir));
+        list = list.child(row(i, call, name, words, open == Some(call.started_unix), if compact || words.is_some() { None } else { Some(24.) }, cx));
     }
     page.child(head)
         .children(clear)
@@ -1235,7 +1235,7 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
                 ))))
                 .child(actions),
         )
-        .when(!folded, |s| s.child(timeline(talk, call.secs, false, recording, &[]).flex_none().h(px(180.))))
+        .when(!folded, |s| s.child(timeline(talk, call.secs, false, recording, &[]).flex_none().h(px(140.))))
         .child(
             div()
                 .flex()
@@ -1287,8 +1287,8 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
         // The text is what the page is for.
         return (facts.flex_none(), Some(filled(notes)));
     }
-    let trend = filled(trend(app, Some(id), false, cx)).min_h(px(230.));
-    (facts.flex_none(), Some(filled(page::stack().gap(px(16.))).child(notes.flex_none()).child(trend.max_h(px(560.)))))
+    let trend = trend(app, Some(id), false, cx).flex_none().h(px(TREND));
+    (facts.flex_none(), Some(filled(page::stack().gap(px(16.))).child(notes.flex_none()).child(trend)))
 }
 
 #[cfg(test)]

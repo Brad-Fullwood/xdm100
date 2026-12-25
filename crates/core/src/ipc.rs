@@ -32,6 +32,9 @@ pub enum Request {
     /// ends by itself with a change of the sound, with a call that starts or ends, and when no client has meters on.
     Try(Option<Preset>),
     Mute(bool),
+    /// Let programs hear nothing while this app still hears the mic. It ends by itself with a call that starts or
+    /// ends, with the mic unplugged, and when no client has meters on.
+    Aside(bool),
     /// Start or stop [`Event::Meters`] for this client.
     Meters(bool),
     /// Have [`Meters::studio`] filled too, which keeps the mic open.
@@ -46,6 +49,8 @@ pub enum Request {
     PadRelease(u8),
     /// Stop all active sound pads and momentary actions.
     PadStopAll,
+    /// Stops the sound of one pad, whatever a press does.
+    PadStop(u8),
     /// Play the sound of this pad once to the user alone, on the Monitor mix, or stop that.
     PadPreview(u8),
     /// Answered with an [`Event::PadSounds`].
@@ -269,6 +274,9 @@ pub struct Listener {
     pub id: u32,
     pub name: String,
     pub hears: Hears,
+    /// It hears the mic itself, without the studio sound or the mixer in between.
+    #[serde(default)]
+    pub plain: bool,
 }
 
 /// A program that is playing sound now.
@@ -305,6 +313,8 @@ pub struct State {
     pub studio: Studio,
     /// The user's own sound, while everyone hears another one for a while.
     pub own: Option<Preset>,
+    /// `None` while programs hear the mic as usual.
+    pub aside: Option<Aside>,
     /// `None` while the mic is not being set up.
     pub tune: Option<Tune>,
     pub compare: CompareState,
@@ -313,6 +323,15 @@ pub struct State {
     pub words: WordsState,
     /// Why the last attempt to reach the mic or audio engine failed.
     pub error: Option<String>,
+}
+
+/// Programs are kept from hearing the mic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Aside {
+    /// Some program can still hear it.
+    Starting,
+    On,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

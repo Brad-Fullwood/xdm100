@@ -42,6 +42,8 @@ pub struct MixEngine {
     pub player: Option<Player>,
     /// Set while the voice set-up listens.
     pub tune: Option<Listener>,
+    /// Programs hear nothing from the mixes.
+    pub silent: bool,
     dsp: HashMap<Source, ChannelDsp>,
     voice_fx: HashMap<Source, VoiceFxProcessor>,
 }
@@ -67,6 +69,7 @@ impl MixEngine {
             take: None,
             player: None,
             tune: None,
+            silent: false,
             dsp: HashMap::new(),
             voice_fx: HashMap::new(),
         }
@@ -279,7 +282,8 @@ impl MixEngine {
                 .cloned()
                 .unwrap_or_else(|| vec![[0.0; 2]; n_frames]);
 
-            if out_cfg.muted || out_cfg.level <= xdm100_core::mixer::FADER.min {
+            let kept_away = self.silent && mix.pipewire_name().is_some() && !mix.is_output();
+            if kept_away || out_cfg.muted || out_cfg.level <= xdm100_core::mixer::FADER.min {
                 bus.fill([0.0, 0.0]);
             } else {
                 let g = db_to_lin(out_cfg.level as f32);

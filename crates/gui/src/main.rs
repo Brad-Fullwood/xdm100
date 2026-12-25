@@ -1,5 +1,6 @@
 //! The XDM-100 window. `xdm100-gui pads` opens it on the Pads page.
 mod app;
+mod aside_view;
 mod assets;
 mod bar;
 mod calls_view;

@@ -714,7 +714,7 @@ fn sounds_can_be_compared_without_their_names(cx: &mut TestAppContext) {
 fn a_take_during_a_call_asks_first(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, OLD, Page::Mic);
     app.update(cx, |app, cx| {
-        let listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100 }];
+        let listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100, plain: false }];
         app.receive(Update::Service(Event::State(State { listeners, ..app.state.clone() })), cx);
     });
     cx.run_until_parked();
@@ -725,6 +725,39 @@ fn a_take_during_a_call_asks_first(cx: &mut TestAppContext) {
     click(cx, "take");
     click(cx, "take-yes");
     assert!(requests(&sent).contains(&Request::Take(true)));
+}
+
+#[gpui::test]
+fn a_take_in_private_waits_until_no_program_hears_it(cx: &mut TestAppContext) {
+    use xdm100_core::ipc::Aside;
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    let reach = |cx: &mut VisualTestContext, plain: bool, aside: Option<Aside>| {
+        app.update(cx, |app, cx| {
+            let listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100, plain }];
+            app.receive(Update::Service(Event::State(State { listeners, aside, ..app.state.clone() })), cx);
+        });
+        cx.run_until_parked();
+    };
+    reach(cx, true, None);
+    click(cx, "compare-sounds");
+    click(cx, "take");
+    click(cx, "take-private");
+    assert_eq!(requests(&sent).last(), Some(&Request::Aside(true)));
+    reach(cx, true, Some(Aside::Starting));
+    assert!(!requests(&sent).contains(&Request::Take(true)), "Teams still hears the mic");
+    assert!(!on_screen(cx, "private"));
+    reach(cx, false, Some(Aside::On));
+    assert!(requests(&sent).contains(&Request::Take(true)));
+    for page in [Page::Mic, Page::Calls, Page::Mixer, Page::Firmware] {
+        app.update(cx, |app, cx| app.open_page(page, cx));
+        cx.run_until_parked();
+        assert!(on_screen(cx, "private"));
+    }
+    requests(&sent);
+    click(cx, "aside-end");
+    assert_eq!(requests(&sent), [Request::Aside(false)]);
+    reach(cx, false, None);
+    assert!(!on_screen(cx, "private"));
 }
 
 #[gpui::test]
@@ -772,6 +805,7 @@ fn an_app_is_given_the_voice_effects(cx: &mut TestAppContext) {
                 id: 155,
                 name: "Brave".into(),
                 hears: Hears::Xdm100,
+                plain: false,
             }];
             app.receive(Update::Service(Event::State(state)), cx);
         });
@@ -1272,7 +1306,7 @@ fn programs_are_added_and_removed(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, OLD, Page::Calls);
     click(cx, "call-app-zoom");
     assert!(!last_calls(&sent).apps.contains("zoom"));
-    let listeners = ["Brave", "Teams"].map(|name| Listener { id: 1, name: name.into(), hears: Hears::Xdm100 });
+    let listeners = ["Brave", "Teams"].map(|name| Listener { id: 1, name: name.into(), hears: Hears::Xdm100, plain: false });
     tell(&app, cx, Event::State(State { listeners: listeners.into(), ..State::default() }));
     assert!(!on_screen(cx, "call-add-Teams"));
     // The program in the call going on may use another name.
@@ -1834,7 +1868,7 @@ fn mixer_opens_on_call_mix_during_a_call_and_respects_user_choice(cx: &mut TestA
     // A call starts while Mixer is open and nobody has touched it: the page follows to the Call mix.
     let mut state = app.read_with(cx, |app, _| app.state.clone());
     state.mixer.enabled = true;
-    state.listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100 }];
+    state.listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100, plain: false }];
     tell(&app, cx, Event::State(state.clone()));
     app.read_with(cx, |app, _| assert_eq!(app.active_mix, Mix::Chat));
     // Leave and open Mixer again while nobody has explicitly picked a mix: opens on Call.
@@ -1861,7 +1895,7 @@ fn callers_strip_pulls_unrouted_call_program_and_puts_left_out_channels_back(cx:
     let callers = Mixer::default().channels.iter().position(|c| c.source == Source::Virtual(Virtual::Chat)).unwrap();
     let mut state = app.read_with(cx, |app, _| app.state.clone());
     state.mixer.enabled = true;
-    state.listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100 }];
+    state.listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100, plain: false }];
     state.apps = vec![AppStream { id: 42, name: "Teams".into(), media: "call".into(), to: None }];
     tell(&app, cx, Event::State(state));
     requests(&sent);
@@ -1892,7 +1926,7 @@ fn dictation_toolbar_stays_put_while_listening_and_shows_elapsed_time(cx: &mut T
     });
     let before = centre(cx, "copy-passages").x;
     words_state(&app, cx, |w| w.dictation = Dictation::Listening);
-    assert!(on_screen(cx, "find-passage") && on_screen(cx, "clear-words"));
+    assert!(!on_screen(cx, "find-passage") && !on_screen(cx, "clear-words"), "nobody looks for old words while talking");
     assert!(on_screen(cx, "dictate-elapsed-0:15") || on_screen(cx, "dictate-elapsed-0:16"));
     assert!((centre(cx, "copy-passages").x - before).abs() < px(2.));
 }

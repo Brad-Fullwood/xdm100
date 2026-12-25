@@ -160,10 +160,8 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let big = page::grand(window);
     let room = f32::from(window.viewport_size().height) - AROUND - less;
     // A sound is easy to cut in a picture of this height, matching the controls beside it. The pads get the rest, in two rows.
-    let picture = if small { if tall { 140. } else { 110. } } else { (room * 0.3).clamp(if low { 70. } else { 84. }, if tall { 260. } else { 215. }) };
-    let high = if small { if tall { 140. } else { 96. } } else { ((room - picture) / 2.0).clamp(if low { 72. } else { 76. }, if big { 360. } else if tall { 230. } else { HIGHEST }) };
-    // On a large monitor the sound that is cut gets some of what the pads leave.
-    let picture = if big { (room - 2.0 * high).clamp(picture, 420.) } else { picture };
+    let picture = if small { if tall { 140. } else { 110. } } else { (room * 0.3).clamp(if low { 70. } else { 84. }, 200.) };
+    let high = if small { if tall { 140. } else { 96. } } else { ((room - picture) / 2.0).clamp(if low { 72. } else { 76. }, if big { 210. } else { HIGHEST }) };
     // There is room for the ready pads on the page. A lower window has them in a menu.
     let cards = width == Width::Large || tall;
     let mut top = vec![head(app, width, low.then(|| banks(app, false, true, cx)), cards, cx)];
@@ -184,7 +182,8 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
                 .child(heard(app, true, cx).flex_none()).child(pads.flex_none()).child(edit.flex_none());
             page::columns().child(page.when(cards, |s| s.child(ready_cards(app, Cards::Columns, cx).flex_none())).scrolls_with("pads-page", &app.pads_fit.scroll))
         }
-        Width::Large => page::columns()
+        Width::Large => div().size_full().flex().justify_center().child(page::columns()
+            .max_w(px(2200.))
             .child(
                 page()
                     .children(top.into_iter().map(|part| part.flex_none()))
@@ -198,7 +197,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
                     .child(ready_cards(app, Cards::Rows, cx).flex_none())
                     .when(big, |s| s.children(others(app, cx)))
                     .scrolls("pads-side"),
-            ),
+            )),
     }
 }
 
@@ -206,13 +205,14 @@ fn used(app: &MicApp, bank: u8) -> bool {
     app.pads.keys().any(|id| id / PADS_PER_BANK == bank)
 }
 
-/// The other banks in use, beside the open one where the window is large: all eight of their pads.
+/// The other banks in use, beside the open one where the window is large: their pads, and the next free one.
 fn others(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
     // Two banks fit under the ready pads. More of them are lower, before the column scrolls.
     let high = if (0..BANKS).filter(|&bank| bank != app.bank && used(app, bank)).count() > 2 { 96. } else { 128. };
     let banks: Vec<Div> = (0..BANKS).filter(|&bank| bank != app.bank && used(app, bank)).map(|bank| {
         let start = bank * PADS_PER_BANK;
-        let row = div().grid().grid_cols(4).gap(px(8.)).children((start..start + PADS_PER_BANK).map(|id| pad(app, id, high, None, false, cx)));
+        let free = (start..start + PADS_PER_BANK).find(|id| !app.pads.contains_key(id));
+        let row = div().grid().grid_cols(4).gap(px(8.)).children((start..start + PADS_PER_BANK).filter(|id| app.pads.contains_key(id) || Some(*id) == free).map(|id| pad(app, id, high, None, false, cx)));
         let open = button(format!("open-bank-{bank}"), None, "Open bank", Look::Quiet, cx, move |app, _, cx| {
             open_bank(app, bank, cx)
         });
@@ -270,10 +270,13 @@ fn ready_pad(id: u8, i: usize, one: (&'static str, u8, Pad), told: Option<String
         .child(icon(glyph, 17., colour))
         .when(told.is_none(), |s| s.child(name.clone()))
         .when_some(told, |s, told| {
+            let there = told.starts_with("On pad");
             s.w_full()
+                .when(there, |s| s.opacity(0.65))
                 .h(px(42.))
                 .child(div().flex_none().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
                 .child(div().flex_1().min_w_0().truncate().text_right().text_size(px(13.5)).text_color(theme::dim()).child(told))
+                .when(there, |s| s.child(icon("check", 14., theme::live()).flex_none()))
         })
 }
 
@@ -403,10 +406,9 @@ fn heard(app: &MicApp, across: bool, cx: &mut Context<MicApp>) -> Div {
             )));
     };
     let missed = mixer_view::not_on_call_mix(app);
-    let mut rows = div().flex().map(|s| if across { s.flex_wrap().flex_1().min_w(px(300.)).items_center().gap_x(px(22.)).gap_y(px(6.)) } else { s.flex_col().gap(px(4.)) });
+    let rows = div().flex().map(|s| if across { s.flex_wrap().flex_1().min_w(px(300.)).items_center().gap_x(px(22.)).gap_y(px(6.)) } else { s.flex_col().gap(px(4.)) });
     // A switch would say that they hear it.
-    if let Some(name) = missed {
-        rows = rows.child(
+    let warning = missed.map(|name| {
             div()
                 .flex()
                 .flex_wrap()
@@ -428,9 +430,8 @@ fn heard(app: &MicApp, across: bool, cx: &mut Context<MicApp>) -> Div {
                             format!("People on a call do not: {name} hears your mic alone.")
                         })),
                 )
-                .children(mixer_view::give_call_mix(app, "pads-to-call", |name| if across { "Use Call mix".into() } else { format!("Switch {name} to the Call mix") }, cx)),
-        );
-    }
+                .children(mixer_view::give_call_mix(app, "pads-to-call", |name| if across { "Use Call mix".into() } else { format!("Switch {name} to the Call mix") }, cx))
+    });
     let called = missed_call(app);
     // They stay in one line, so that none falls under the others by itself.
     let mut switches = div().flex().map(|s| if across { s.flex_none().gap_x(px(22.)) } else { s.flex_col().gap(px(4.)) });
@@ -458,7 +459,7 @@ fn heard(app: &MicApp, across: bool, cx: &mut Context<MicApp>) -> Div {
             })
         }));
     }
-    card.child(rows.child(switches)).child(div().flex().child(button("pads-to-mixer", Some("sliders-vertical"), if across { "How loud" } else { "How loud: open the mixer" }, Look::Quiet, cx, |app, _, cx| {
+    card.child(rows.child(switches).children(warning)).child(div().flex().child(button("pads-to-mixer", Some("sliders-vertical"), if across { "How loud" } else { "How loud: open the mixer" }, Look::Quiet, cx, |app, _, cx| {
         app.open_page(Page::Mixer, cx)
     })))
 }
@@ -733,6 +734,30 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, cx: &mut C
                 .child(div().flex_1().min_w_0().when(low, |s| s.child(name(19.))))
                 .when(on && !low, |s| {
                     s.child(title(if status.preview { "Preview" } else if sample.is_some() { "Playing" } else { "On" }, 17.).min_w_0().truncate())
+                })
+                // A voice or mixer pad stays on until the next press, so its light is there while it is off too.
+                .when(slot.is_some() && sample.is_none(), |s| s.child(lamp(on, if on { theme::ink() } else { colour }, 11.)))
+                .when(on && !status.preview && sample.is_some(), |s| {
+                    s.child(
+                        div()
+                            .id("stop")
+                            .debug_selector(move || format!("pad-stop-{id}"))
+                            .role(Role::Button)
+                            .aria_label("Stop this pad")
+                            .flex_none()
+                            .p_1()
+                            .rounded_sm()
+                            .hover(|s| s.bg(theme::ink().opacity(0.2)))
+                            .tooltip(tip("Stop this pad"))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |app, _, _, cx| {
+                                    app.send(Request::PadStop(id));
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(icon("square", 16., theme::ink())),
+                    )
                 })
                 .when(slot.is_some() && edits, |s| {
                     s.child(

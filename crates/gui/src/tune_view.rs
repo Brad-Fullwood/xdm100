@@ -29,14 +29,14 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
             let part = 1.0 - left / 3.0;
             sheet(0, small, wide, cx)
                 .child(says("Stay quiet for a moment", "It hears your room first: fans, the computer, the street.", small))
-                .children(overheard(app))
+                .children(overheard(app, cx))
                 .child(lights("Listening to the room", part, format!("{:.0} s left", left.ceil())))
                 .child(listening(app, "The room, live", true, small, window))
         }
         Tune::Speak { heard } if *heard < 1.0 => sheet(1, small, wide, cx)
             .child(says("Read this aloud", "Sit where you sit on calls, and talk as loudly as you do there.", small))
             // Before the words, as whoever reads them aloud is heard at once.
-            .children(overheard(app))
+            .children(overheard(app, cx))
             .child(
                 div()
                     .flex()
@@ -270,7 +270,7 @@ fn says(head: impl Into<SharedString>, words: impl Into<SharedString>, small: bo
 }
 
 /// The plain mic goes to every app while it listens, so whoever is in a call should know.
-fn overheard(app: &MicApp) -> Option<Div> {
+fn overheard(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
     let apps = app.hearing();
     let who = match apps.as_slice() {
         [] => return None,
@@ -290,7 +290,8 @@ fn overheard(app: &MicApp) -> Option<Div> {
             .text_color(theme::amber())
             .child(icon("triangle-alert", 20., theme::amber()))
             .child(title(who, 19.))
-            .child(div().flex_1().min_w_0().text_color(theme::text()).child(if apps.len() == 1 { format!("Mute yourself in {}, not here.", apps[0]) } else { "Mute yourself in those apps, not here.".into() })),
+            .child(div().flex_1().min_w_0().text_color(theme::text()).child("Go private, and only this app hears you."))
+            .child(crate::aside_view::keep_out("private-tune", "Go private", Look::Quiet, app, cx)),
     )
 }
 
@@ -520,7 +521,7 @@ fn judged(found: &Finding, waits: bool) -> (Hsla, &'static str) {
         Grade::Good => (theme::live(), "Good"),
         // What the new sound takes care of asks nothing of anyone.
         Grade::Fair if matches!(found.what.as_str(), "Noise" | "Tone" | "S sounds") => {
-            if waits { (theme::amber(), "Will fix") } else { (theme::live(), "Fixed") }
+            if waits { (theme::amber(), "Will be fixed") } else { (theme::live(), "Fixed") }
         },
         // The computer makes up what little is missing, and the lamp beside the gain is green for it too.
         Grade::Fair if found.what == "Level" && found.heard.starts_with("Loud enough") => (theme::live(), "Good"),

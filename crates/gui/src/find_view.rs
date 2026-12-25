@@ -722,7 +722,7 @@ fn line(i: usize, row: Row, on: bool, typed: bool, cx: &mut Context<MicApp>) -> 
         .py(px(6.))
         .rounded_md()
         .cursor_pointer()
-        .when(on, |s| s.bg(theme::raised()))
+        .when(on, |s| s.bg(theme::mix(theme::raised(), theme::amber(), 0.22)))
         // Not when rows move under a mouse that lies still: that would take the choice from the keyboard.
         .on_mouse_move(cx.listener(move |app, _, _, cx| {
             if let Some(find) = app.find.as_mut().filter(|find| find.chosen.as_ref() != Some(&hovered)) {

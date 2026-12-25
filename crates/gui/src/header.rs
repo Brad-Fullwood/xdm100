@@ -237,11 +237,13 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
     let talked: Vec<f32> = levels.iter().copied().filter(|db| *db > GOOD[0]).collect();
     let part = |over: f32| talked.iter().filter(|db| **db > over).count() as f32 / talked.len().max(1) as f32;
     let state = match () {
+        _ if there && app.muted() => Some((theme::dim(), "before mute")),
         _ if !there || talked.len() < 4 => None,
         _ if part(-1.0) > 0.05 => Some((theme::red(), "too loud")),
         _ if part(GOOD[1]) > 0.3 => Some((theme::amber(), "close to too loud")),
-        _ => Some((theme::live(), "right")),
+        _ => Some((theme::live(), "good")),
     };
+    let muted = app.muted();
     let words = |text: &'static str| div().text_size(px(11.5)).line_height(px(14.)).text_color(theme::dim()).child(text);
     div()
         .id("minute")
@@ -255,7 +257,7 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
         .pt(px(5.))
         .rounded_md()
         .bg(theme::well())
-        .tooltip(tip("Your level over the last minute. Green is right, amber is close to too loud, red distorts."))
+        .tooltip(tip("Your level over the last minute. Green is good, amber is close to too loud, red distorts."))
         .child(
             div().h(px(20.)).when(there, |s| {
                 s.child(
@@ -264,6 +266,7 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
                         let wide = (pitch - px(if pitch > px(4.) { 2. } else { 0.8 })).max(px(1.));
                         for (i, db) in levels.iter().rev().enumerate() {
                             let colour = match *db {
+                                _ if muted => theme::text().opacity(0.28),
                                 db if db > -1.0 => theme::red(),
                                 db if db > GOOD[1] => theme::amber(),
                                 db if db > GOOD[0] => theme::live(),
@@ -281,7 +284,7 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
         )
         .child(div().flex().justify_between().mt(px(3.)).child(
             div().flex().items_center().gap_3().child(words("Last minute")).when(wide > 400.0, |s| {
-                s.children([(theme::live(), "right"), (theme::amber(), "close to too loud"), (theme::red(), "distorts")].map(|(colour, name)| {
+                s.children([(theme::live(), "good"), (theme::amber(), "close to too loud"), (theme::red(), "distorts")].map(|(colour, name)| {
                     div().flex().items_center().gap_1().child(div().size(px(7.)).rounded_sm().bg(colour)).child(words(name))
                 }))
             })
@@ -592,12 +595,13 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
             ("phone", head, detail, Some(theme::amber()))
         }
         (Some(call), _) => {
-            let (long, short) = crate::calls_view::speaking(call, muted, there);
+            let (long, short) = crate::calls_view::speaking(call, muted || app.private(), there);
             let time = duration(call.secs);
             let (head, detail) =
                 if small { (time, short.to_owned()) } else { (format!("{} call", call.app), format!("{time}, {long}")) };
             (if muted { "mic-off" } else { "phone" }, head, detail, Some(if !there { theme::amber() } else if muted { theme::text() } else { theme::live() }))
         }
+        (None, []) if app.private() => ("unlink", "Private".to_owned(), "No app hears you".to_owned(), Some(theme::cream())),
         (None, []) => ("users", "No app listens".to_owned(), "It shows here when one does".to_owned(), None),
         (None, more) => {
             let head = if let [one] = more { (*one).to_owned() } else { format!("{} apps", more.len()) };

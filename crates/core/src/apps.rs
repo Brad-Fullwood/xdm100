@@ -86,8 +86,10 @@ pub fn parse_programs(dump: &str) -> serde_json::Result<(Vec<AppStream>, Vec<Lis
     let mut listeners: Vec<Listener> = graph
         .streams("Stream/Input/Audio")
         .filter_map(|(id, props)| {
-            let (from, _) = graph.links.iter().find(|(_, to)| *to == id)?;
-            let from = graph.nodes.get(from)?;
+            let sources = || graph.links.iter().filter(|(_, to)| *to == id).filter_map(|(from, _)| graph.nodes.get(from));
+            let from = sources().next()?;
+            // A program can be linked to the mic and to the studio sound for a moment, see `Introductions`.
+            let plain = sources().any(|from| node_name(from).starts_with(gain::NODE));
             // Level meters and visualisers listen to a playback device.
             if !from["media.class"].as_str()?.starts_with("Audio/Source") {
                 return None;
@@ -100,7 +102,7 @@ pub fn parse_programs(dump: &str) -> serde_json::Result<(Vec<AppStream>, Vec<Lis
             } else {
                 Hears::Other(from["node.description"].as_str().unwrap_or(source).to_owned())
             };
-            Some(Listener { id: id as u32, name: program_name(props).to_owned(), hears })
+            Some(Listener { id: id as u32, name: program_name(props).to_owned(), hears, plain })
         })
         .collect();
     listeners.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
@@ -193,7 +195,7 @@ mod tests {
             link(1, 10), link(2, 11), link(3, 12), link(4, 13), link(1, 14), link(5, 16),
         ]);
         let (_, listeners) = parse_programs(&dump.to_string()).unwrap();
-        let listener = |id, name: &str, hears| Listener { id, name: name.into(), hears };
+        let listener = |id, name: &str, hears| Listener { id, name: name.into(), hears, plain: id == 10 };
         assert_eq!(listeners, vec![
             listener(10, "Brave", Hears::Xdm100),
             listener(12, "OBS", Hears::Other("About webcam".into())),

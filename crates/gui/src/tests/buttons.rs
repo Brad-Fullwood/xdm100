@@ -301,7 +301,7 @@ fn the_mic_check_plays_the_other_ways(cx: &mut TestAppContext) {
 fn a_set_up_in_a_call_waits_for_a_yes(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, OLD, Page::Mic);
     let mut state = app.read_with(cx, |app, _| app.state.clone());
-    state.listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100 }];
+    state.listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100, plain: false }];
     tell(&app, cx, Event::State(state));
     click(cx, "tune");
     assert_eq!(requests(&sent), [], "it asks first");

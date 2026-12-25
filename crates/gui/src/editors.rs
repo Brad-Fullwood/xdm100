@@ -424,7 +424,7 @@ pub fn outcome(app: &MicApp) -> [(&'static str, String, String); 3] {
     let spread = two(&|i| past.spread(|r| r.ends()[i]));
     let mut even = say(spread, apart, "closer, which is good");
     if spread.is_some_and(|[a, b]| (b.round() - a.round()).abs() < 3.0) {
-        even.1 = "Smaller is more even.".into();
+        even.1 = "About the same.".into();
     }
     [("Your words", words.0, words.1), ("Between words", room.0, room.1), ("Gap, loud to soft words", even.0, even.1)]
 }

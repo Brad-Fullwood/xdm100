@@ -466,7 +466,8 @@ pub fn dial_in(
                 .debug_selector(move || format!("{control:?}-value"))
                 .px_1()
                 .rounded_sm()
-                .text_size(px(13.))
+                .text_size(px(14.))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .line_height(px(16.))
                 .whitespace_nowrap()
                 .text_color(skin.text)
@@ -497,7 +498,7 @@ const FADER_MARKS: [f64; 9] = [12.0, 6.0, 0.0, -6.0, -12.0, -24.0, -36.0, -48.0,
 pub fn fader_scale(height: f32) -> Div {
     let place = |db: f64| CAP / 2.0 + (height - CAP) * (1.0 - FADER.position(db) as f32);
     // A low one has no room for all of them.
-    let shown = FADER_MARKS.into_iter().filter(move |db| height > 240.0 || [12.0, 0.0, -12.0, -24.0, -36.0].contains(db));
+    let shown = FADER_MARKS.into_iter().filter(move |db| height > 240.0 || [12.0, 0.0, -12.0, -24.0, -36.0, -60.0].contains(db));
     div().relative().flex_none().w(px(24.)).h(px(height)).children(shown.map(|db| {
         div()
             .absolute()

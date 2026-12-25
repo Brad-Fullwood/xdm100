@@ -218,15 +218,14 @@ fn a_large_monitor_lists_both_kinds_beside_the_text(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn words_are_chosen_in_the_chat_of_a_large_monitor(cx: &mut TestAppContext) {
+fn words_are_chosen_in_the_text_of_a_large_monitor(cx: &mut TestAppContext) {
     let (app, _, cx) = open_with(cx, call());
     cx.simulate_resize(size(px(3052.), px(1648.)));
     cx.run_until_parked();
     let (them, you) = (cx.debug_bounds("said-0").unwrap(), cx.debug_bounds("said-1").unwrap());
-    assert!(them.left() < you.left() && them.right() < you.right(), "you stand on the right");
-    let last = point(you.right() - px(20.), you.bottom() - px(20.));
-    cx.simulate_click(last, Modifiers::default());
-    app.read_with(cx, |app, _| assert_eq!(app.reading.chosen, Some(((1, 9), (1, 9)))));
+    assert_eq!(them.left(), you.left(), "one list for both");
+    cx.simulate_click(point(you.left() + px(8.), you.top() + px(12.)), Modifiers::default());
+    app.read_with(cx, |app, _| assert_eq!(app.reading.chosen, Some(((1, 0), (1, 0)))));
 }
 
 #[gpui::test]

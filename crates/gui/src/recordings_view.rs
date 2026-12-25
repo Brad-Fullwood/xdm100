@@ -49,7 +49,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         let after = followup_view::card(app, entry, window, cx).map(|(card, _)| card);
         let side: Vec<Div> = if huge {
             let pair = div().flex().flex_none().gap(px(16.)).children(share.map(|s| s.flex_1().min_w_0())).child(about(entry, cx).flex_1().min_w_0());
-            after.map(filled).into_iter().chain([pair]).collect()
+            after.into_iter().chain([pair]).collect()
         } else {
             // The facts stand under the name. Only a recording that kept the plain voice has more to say.
             let more = entry.voice_file.is_some().then(|| about(entry, cx).flex_none());
@@ -80,16 +80,18 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .child(title("Nothing recorded yet", 28.))
             .child(note("Press the red button, say something, and press it again. It shows up here.")),
     };
+    // A long text scrolls in what is left of the window. Without one the panel ends where its words end.
+    let main = if app.reading.is_bare() && !making { main.flex_none() } else { filled(main) };
     // A copy of what is still being recorded cannot be made.
     let share = entry.filter(|_| !making && !compact).map(|entry| share(app, entry, width == Width::Middle, cx));
     match width {
-        Width::Small => page::stack().child(recorder(app, true, cx)).child(if !making && (app.list_open || (entry.is_none() && !app.recordings.is_empty())) { shelf(app, true, window, cx) } else { main }),
+        Width::Small => page::stack().child(recorder(app, true, cx)).child(if !making && (app.list_open || (entry.is_none() && !app.recordings.is_empty())) { shelf(app, true, window, cx) } else { main.flex_none() }),
         Width::Middle => page::columns()
             .child(library_column(app, window, cx))
-            .child(page::column("library-main", None).child(filled(main)).children(share.map(Styled::flex_none)).scrolls("library-main")),
+            .child(page::column("library-main", None).child(main).children(share.map(Styled::flex_none)).scrolls("library-main")),
         Width::Large => page::columns()
             .child(library_column(app, window, cx))
-            .child(page::column("library-main", None).child(filled(main)).scrolls("library-main"))
+            .child(page::column("library-main", None).child(main).scrolls("library-main"))
             .children(share.zip(entry).map(|(share, entry)| {
                 page::column("library-share", Some(330.)).child(share.flex_none()).child(about(entry, cx).flex_none()).scrolls("library-share")
             })),
@@ -103,7 +105,7 @@ fn wave_height(app: &MicApp, width: Width, window: &Window) -> f32 {
         return usual;
     }
     // What the strip, the heading, the play row and the offer of a transcript take.
-    (f32::from(window.viewport_size().height) - 470.).clamp(usual, 420.)
+    (f32::from(window.viewport_size().height) - 470.).clamp(usual, 280.)
 }
 
 /// Recording and all recordings, beside what is open.
@@ -834,10 +836,13 @@ fn shelf(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -
                         .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(entry.name.clone()))
                         .child(div().text_size(px(13.)).text_color(soft).child(format!("{}, {}", when::clock(entry.created_unix), duration(entry.duration_secs)))),
                 )
-                .children(app.openings.get(&entry.dir).filter(|_| roomy).map(|words| {
+                .children(app.openings.get(&entry.dir).filter(|_| !small).map(|words| {
                     div().w_full().truncate().text_size(px(13.5)).line_height(px(18.)).text_color(soft).child(words.clone())
                 }))
-                .child(div().w_full().h(px(if roomy { 32. } else { 22. })).child(waveform(entry.peaks.clone(), None, soft, vec![], vec![]))),
+                // The first words tell one recording from the next. The wave stands in where there is no text.
+                .when(small || !app.openings.contains_key(&entry.dir), |s| {
+                    s.child(div().w_full().h(px(22.)).child(waveform(entry.peaks.clone(), None, soft, vec![], vec![])))
+                }),
         );
     }
     let some = app.recordings.len() > 1;

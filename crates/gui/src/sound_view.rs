@@ -1,6 +1,7 @@
 //! The Sound page: every step the voice passes, in its true order, with the light running through
 //! them. Under it the mic, the editor of the open step, and the saved sounds.
 use crate::{
+    aside_view,
     bar::Scrolls,
     app::{Confirm, InputField, MicApp},
     controls::{Look, blocked, button, choices, format as shown, icon, note, on_rack, panel, tip, title, toggle},
@@ -569,7 +570,7 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
             .child(blocked("tune", if small { "Set up" } else { "Set up my voice" }, why))
     } else if app.confirm == Some(Confirm::TuneInCall) && !busy {
         let who = app.hearing().join(" and ");
-        let words = if small { format!("{who} will hear this.") } else { format!("{who} will hear you during the set-up. Mute yourself in {who}, but leave this mic live.") };
+        let words = if small { format!("{who} will hear this.") } else { format!("{who} will hear you during the set-up, unless you start in private.") };
         return row
             .px_3()
             .py(px(5.))
@@ -579,7 +580,8 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
             .border_color(theme::amber())
             .child(icon("triangle-alert", 20., theme::amber()).flex_none())
             .child(title(words, if small { 16. } else { 18. }).flex_1().min_w_0().truncate())
-            .child(button("tune-yes", None, "Start", Look::Lit(theme::amber()), cx, |app, _, _| tune_view::begin(app)))
+            .child(aside_view::keep_out("tune-private", if small { "In private" } else { "Start in private" }, Look::Lit(theme::amber()), app, cx))
+            .child(button("tune-yes", None, "Let them hear it", Look::Quiet, cx, |app, _, _| tune_view::begin(app)))
             .child(button("tune-no", None, "Not now", Look::Quiet, cx, |app, _, cx| {
                 app.confirm = None;
                 cx.notify();
@@ -621,6 +623,7 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
             "Read a few lines aloud. It listens to your room and your voice, and sets the gain, the equaliser and \
              the rest to match. You can go back.",
         )))
+        .when(!small && !app.hearing().is_empty(), |s| s.child(aside_view::keep_out("private-on", "Go private", Look::Quiet, app, cx)))
     };
     let back = app.going_back(false);
     let says = back.clone().filter(|_| roomy && !busy).map(|what| {

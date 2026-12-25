@@ -83,6 +83,8 @@ fn main() -> Result<()> {
                 .muted;
             print_state(&ask(Request::Mute(!muted))?)
         }
+        // It ends with the window, as only the window says that nobody hears you.
+        ["private", on @ ("on" | "off")] => print_state(&ask(Request::Aside(*on == "on"))?),
         ["gain"] => {
             println!("{:.1}", gain_source()?.gain_db);
             Ok(())

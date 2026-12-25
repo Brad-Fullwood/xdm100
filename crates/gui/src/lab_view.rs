@@ -98,8 +98,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
 const PAUSE: f32 = 0.3;
 /// On a low window the landscape takes at most this part of it, so that Play and the dials under it stay in sight.
 const SHARE: f32 = 0.42;
-/// Less on a laptop with a recording, so that the first measurements are in sight too.
-const SHARE_LOW: f32 = 0.25;
+/// Less on a laptop with a recording, so that the dials and the first measurements are in sight too.
+const SHARE_LOW: f32 = 0.33;
+const SHARE_LOWEST: f32 = 0.25;
 
 /// On half of a large monitor, where the dials and the measurements stand under it in one narrow column.
 const HALF: f32 = 360.;
@@ -108,7 +109,7 @@ fn stage_height(live: bool, half: bool, window: f32) -> f32 {
     if half && !live {
         return HALF;
     }
-    let share = if live || window > 1300. { SHARE } else { SHARE_LOW };
+    let share = if live || window > 1300. { SHARE } else if window > 900. { SHARE_LOW } else { SHARE_LOWEST };
     (if live { TALL_LIVE } else { TALL }).min((window * share).max(196.))
 }
 
@@ -136,7 +137,8 @@ fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         }
     });
     
-    page::filled(div())
+    div()
+        .flex_none()
         .relative()
         // In a narrow window more height would only be black above it.
         .when(Width::of(window) == Width::Small, |s| s.max_h(px(330.)))
@@ -298,7 +300,7 @@ fn sample(there: bool, cx: &mut Context<MicApp>) -> impl IntoElement {
     if !there {
         return blocked("lab-record", "Record a sample", "The mic is not connected");
     }
-    button("lab-record", Some("circle"), "Record a sample", Look::Lit(theme::amber()), cx, |app, _, cx| {
+    button("lab-record", Some("circle"), "Record a sample", Look::Quiet, cx, |app, _, cx| {
         app.play_taste(false, cx);
         app.go_live(true, cx);
         app.start_recording(Tracks::Stereo, Some("Voice sample".into()));
@@ -504,14 +506,15 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], others: Option<&
         window.paint_quad(fill(line, theme::text().opacity(0.22)));
         paint_text(name.into(), 14.5, theme::dim(), [clear, y - 9.0], window, cx);
     }
-    if live {
+    {
         // How loud a height is, over the corner at the back. On the other side than the pitches, so that nobody reads
         // the two as one scale.
         let mut under = f32::MAX;
         for db in [-50.0, -35.0, -20.0] {
             let [x, y] = on(0.0, 0.0, crate::landscape::rise(db));
-            // The heading stands in this corner.
-            if under - y < 20.0 || y < top + 82.0 {
+            // The heading of a live picture stands in this corner, and the pitch of a recording has its own name.
+            let pitch = on(0.0, 0.0, crate::landscape::MELODY)[1];
+            if under - y < 20.0 || (live && y < top + 82.0) || (!live && (pitch - y).abs() < 20.0) {
                 continue;
             }
             under = y;
@@ -522,6 +525,8 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], others: Option<&
             window.paint_quad(fill(line, theme::text().opacity(0.16)));
             paint_text(text, 13.0, theme::dim(), [left + 18.0, y - 8.0], window, cx);
         }
+    }
+    if live {
         let [x, y] = on(1.0, 1.0, 0.0);
         let text: SharedString = "Now".into();
         let wide = text_width(&text, 16.0, window);
@@ -1078,6 +1083,8 @@ fn tone(study: &Study, theirs: bool) -> Div {
     };
     let says = if theirs { of_them(&says) } else { says };
     let early = !study.portrait.is_enough();
+    // Ten dB each way, unless this voice goes further.
+    let reach: f32 = if tone.iter().any(|(_, v)| v.iter().any(|db| db.abs() > 11.0)) { 20.0 } else { 10.0 };
     let graph = canvas(|_, _, _| (), move |area, (), window, cx| {
         // The names of the levels stand left of the curves.
         const NAMES: f32 = 62.0;
@@ -1087,13 +1094,13 @@ fn tone(study: &Study, theirs: bool) -> Div {
         let (low, high) = (tone[0].0.ln(), tone[tone.len() - 1].0.ln());
         let at = |freq: f32, db: f32| {
             let x = area.left() + px(NAMES + (freq.ln() - low) / (high - low) * wide);
-            let y = area.top() + (area.size.height - px(FEET)) * (0.5 - db.clamp(-20.0, 20.0) / 46.0);
+            let y = area.top() + (area.size.height - px(FEET)) * (0.5 - (db / reach).clamp(-1.1, 1.1) / 2.4);
             point(x, y)
         };
         // Within 3 dB nobody would call it different.
         let usual = Bounds::from_corners(at(tone[0].0, 3.0), at(tone[tone.len() - 1].0, -3.0));
         window.paint_quad(fill(usual, theme::text().opacity(0.09)));
-        for db in [-20.0, -10.0, 0.0, 10.0, 20.0] {
+        for db in [-1.0, -0.5, 0.0, 0.5, 1.0].map(|part| part * reach) {
             let place = at(tone[0].0, db);
             let line = Bounds::new(place, size(px(wide), px(1.)));
             window.paint_quad(fill(line, theme::text().opacity(if db == 0.0 { 0.22 } else { 0.08 })));
@@ -1111,7 +1118,7 @@ fn tone(study: &Study, theirs: bool) -> Div {
             }
         }
         for (freq, name) in [(100.0, "100 Hz"), (300.0, "300"), (1000.0, "1 kHz"), (3000.0, "3 kHz"), (8000.0, "8 kHz")] {
-            let place = at(freq, -20.0);
+            let place = at(freq, -reach);
             paint_text(name.into(), 13.5, theme::dim(), [f32::from(place.x) + 4.0, f32::from(area.bottom()) - 19.0], window, cx);
         }
     });

@@ -28,12 +28,14 @@ pub use xdm100_core::gain::LINK_GROUP;
 pub struct FilterSound {
     pub studio: Studio,
     pub voice: Voice,
+    /// Programs hear nothing.
+    pub silent: bool,
 }
 
 impl FilterSound {
     /// Programs have to hear something else than the plain mic.
     pub fn is_active(&self) -> bool {
-        self.studio.is_active() || self.voice.is_active()
+        self.silent || self.studio.is_active() || self.voice.is_active()
     }
 }
 
@@ -152,6 +154,9 @@ impl StudioFilter {
                             for (to, [l, r]) in mono.iter_mut().zip(&both) {
                                 *to = ((l + r) / 2.0).clamp(-1.0, 1.0);
                             }
+                        }
+                        if now.silent {
+                            mono.fill(0.0);
                         }
                         let mut ready = ready.lock().unwrap();
                         ready.extend(&mono);

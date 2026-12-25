@@ -397,6 +397,10 @@ impl PadEngine {
         }
     }
 
+    pub fn stop(&mut self, id: u8) {
+        self.stop_sound(id, false);
+    }
+
     pub fn stop_all(&mut self) {
         self.preview = None;
         self.playing.clear();

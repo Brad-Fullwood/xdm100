@@ -583,9 +583,9 @@ fn paint_curves(area: Bounds<Pixels>, bands: &[Band; 5], on: bool, selected: usi
         ));
     }
     let strength = if on { 1.0 } else { 0.45 };
-    paint_area(area, &gains(&bands[selected..=selected], reach), 0.5, band_colour(selected).opacity(0.28 * strength), window);
+    paint_area(area, &gains(&bands[selected..=selected], reach), 0.5, band_colour(selected).opacity(0.42 * strength), window);
     // What the chosen point does by itself, and a stem from every point to the line they make together.
-    paint_line(area, &gains(&bands[selected..=selected], reach), 1.6, band_colour(selected).opacity(0.9 * strength), window);
+    paint_line(area, &gains(&bands[selected..=selected], reach), 2.4, band_colour(selected).opacity(0.9 * strength), window);
     for (i, band) in bands.iter().enumerate().filter(|(_, b)| b.on) {
         let sum = bands.iter().map(|b| b.gain_at(band.freq, RATE)).sum();
         let [own, all] = [band.gain, sum].map(|gain| area.bottom() - area.size.height * height(gain, reach).clamp(0.0, 1.0));

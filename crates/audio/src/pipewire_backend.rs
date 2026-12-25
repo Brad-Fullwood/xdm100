@@ -83,9 +83,11 @@ enum EngineCmd {
     SetStudio(Studio),
     /// Somebody looks at the spectrum.
     Watch(bool),
+    Silence(bool),
     PadPress(u8),
     PadRelease(u8),
     PadStopAll,
+    PadStop(u8),
     PadPreview(u8),
     RecordStart {
         tracks: Tracks,
@@ -228,6 +230,11 @@ impl AudioHandle {
         let _ = self.tx.send(EngineCmd::SetStudio(studio));
     }
 
+    /// Programs hear nothing of this app, while everything in it goes on.
+    pub fn silence(&self, on: bool) {
+        let _ = self.tx.send(EngineCmd::Silence(on));
+    }
+
     pub fn watch(&self, on: bool) {
         let _ = self.tx.send(EngineCmd::Watch(on));
     }
@@ -262,6 +269,10 @@ impl AudioHandle {
 
     pub fn pad_preview(&self, id: u8) {
         let _ = self.tx.send(EngineCmd::PadPreview(id));
+    }
+
+    pub fn pad_stop(&self, id: u8) {
+        let _ = self.tx.send(EngineCmd::PadStop(id));
     }
 
     pub fn pad_stop_all(&self) {
@@ -959,12 +970,14 @@ fn run_pipewire_loop(
                 }
                 EngineCmd::SetPads(pads) => st.engine.pads.set_pads(pads),
                 EngineCmd::SetStudio(studio) => st.engine.studio = studio,
+                EngineCmd::Silence(on) => st.engine.silent = on,
                 EngineCmd::Watch(on) => {
                     st.engine.chain.watched = on;
                     update_streams(&core, &mut st);
                 }
                 EngineCmd::PadPress(id) => st.engine.pads.press(id),
                 EngineCmd::PadRelease(id) => st.engine.pads.release(id),
+                EngineCmd::PadStop(id) => st.engine.pads.stop(id),
                 EngineCmd::PadStopAll => st.engine.pads.stop_all(),
                 EngineCmd::PadPreview(id) => st.engine.pads.preview(id),
                 EngineCmd::RecordStart { tracks, name } => {
@@ -1096,7 +1109,7 @@ fn run_pipewire_loop(
         move |_| {
             let mut st = state.borrow_mut();
             let now = Instant::now();
-            let sound = FilterSound { studio: st.engine.studio.clone(), voice: st.engine.voice() };
+            let sound = FilterSound { studio: st.engine.studio.clone(), voice: st.engine.voice(), silent: st.engine.silent };
             let engine = &st.engine;
             let checks = engine.check.is_some() || engine.tune.is_some() || engine.take.is_some();
             let pads = !engine.mixer.enabled && engine.pads.is_busy();

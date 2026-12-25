@@ -62,6 +62,8 @@ pub enum Do {
     /// Stop the notes and keep them.
     KeepNotes,
     Mark,
+    /// Show a notification.
+    Tell { title: String, text: String },
     List,
     Clear,
     /// The past call that started then.
@@ -395,6 +397,9 @@ impl Calls {
                 self.look();
             }
             Do::Muted(muted) => self.muted = muted,
+            Do::Tell { title, text } => {
+                let _ = self.desktop.send(Ask::Notify { title, text });
+            }
             Do::Mic(there) => self.tell_of_connection(there),
             Do::Paused(players) => {
                 if let Some(live) = self.live.as_mut().filter(|l| l.is_call) {

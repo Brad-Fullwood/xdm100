@@ -109,7 +109,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .child(note("It delays your voice by 62 milliseconds, too little to notice in a call.").max_w_full());
     let tall = page::tall(window);
     let shows_log = !small && (tall || width == Width::Large);
-    let log = (!shows_log && app.show_log).then(|| lately(app, false, false, cx));
+    let log = (!shows_log && app.show_log).then(|| lately(app, false, cx));
     let state = std::iter::once(first).chain(update).chain([health(app, small, !shows_log, cx)]).chain(log);
     let sound = [computer, knob, recordings(app, cx), speech(app, cx)];
     // Folded, one card stands for both kinds of keys.
@@ -120,46 +120,26 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     if small {
         return page::stack().children(state).children(sound).children(help.into_iter().flatten());
     }
-    // Every panel is as high as what it holds. Only the log takes the room that is left.
+    // Every panel is as high as what it holds, at every size, and the log gives way when there is no room for all of it.
     let stand = |id: &'static str, width: Option<f32>, parts: Vec<Div>| page::column(id, width).children(parts.into_iter().map(|p| p.flex_none()));
-    if tall {
-        // The last card of a short column runs on to the foot of the longest one.
-        let column = |mut parts: Vec<Div>| {
-            let last = parts.pop().map(page::filled);
-            div().flex().flex_col().flex_1().min_w_0().gap_4().children(parts.into_iter().map(|p| p.flex_none())).children(last)
-        };
-        let [keys, commands, about] = help;
-        // How it is, what is set, and what is only read. Half a monitor has the keys under how it is.
-        let columns = if width == Width::Large {
-            let [computer, knob, recordings, speech] = sound;
-            let set = [computer, knob, recordings].into_iter().chain(about).collect();
-            vec![column(state.chain([speech]).collect()), column(set), column(keys.into_iter().chain(commands).collect())]
-        } else {
-            vec![column(state.chain(keys).collect()), column(sound.into_iter().chain(commands).chain(about).collect())]
-        };
-        // The log stands under them and takes the height that is left.
-        return div().size_full().flex().justify_center().child(
-            page::column("settings-main", None).max_w(px(2400.))
-                .child(div().flex().flex_none().gap_4().children(columns))
-                .child(lately(app, true, width == Width::Large, cx)).scrolls("settings-main"),
-        );
-    }
     if width == Width::Middle {
         // Split evenly at 1280x800 so neither column overflows while the other sits half empty.
         let [computer, knob, recordings, speech] = sound;
         let left = state.chain([computer]).collect();
         let right = [recordings, speech, knob].into_iter().chain(help.into_iter().flatten()).collect();
         return page::columns()
-            .child(stand("settings-main", None, left).scrolls("settings-main"))
+            .child(stand("settings-main", None, left).children(shows_log.then(|| lately(app, true, cx))).scrolls("settings-main"))
             .child(stand("settings-keys", Some(500.), right).scrolls("settings-keys"));
     }
-    let state = stand("settings-main", None, state.collect()).child(lately(app, true, false, cx)).scrolls("settings-main");
+    let state = stand("settings-main", None, state.collect()).child(lately(app, true, cx)).scrolls("settings-main");
     let [keys_card, commands_card, about_card] = help;
     let middle = sound.into_iter().chain(about_card).collect();
-    page::columns()
+    let columns = page::columns()
+        .max_w(px(2400.))
         .child(state)
         .child(stand("settings-sound", None, middle).scrolls("settings-sound"))
-        .child(stand("settings-keys", Some(440.), [keys_card, commands_card].into_iter().flatten().collect()).scrolls("settings-keys"))
+        .child(stand("settings-keys", Some(440.), [keys_card, commands_card].into_iter().flatten().collect()).scrolls("settings-keys"));
+    div().size_full().flex().justify_center().child(columns)
 }
 
 /// Whether a line from the service log looks like a problem worth filtering to.
@@ -230,19 +210,14 @@ fn save_log_button(cx: &mut Context<MicApp>) -> Stateful<Div> {
 const NEWEST: usize = 60;
 
 /// What the program in the background wrote down, newest first. Problems alone take only the height they need.
-/// The rest `fills` the height that is left, or has one of its own among other cards.
-/// With `abreast` the days stand beside each other, as a line of the log is short.
-fn lately(app: &MicApp, fills: bool, abreast: bool, cx: &mut Context<MicApp>) -> Div {
+/// Where it `may_shrink` it is as high as its lines while there is room, and has a height of its own among other cards.
+fn lately(app: &MicApp, may_shrink: bool, cx: &mut Context<MicApp>) -> Div {
     let problems = app.log_problems;
-    let mut days: Vec<Vec<Div>> = vec![vec![]];
+    let mut rows: Vec<Div> = vec![];
     let mut last_day = String::new();
     for (i, (when, says)) in app.facts.lately.iter().enumerate().filter(|(i, (_, says))| if problems { is_problem(says) } else { *i < NEWEST }) {
         let (day, clock) = log_day_time(when);
         if !day.is_empty() && day != last_day {
-            if abreast && !last_day.is_empty() {
-                days.push(vec![]);
-            }
-            let rows = days.last_mut().expect("starts with one");
             rows.push(
                 div()
                     .flex_none()
@@ -256,7 +231,7 @@ fn lately(app: &MicApp, fills: bool, abreast: bool, cx: &mut Context<MicApp>) ->
             last_day = day;
         }
         let warn = is_problem(says);
-        days.last_mut().expect("starts with one").push(
+        rows.push(
             div()
                 .debug_selector(move || format!("log-line-{i}"))
                 .flex()
@@ -279,22 +254,19 @@ fn lately(app: &MicApp, fills: bool, abreast: bool, cx: &mut Context<MicApp>) ->
         app.log_problems = !problems;
         cx.notify();
     });
-    let empty = days.iter().all(Vec::is_empty);
-    let whole = !problems && fills;
+    let empty = rows.is_empty();
+    let whole = !problems && may_shrink;
     let list = div()
         .id("lately")
         .debug_selector(|| "lately".into())
         .flex()
         .flex_col()
         .w_full()
-        .map(|s| if whole { s.h_full().pb_6() } else { s.max_h(px(if fills { 520. } else { 380. })).pb_1() })
+        .map(|s| if whole { s.flex_initial().min_h_0().pb_6() } else { s.max_h(px(if may_shrink { 520. } else { 380. })).pb_1() })
         .px_3()
         .pt_1()
         .text_size(px(14.5))
-        .map(|s| {
-            let columns = days.into_iter().map(|rows| div().flex().flex_col().flex_1().min_w_0().children(rows));
-            s.child(div().flex().flex_none().gap(px(36.)).children(columns))
-        })
+        .child(div().flex().flex_col().flex_none().children(rows))
         .when(empty, |s| s.child(div().py_2().child(note(empty_note))))
         .scrolls("lately");
     let fade = div()
@@ -305,7 +277,7 @@ fn lately(app: &MicApp, fills: bool, abreast: bool, cx: &mut Context<MicApp>) ->
         .h(px(26.))
         .bg(linear_gradient(180., linear_color_stop(theme::well().opacity(0.0), 0.), linear_color_stop(theme::well(), 1.)));
     panel()
-        .map(|s| if whole { s.flex_1().min_h(px(240.)) } else { s.flex_none() })
+        .map(|s| if whole { s.flex_initial().min_h(px(240.)) } else { s.flex_none() })
         .child(
             div()
                 .flex()
@@ -327,7 +299,7 @@ fn lately(app: &MicApp, fills: bool, abreast: bool, cx: &mut Context<MicApp>) ->
         .child(
             div()
                 .relative()
-                .when(whole, |s| s.flex_1().min_h_0())
+                .when(whole, |s| s.flex().flex_col().flex_initial().min_h_0())
                 .rounded_md()
                 .bg(theme::well())
                 .overflow_hidden()
@@ -406,14 +378,14 @@ fn health(app: &MicApp, small: bool, with_log: bool, cx: &mut Context<MicApp>) -
     };
     // What takes the most work can be turned down or off, which is the one thing to do about it here.
     let lighter = (state == bad && app.studio.on && app.studio.clean.on).then(|| {
-        button("lighter", None, "Open De-noise", Look::Quiet, cx, |app, _, cx| {
+        button("lighter", None, "Turn De-noise down", Look::Quiet, cx, |app, _, cx| {
             app.step = Part::Clean;
             app.open_page(Page::Mic, cx);
         })
         .flex_none()
         .tooltip(tip("Noise removal needs the most work of all steps. Turned off, a busy computer keeps up more easily."))
     });
-    let dropouts = row(state, "Dropouts", told).children(lighter).debug_selector(move || format!("kept-{}", state.0));
+    let dropouts = row(state, if kept.breaks == 0 && kept.noisy > 0 { "Noise" } else { "Dropouts" }, told).children(lighter).debug_selector(move || format!("kept-{}", state.0));
     let model = if app.state.words.model == Model::Ready {
         row(good, "Speech to text", "Ready. 25 languages, on this computer only.".into())
     } else {
@@ -951,7 +923,7 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
         ))
         .child(step(
             2,
-            "Test run",
+            "Test run, optional",
             if app.rehearsed { Step::Done } else { after(check.cached && !up_to_date) },
             "Does the whole update on a pretend mic inside this computer. Your mic is not touched. \
              You can skip it."

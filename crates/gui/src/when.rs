@@ -11,6 +11,11 @@ pub fn clock(unix: u64) -> String {
     local(unix).strftime("%H:%M").to_string()
 }
 
+/// "14:05:32".
+pub fn clock_seconds(unix: u64) -> String {
+    local(unix).strftime("%H:%M:%S").to_string()
+}
+
 /// "Today", "Yesterday" or "Monday 21 December".
 pub fn day(unix: u64) -> String {
     day_from(&local(unix), &Zoned::now())

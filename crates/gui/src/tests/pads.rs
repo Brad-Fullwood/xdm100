@@ -106,7 +106,7 @@ fn the_sound_of_a_pad_is_heard_alone(cx: &mut TestAppContext) {
 fn on_a_call(app: &Entity<MicApp>, cx: &mut VisualTestContext) {
     let mut state = app.read_with(cx, |app, _| app.state.clone());
     state.mixer.enabled = true;
-    state.listeners = [155, 156].map(|id| Listener { id, name: "Teams".into(), hears: Hears::Xdm100 }).to_vec();
+    state.listeners = [155, 156].map(|id| Listener { id, name: "Teams".into(), hears: Hears::Xdm100, plain: false }).to_vec();
     tell(app, cx, Event::State(state));
 }
 

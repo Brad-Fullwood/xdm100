@@ -285,6 +285,15 @@ mod tests {
         assert!(rms(&out.mixes[&Mix::Chat]) > 0.15);
         assert!(rms(&out.mixes[&Mix::Monitor]) > 0.15);
 
+        // While trying things in private, programs get silence and the person's own speakers and recording go on.
+        engine.silent = true;
+        let out = settle(&mut engine, &inputs);
+        assert!([Mix::Chat, Mix::Stream].iter().all(|mix| out.mixes[mix].iter().all(|f| *f == [0.0; 2])));
+        assert!(rms(&out.mixes[&Mix::Monitor]) > 0.15 && rms(&out.mixes[&Mix::Recording]) > 0.15);
+        engine.silent = false;
+        let out = settle(&mut engine, &inputs);
+        assert!(rms(&out.mixes[&Mix::Chat]) > 0.15);
+
         // 2. Sound pad plays audio into Stream.
         engine.pads.press(0);
         let mut silent_inputs = HashMap::new();

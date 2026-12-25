@@ -1,6 +1,7 @@
 //! Comparing sounds: talk once, and hear the same words through every sound. A click or a number key switches while
 //! it plays, in the middle of a word.
 use crate::{
+    aside_view,
     app::{Confirm, MicApp, Whole},
     controls::{Look, blocked, button, choices, icon, lamp, note, on_rack, panel, tip, title, toggle},
     header,
@@ -175,7 +176,7 @@ impl MicApp {
         }
     }
 
-    fn begin_take(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn begin_take(&mut self, cx: &mut Context<Self>) {
         self.confirm = None;
         self.change_compare(cx, |c| (c.playing, c.waits) = (false, true));
         self.send(Request::Take(true));
@@ -348,9 +349,10 @@ fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicAp
                     .flex_1()
                     .min_w(px(200.))
                     .child(title(format!("{who} will hear you say this"), if small { 18. } else { 22. }))
-                    .child(note("In a call? Mute yourself in that app first, not here. This app needs to hear you.")),
+                    .child(note("In private, only this app hears you.")),
             )
-            .child(button("take-yes", Some("circle"), "Start", Look::Lit(theme::amber()), cx, |app, window, cx| {
+            .child(aside_view::keep_out("take-private", "Start in private", Look::Lit(theme::amber()), app, cx))
+            .child(button("take-yes", None, "Let them hear it", Look::Quiet, cx, |app, window, cx| {
                 window.focus(&app.ground, cx);
                 app.begin_take(cx)
             }))

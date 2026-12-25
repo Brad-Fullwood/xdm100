@@ -1,4 +1,5 @@
 //! One daemon owns the XDM-100 HID interface, PipeWire virtual mixer, SMART Pads and recorder.
+mod aside;
 mod compare;
 mod trial;
 mod tune;
@@ -104,6 +105,8 @@ struct Service {
     watching: bool,
     setup: tune::Setup,
     compare: compare::Compare,
+    /// Since when the programs should hear nothing, or when they last did.
+    aside_since: Instant,
     tuned_tx: Sender<tune::Tuned>,
     tuned_rx: Receiver<tune::Tuned>,
     calls: Option<(Sender<Do>, Receiver<News>)>,
@@ -217,6 +220,7 @@ pub fn run() -> Result<()> {
         watching: false,
         setup: tune::Setup::default(),
         compare: compare::Compare::default(),
+        aside_since: Instant::now(),
         tuned_tx,
         tuned_rx,
         calls: calls_thread,
@@ -242,6 +246,7 @@ pub fn run() -> Result<()> {
         if metering {
             service.read_meters();
         } else {
+            service.end_aside("The XDM-100 window was closed.");
             service.set_apps(Programs::default());
             // The window that asked for it has closed.
             if service.state.own.is_some() {
@@ -334,6 +339,7 @@ impl Service {
             return;
         }
         self.audio_retry = Instant::now() + AUDIO_RETRY;
+        self.end_aside("PipeWire started again.");
         self.tune_gives_way("PipeWire started again, so the listening stopped. Your sound is as it was.");
         self.compare_with(None);
         // Its thread has ended, or there was none.
@@ -384,7 +390,10 @@ impl Service {
     fn drain_apps(&mut self) {
         while let Ok(list) = self.apps_rx.try_recv() {
             match list {
-                Ok(list) if self.apps_wanted.load(Ordering::Relaxed) => self.set_apps(list),
+                Ok(list) if self.apps_wanted.load(Ordering::Relaxed) => {
+                    self.follow_aside(&list);
+                    self.set_apps(list);
+                }
                 Ok(_) => {}
                 Err(e) => self.request_error = Some(format!("{e:#}")),
             }
@@ -421,7 +430,8 @@ impl Service {
     fn drain_calls(&mut self) {
         let own = |c: &xdm100_core::mixer::Channel| c.source == Source::Xdm100;
         let muted = Muted {
-            knob: self.state.mic.as_ref().is_some_and(|m| m.muted),
+            // What is said to nobody does not belong in the notes of a call.
+            knob: self.state.aside.is_some() || self.state.mic.as_ref().is_some_and(|m| m.muted),
             mixer: self.state.mixer.channels.iter().any(|c| own(c) && c.muted),
         };
         if muted != self.muted {
@@ -450,6 +460,7 @@ impl Service {
     }
 
     fn call_started(&mut self) {
+        self.end_aside("A call started.");
         self.tune_gives_way("A call started, so the listening stopped. Your sound is as it was.");
         self.try_sound(None);
         let wanted = self.state.calls.clone();
@@ -479,6 +490,7 @@ impl Service {
     }
 
     fn call_ended(&mut self) {
+        self.end_aside("The call ended.");
         self.tune_gives_way("The call ended while it listened. Your sound is as it was. Start again.");
         self.try_sound(None);
         match calls::load_before() {
@@ -607,6 +619,7 @@ impl Service {
 
     fn lost(&mut self, error: anyhow::Error) {
         eprintln!("lost the mic: {error:#}");
+        self.end_aside("The mic was unplugged.");
         self.mic = None;
         self.call(Do::Mic(false));
         self.reapply_at = None;
@@ -778,6 +791,11 @@ impl Service {
                     audio.pad_preview(id);
                 }
             }
+            Request::PadStop(id) => {
+                if let Some(audio) = &self.audio {
+                    audio.pad_stop(id);
+                }
+            }
             Request::PadStopAll => {
                 if let Some(audio) = &self.audio {
                     audio.pad_stop_all();
@@ -922,6 +940,7 @@ impl Service {
                     self.request_error = Some(format!("{e:#}"));
                 }
             }
+            Request::Aside(on) => self.set_aside(on),
             Request::Tune(step) => self.tune(step),
             // Calls
             Request::SetCalls(calls) => {

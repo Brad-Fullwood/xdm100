@@ -34,7 +34,7 @@ fn review_proof_a_finished_set_up_in_a_call_stays_saved(cx: &mut TestAppContext)
     app.update(cx, |app, cx| {
         let mut settings = Settings::default().complete();
         settings.sound.enabled = [Effect::Exciter].into();
-        let listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100 }];
+        let listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100, plain: false }];
         let tune = Some(Tune::Done(TuneReport { findings: vec![], can_undo: true }));
         app.receive(Update::Service(Event::State(State { settings, listeners, tune, ..app.state.clone() })), cx);
     });
