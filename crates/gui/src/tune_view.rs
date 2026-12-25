@@ -1,5 +1,6 @@
 //! Voice set-up: it listens to the room and to the voice, and says what it heard and changed.
 use crate::bar::Scrolls;
+use crate::sound_view::Step;
 use crate::{
     app::{Confirm, InputField, MicApp},
     chart::{Frame, Row, key},
@@ -281,16 +282,24 @@ fn overheard(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
         div()
             .flex()
             .flex_none()
+            .flex_wrap()
             .items_center()
-            .gap_3()
+            .gap_x(px(20.))
+            .gap_y_1()
             .px_4()
             .py_2()
             .rounded_md()
             .bg(theme::well())
             .text_color(theme::amber())
-            .child(icon("triangle-alert", 20., theme::amber()))
-            .child(title(who, 19.))
-            .child(div().flex_1().min_w_0().text_color(theme::text()).child("Go private, and only this app hears you."))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(icon("triangle-alert", 20., theme::amber()))
+                    .child(title(who, 19.))
+                    .child(div().text_color(theme::text()).child("Go private, and only this app hears you.")),
+            )
             .child(crate::aside_view::keep_out("private-tune", "Go private", Look::Quiet, app, cx)),
     )
 }
@@ -356,15 +365,10 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
     let brief = !wide && !crate::editors::picture_first(window);
     let poor = report.findings.iter().filter(|f| f.grade == Grade::Poor).count();
     let apps = app.hearing();
-    // Someone in a call hears the old one until this is kept.
-    let on = match apps.as_slice() {
-        [one] if app.kept.is_some() => format!("{one} still hears your old sound, until you keep the new one."),
-        [_, ..] if app.kept.is_some() => format!("{} still hear your old sound, until you keep the new one.", apps.join(" and ")),
-        _ if app.kept.is_some() => "Your old sound is on, to compare.".into(),
-        _ => "The new sound is on now.".into(),
-    };
+    // Which one goes out is said by the switch under it, by the steps over it and by the list beside it.
+    let on = if app.kept.is_some() { "The old one is still on. Nothing changes until you keep the new one." } else { "The new one is on, to try. Keep it, or go back to the old one." };
     let (head, words) = match poor {
-        0 => (if app.kept.is_some() { "Your new sound is ready" } else { "Your mic is set up for your voice" }, if brief { on } else { format!("{on} This is what it heard and what it did.") }),
+        0 => ("Your new sound is ready", on.to_owned()),
         _ => ("Set up, with something for you to change", format!("{on} What needs you is marked red.")),
     };
     let across = if small { 1 } else { 2 };
@@ -374,6 +378,33 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
         .flex_wrap()
         .items_center()
         .gap_3()
+        .when(app.before_tune.is_some(), |s| {
+            // The one that is lit goes out, so it says to whom.
+            s.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .child(about(match apps.as_slice() {
+                        [] => "On now:".to_owned(),
+                        [one] => format!("{one} hears:"),
+                        more => format!("{} apps hear:", more.len()),
+                    }))
+                    .child(
+                        choices(
+                            "tune-compare",
+                            [(true, if small { "Old" } else { "Old sound" }.into()), (false, if small { "New" } else { "New sound" }.into())],
+                            &app.kept.is_some(),
+                            theme::cream(),
+                            cx,
+                            |app, before, cx| app.hear_before(before, cx),
+                        )
+                        .id("tune-compare")
+                        .tooltip(tip("Switches between your old sound and the new one, at the new gain. Everyone hears the one that is lit.")),
+                    ),
+            )
+        })
         .children(keep(app, wide, cx))
         .when(report.can_undo, |s| {
             s.child(
@@ -392,26 +423,8 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
             })
             .tooltip(tip("Say something, and it plays back to you alone what the lit sound made of it.")))
         })
-        .when(app.before_tune.is_some(), |s| {
-            // The one that is lit goes out, so it says to whom.
-            s.child(about(match apps.as_slice() {
-                [] => "Going out:".to_owned(),
-                [one] => format!("{one} hears:"),
-                more => format!("{} apps hear:", more.len()),
-            }))
-            .child(
-                choices(
-                    "tune-compare",
-                    [(true, "Old sound".into()), (false, "New sound".into())],
-                    &app.kept.is_some(),
-                    theme::cream(),
-                    cx,
-                    |app, before, cx| app.hear_before(before, cx),
-                )
-                .id("tune-compare")
-                .tooltip(tip("Switches between your old sound and the new one, at the new gain. Everyone hears the one that is lit.")),
-            )
-        });
+        ;
+    let other = other_steps(app);
     // What to do next stands above the findings, so that no window cuts it off.
     sheet(2, small, wide, cx)
         .child(says(head, words, small))
@@ -434,9 +447,11 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
                 let (tone, rest): (Vec<_>, Vec<_>) = report.findings.iter().partition(|f| f.what == "Tone");
                 return s.child(
                     div().flex().flex_col().flex_none().px_4().py_2().rounded_md().bg(theme::well()).text_color(theme::text())
-                        .children(rest.into_iter().chain(tone).map(line)),
+                        .children(rest.into_iter().chain(tone).map(line))
+                        .children(other.clone().map(|words| div().pt_1().text_size(px(14.)).text_color(theme::dim()).child(words))),
                 );
             }
+            let s = s.children(other.clone().map(|words| about(words).flex_none().font_weight(gpui::FontWeight::MEDIUM)));
             if !wide {
                 return s.child(rows(report.findings.iter().collect()));
             }
@@ -489,6 +504,11 @@ fn keep(app: &MicApp, wide: bool, cx: &mut Context<MicApp>) -> Vec<gpui::Statefu
 /// One finding as a line. What was done about it is said where someone has to do something, and otherwise in its tip.
 fn line(app: &MicApp, found: &Finding, small: bool) -> Div {
     let (colour, grade) = judged(found, app.kept.is_some());
+    // There is one place at the end of the line, and what was turned says more than that something was.
+    let grade: SharedString = match steps_of(found) {
+        [step] if !matches!(grade, "Needs you" | "Could be better") => became(app, *step).map_or(grade.into(), Into::into),
+        _ => grade.into(),
+    };
     let id = format!("found-{}", found.what.to_lowercase().replace(' ', "-"));
     let selector = id.clone();
     div()
@@ -507,12 +527,48 @@ fn line(app: &MicApp, found: &Finding, small: bool) -> Div {
                 .child(div().flex_none().pt(px(5.)).child(lamp(true, colour, 11.)))
                 .child(title(SharedString::from(found.what.clone()), 17.).line_height(px(21.)).flex_none().w(px(if small { 66. } else { 78. })))
                 .child(div().flex_1().min_w_0().text_size(px(14.)).line_height(px(21.)).child(found.heard.clone()))
-                .child(div().flex_none().text_size(px(13.5)).line_height(px(21.)).text_color(colour).child(grade)),
+                .child(div().flex_none().text_size(px(13.5)).line_height(px(21.)).text_color(colour).child(grade.clone())),
         )
-        .when(matches!(grade, "Needs you" | "Could be better"), |s| {
+        .when(matches!(grade.as_ref(), "Needs you" | "Could be better"), |s| {
             s.child(div().pl(px(if small { 85. } else { 97. })).pb_1().text_size(px(14.)).line_height(px(18.)).text_color(theme::dim()).child(found.advice.clone()))
         })
         .when(found.what == "Tone" && app.in_use().studio.eq.on, |s| s.child(old_and_new(app, 32.)))
+}
+
+/// The steps that a finding is about.
+fn steps_of(found: &Finding) -> &'static [Step] {
+    match found.what.as_str() {
+        "Noise" => &[Step::Clean],
+        "Tone" => &[Step::Equaliser],
+        "S sounds" => &[Step::Deess],
+        "Loudness" => &[Step::Compressor, Step::Steady],
+        _ => &[],
+    }
+}
+
+/// What a step was set to and is set to in the new sound, such as "De-noise 50% to 70%".
+fn became(app: &MicApp, step: Step) -> Option<String> {
+    let (old, new) = (step.set_to(app.before_tune.as_ref()?), step.set_to(&app.in_use()));
+    let was = |set: Option<String>| set.map_or("off".into(), |s| s.to_lowercase().replace("db", "dB"));
+    (old != new).then(|| format!("{} {} to {}", step.name(), was(old), was(new)))
+}
+
+/// What the set-up changed that no finding speaks of. Steps that went off are easily missed.
+fn other_steps(app: &MicApp) -> Option<String> {
+    const SPOKEN: [Step; 5] = [Step::Clean, Step::Equaliser, Step::Deess, Step::Compressor, Step::Steady];
+    let before = app.before_tune.as_ref()?;
+    let now = app.in_use();
+    let mut off = vec![];
+    let mut else_ = vec![];
+    for step in Step::ALL[..8].iter().copied().filter(|s| !SPOKEN.contains(s)) {
+        match (step.set_to(before), step.set_to(&now)) {
+            (Some(_), None) => off.push(step.name()),
+            _ => else_.extend(became(app, step)),
+        }
+    }
+    let off = (!off.is_empty()).then(|| format!("Also off in the new sound: {}.", off.join(", ")));
+    let parts: Vec<String> = off.into_iter().chain((!else_.is_empty()).then(|| format!("Also: {}.", else_.join(", ")))).collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 /// `waits`: the old sound is still on, so nothing is fixed yet.
@@ -521,7 +577,7 @@ fn judged(found: &Finding, waits: bool) -> (Hsla, &'static str) {
         Grade::Good => (theme::live(), "Good"),
         // What the new sound takes care of asks nothing of anyone.
         Grade::Fair if matches!(found.what.as_str(), "Noise" | "Tone" | "S sounds") => {
-            if waits { (theme::amber(), "Will be fixed") } else { (theme::live(), "Fixed") }
+            if waits { (theme::amber(), "Fixed in the new sound") } else { (theme::live(), "Fixed") }
         },
         // The computer makes up what little is missing, and the lamp beside the gain is green for it too.
         Grade::Fair if found.what == "Level" && found.heard.starts_with("Loud enough") => (theme::live(), "Good"),
@@ -545,11 +601,12 @@ fn old_and_new(app: &MicApp, high: f32) -> Div {
                 .child(crate::studio_view::small_curve(old.map(|s| s.eq.bands), app.in_use().studio.eq.bands).h(px(high)))
                 .child(div().flex().justify_between().text_size(px(12.)).line_height(px(14.)).text_color(theme::dim()).children(["Deep", "Middle", "Sharp"])),
         )
-        .child(div().flex_none().child(key(theme::text().opacity(0.45), "Old")).child(key(theme::live(), "New")))
+        .child(div().flex_none().child(key(theme::text().opacity(0.45), "Old")).child(key(theme::live(), "New sound")))
 }
 
 fn card(app: &MicApp, found: &Finding) -> Div {
     let (colour, grade) = judged(found, app.kept.is_some());
+    let changes: Vec<String> = steps_of(found).iter().filter_map(|step| became(app, *step)).collect();
     div()
         .flex_1()
         .min_w_0()
@@ -571,6 +628,7 @@ fn card(app: &MicApp, found: &Finding) -> Div {
                 .child(div().text_size(px(13.5)).text_color(colour).child(grade)),
         )
         .child(div().text_size(px(16.)).line_height(px(22.)).child(found.heard.clone()))
+        .children(changes.into_iter().map(|words| div().text_size(px(15.)).line_height(px(21.)).font_weight(gpui::FontWeight::MEDIUM).child(words)))
         .child(div().text_size(px(15.)).line_height(px(21.)).text_color(theme::dim()).child(found.advice.clone()))
         // What was done to the tone is easier seen than read.
         .when(found.what == "Tone" && app.in_use().studio.eq.on, |s| s.child(old_and_new(app, 64.)))

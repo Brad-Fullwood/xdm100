@@ -244,14 +244,16 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
         _ => Some((theme::live(), "good")),
     };
     let muted = app.muted();
-    let words = |text: &'static str| div().text_size(px(11.5)).line_height(px(14.)).text_color(theme::dim()).child(text);
+    let words = |text: &str| div().text_size(px(11.5)).line_height(px(14.)).whitespace_nowrap().text_color(theme::dim()).child(text.to_owned());
+    // An empty half looks like silence, so it says that there is more to come.
+    let filling = (there && levels.len() < history::HALVES).then(|| format!("Filling, {} s so far", levels.len() / 2));
     div()
         .id("minute")
         .debug_selector(|| "minute".into())
         .role(Role::Image)
         .aria_label("Your level over the last minute")
-        .flex_none()
-        .w(px(wide))
+        .w_full()
+        .max_w(px(620.))
         .h(px(46.))
         .px(px(12.))
         .pt(px(5.))
@@ -283,7 +285,7 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
             }),
         )
         .child(div().flex().justify_between().mt(px(3.)).child(
-            div().flex().items_center().gap_3().child(words("Last minute")).when(wide > 400.0, |s| {
+            div().flex().items_center().gap_3().child(words(filling.as_deref().unwrap_or("Last minute"))).when(wide > 400.0, |s| {
                 s.children([(theme::live(), "good"), (theme::amber(), "close to too loud"), (theme::red(), "distorts")].map(|(colour, name)| {
                     div().flex().items_center().gap_1().child(div().size(px(7.)).rounded_sm().bg(colour)).child(words(name))
                 }))
@@ -422,22 +424,27 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .border_b_2()
         .border_color(alarm.unwrap_or(theme::well()))
         .child(state(app, there, small, cx))
-        .when(!small, |s| {
+        .when(minutes(window), |s| {
+            // The level and who hears it stand together and keep their widths through a call. The last minute takes
+            // what is left, up to where its stripes get too wide.
+            let (long, card) = if huge(window) { (560., 640.) } else if f32::from(window.viewport_size().width) > 2100.0 { (440., 440.) } else { (360., 380.) };
+            s.child(device(app, cx))
+                .child(meter(app, live, muted || lost).flex_none().w(px(long)))
+                .child(level(app, live))
+                .child(who(app, false, 1.0, cx).w(px(card)).overflow_hidden())
+                .child(div().flex_1().min_w(px(150.)).child(minute(app, there, if huge(window) { 620. } else { 262. })))
+        })
+        .when(!small && !minutes(window), |s| {
             // Everything keeps its place when the mic is muted.
             // The meter takes what is left.
             // The warning about effects needs its place in a tight window.
             s.when(roomy(window) || !Pedal::ALL.into_iter().any(|p| p.is_on(&app.mixer.voice)), |s| s.child(device(app, cx)))
-                // On a large monitor it is long enough, and the last minute takes what is left.
-                .child(meter(app, live, muted || lost).when(huge(window), |s| s.flex_none().w(px(720.))))
+                .child(meter(app, live, muted || lost))
                 .child(level(app, live))
-                .when(minutes(window), |s| {
-                    let huge = huge(window);
-                    s.child(minute(app, there, if huge { 460. } else { 262. }).when(huge, |s| s.flex_1()))
-                })
         })
         .children(effects(app, small, cx))
         .children(running(app, small || tight(window), cx))
-        .child(who(app, small, if huge(window) { 420. } else if roomy(window) { 150. } else { 0. }, cx))
+        .when(!minutes(window), |s| s.child(who(app, small, if roomy(window) { 150. } else { 0. }, cx)))
         .child(sound(app, small, cx))
         // The Library has a large one of its own (at small widths, only on Recordings).
         .when(if small { app.page != Page::Recordings } else { !matches!(app.page, Page::Recordings | Page::Voice) }, |s| s.child(record(app, small, cx)))
@@ -653,6 +660,7 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
         .when(!small || call.is_some(), |s| {
             s.child(
                 div()
+                    .when(share >= 1.0 && share < 2.0, |s| s.flex_none())
                     // The words change while people talk, and the strip must not move with them.
                     .when(!small && call.is_some(), |s| s.min_w(px(158.)))
                     .when(small, |s| s.min_w(px(64.)))
@@ -687,7 +695,8 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
         .children(call.filter(|_| share > 0.0).and_then(|c| c.talk.your_share()).map(|yours| {
             let part = |width: f64, colour: Hsla| div().h_full().w(relative(width as f32)).bg(colour);
             div()
-                .w(px(share))
+                // Up to 1 it takes what the card leaves.
+                .map(|s| if share > 1.0 { s.w(px(share)) } else { s.flex_1().min_w_0() })
                 .ml_2()
                 .child(
                     div()
@@ -736,6 +745,10 @@ fn sound(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     if small || app.page != Page::Mic {
         more.push(("plus", "Save as a new sound"));
     }
+    // The list of sounds is far down in a narrow window, and its button with it.
+    if small && app.page == Page::Mic && ((!app.muted() && app.state.mic.is_some()) || app.state.compare.take.is_some()) {
+        more.push(("headphones", "Compare sounds"));
+    }
     let done = more.clone();
     div()
         // One width for every name, so that nothing beside it moves.
@@ -763,6 +776,10 @@ fn sound(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
             match done.get(i - names.len()).map(|(glyph, _)| *glyph) {
                 Some("check") => app.save_sound(name.clone(), cx),
                 Some("undo-2") => app.use_sound(&name, cx),
+                Some("headphones") => {
+                    window.focus(&app.ground, cx);
+                    app.open_compare(cx)
+                }
                 _ => {
                     app.open_page(Page::Mic, cx);
                     app.naming = Some(String::new());
@@ -777,7 +794,7 @@ fn record(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> 
     // Without the mixer's other channels there is only the mic to record.
     let there = app.state.mic.is_some() && (!app.muted() || app.mixer.enabled);
     // As wide while it records, so that nothing beside it moves.
-    let wide = if small { 74. } else { 122. };
+    let wide = if small { 74. } else { 126. };
     if recorder.recording {
         let time = duration(recorder.elapsed_secs);
         let shown = if small { time } else { format!("Stop {time}") };
@@ -791,7 +808,7 @@ fn record(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> 
         .gap_2()
         .child(div().size(px(13.)).rounded_full().bg(if there { theme::red() } else { theme::dim().opacity(0.5) }))
         .when(!there, |s| s.text_color(theme::dim()))
-        .child(if small { "Rec" } else { "Record" })
+        .child(if small { "Rec" } else if app.mixer.enabled { "Record mix" } else { "Record mic" })
         .tooltip(tip(if there {
             "Records you, and anything else in the Recording mix. Find it in the Library."
         } else if app.muted() {

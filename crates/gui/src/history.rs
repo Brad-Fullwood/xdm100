@@ -321,11 +321,20 @@ pub fn paint_zones(area: Bounds<Pixels>, history: &History, zones: [([f32; 2], H
     }
 }
 
-/// Only what is quieter than this.
+/// Only the moments that are quieter than this, and not what lies under a loud one.
 pub fn paint_under(area: Bounds<Pixels>, history: &History, under: f32, colour: Hsla, window: &mut Window) {
-    let high = area.size.height * level_height(under);
-    let part = Bounds::new(point(area.left(), area.bottom() - high), size(area.size.width, high));
-    paint_lines(area, part, history, &View { levels: |r| [r.input; 2], colour, on: true }, window);
+    let readings: Vec<&Reading> = history.readings.iter().collect();
+    for quiet in quiet_parts(&readings, under) {
+        let line = outline(area, quiet, |r| area.bottom() - area.size.height * level_height(r.input));
+        let ground: Vec<Point<Pixels>> = line.iter().map(|p| point(p.x, area.bottom())).collect();
+        ribbon(&line, ground.into_iter(), colour.opacity(0.36), window);
+        stroke(&line, 2.0, colour, window);
+    }
+}
+
+/// The moments that stay under a level, each as one piece.
+fn quiet_parts<'a, 'b>(readings: &'a [&'b Reading], under: f32) -> impl Iterator<Item = &'a [&'b Reading]> {
+    readings.chunk_by(move |a, b| together(a, b) && (a.input < under) == (b.input < under)).filter(move |part| part.len() > 1 && part[0].input < under)
 }
 
 fn paint_lines(area: Bounds<Pixels>, seen: Bounds<Pixels>, history: &History, view: &View, window: &mut Window) {

@@ -766,15 +766,18 @@ impl MicApp {
         let read = cx.background_executor().spawn(async move {
             let one = |dir: PathBuf| {
                 let text = std::fs::read(dir.join("transcript.json")).ok()?;
-                let words = opening(&serde_json::from_slice(&text).ok()?)?;
-                Some((dir, words))
+                let transcript = serde_json::from_slice(&text).ok()?;
+                Some((dir, opening(&transcript)?, crate::followup_view::open_ones(&transcript)))
             };
             missing.into_iter().filter_map(one).collect::<Vec<_>>()
         });
         cx.spawn(async move |this, cx| {
             let read = read.await;
             let _ = this.update(cx, |app, cx| {
-                app.openings.extend(read);
+                for (dir, words, open) in read {
+                    app.openings.insert(dir.clone(), words);
+                    app.to_do.insert(dir, open);
+                }
                 cx.notify();
             });
         })

@@ -306,6 +306,8 @@ fn only_one_headphone_mix_shows_until_another_is_added(cx: &mut TestAppContext) 
 #[gpui::test]
 fn a_linked_fader_keeps_its_distance_and_an_unlinked_one_its_level(cx: &mut TestAppContext) {
     let (_, sent, cx) = open(cx, OLD, Page::Mixer);
+    cx.simulate_resize(size(px(1896.), px(3600.)));
+    cx.run_until_parked();
     let music = Source::Virtual(Virtual::Music);
     let index = Mixer::default().channels.iter().position(|c| c.source == music).unwrap();
     click(cx, "mix-recording");
@@ -356,6 +358,8 @@ fn a_program_can_be_put_on_a_channel(cx: &mut TestAppContext) {
 #[gpui::test]
 fn channels_can_be_removed_and_added_back(cx: &mut TestAppContext) {
     let (_, sent, cx) = open(cx, OLD, Page::Mixer);
+    cx.simulate_resize(size(px(1896.), px(3600.)));
+    cx.run_until_parked();
     let count = Mixer::default().channels.len();
     click(cx, "remove-1");
     assert_eq!(last_mixer(&sent).channels.len(), count - 1);
@@ -369,6 +373,8 @@ fn channels_can_be_removed_and_added_back(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_whole_mix_follows_the_stream_again_and_what_is_left_out_stays_out(cx: &mut TestAppContext) {
     let (_, sent, cx) = open(cx, OLD, Page::Mixer);
+    cx.simulate_resize(size(px(1896.), px(3600.)));
+    cx.run_until_parked();
     click(cx, "mix-recording");
     assert!(!on_screen(cx, "link-all"), "nothing has its own level");
     click(cx, "send-2-recording");
@@ -410,9 +416,12 @@ fn the_mixer_keeps_the_last_minute_of_every_channel(cx: &mut TestAppContext) {
 #[gpui::test]
 fn resetting_the_mixer_asks_first(cx: &mut TestAppContext) {
     let (_, sent, cx) = open(cx, OLD, Page::Mixer);
+    cx.simulate_resize(size(px(1896.), px(3600.)));
+    cx.run_until_parked();
     click(cx, "remove-1");
     sent.service.try_iter().for_each(drop);
-    click(cx, "reset-mixer");
+    click(cx, "mixer-more");
+    click(cx, "mixer-more-0");
     assert!(requests(&sent).is_empty());
     click(cx, "reset-yes");
     assert_eq!(last_mixer(&sent), Mixer::default());
@@ -593,14 +602,14 @@ fn the_voice_set_up_listens_reports_and_goes_back(cx: &mut TestAppContext) {
 fn a_low_window_shows_every_finding_of_the_set_up(cx: &mut TestAppContext) {
     let (app, _sent, cx) = open(cx, OLD, Page::Mic);
     cx.simulate_resize(size(px(1280.), px(800.)));
-    let names = ["Level", "Noise", "Echo", "Tone", "S sounds", "Loudness", "Steps"];
+    let names = ["Level", "Noise", "Echo", "Tone", "S sounds", "Loudness"];
     let findings = names.map(|what| Finding { grade: Grade::Good, what: what.into(), heard: "Something was heard.".into(), advice: "Nothing to do.".into() });
     app.update(cx, |app, cx| {
         let state = State { tune: Some(Tune::Done(TuneReport { findings: findings.into(), can_undo: true })), ..app.state.clone() };
         app.receive(Update::Service(Event::State(state)), cx);
     });
     cx.run_until_parked();
-    for id in ["found-level", "found-noise", "found-echo", "found-tone", "found-s-sounds", "found-loudness", "found-steps"] {
+    for id in ["found-level", "found-noise", "found-echo", "found-tone", "found-s-sounds", "found-loudness"] {
         let at = cx.debug_bounds(id).expect(id);
         assert!(at.bottom() < px(784.), "{id} ends at {:?}", at.bottom());
     }
@@ -1372,6 +1381,7 @@ fn past_calls_open_and_are_forgotten_after_a_yes(cx: &mut TestAppContext) {
     click(cx, "call-forget-yes");
     assert_eq!(requests(&sent), [Request::ForgetCall(4)]);
     click(cx, "call-0");
+    click(cx, "call-settings");
     click(cx, "calls-clear");
     click(cx, "calls-clear-no");
     assert_eq!(requests(&sent), []);
@@ -1386,6 +1396,37 @@ fn past_calls_open_and_are_forgotten_after_a_yes(cx: &mut TestAppContext) {
         assert_eq!(app.page, Page::Recordings);
         assert_eq!(app.recording().unwrap().name, "call");
     });
+}
+
+#[gpui::test]
+fn a_past_call_is_found_by_its_name(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Calls);
+    let past = |started_unix, name: &str| PastCall { app: "Teams".into(), name: name.into(), started_unix, ..PastCall::default() };
+    tell(&app, cx, Event::PastCalls((1..9).rev().map(|i| past(i, if i == 3 { "Garden plan" } else { "" })).collect()));
+    click(cx, "call-search");
+    cx.simulate_input("garden");
+    cx.run_until_parked();
+    assert!(on_screen(cx, "call-5") && !on_screen(cx, "call-0"));
+    click(cx, "call-5");
+    app.read_with(cx, |app, _| assert_eq!(app.selected_call, Some(3)));
+}
+
+#[gpui::test]
+fn the_strip_of_the_call_has_three_states(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    tell(&app, cx, Event::PastCalls(vec![PastCall { app: "Teams".into(), started_unix: 5, ..PastCall::default() }]));
+    assert!(on_screen(cx, "call-ready") && !on_screen(cx, "call-timeline"));
+    let state = State { mic: Some(xdm100_core::ipc::MicState { firmware: xdm100_core::protocol::Firmware::CURRENT, muted: false }), ..State::default() };
+    tell(&app, cx, Event::State(state));
+    let call = Call { app: "Teams".into(), secs: 100.0, talk: talk(), ..Call::default() };
+    tell(&app, cx, Event::Call(Some(call.clone())));
+    assert!(!on_screen(cx, "call-ready") && on_screen(cx, "call-timeline") && !on_screen(cx, "call-recording-band"));
+    assert!(on_screen(cx, "call-loudness"));
+    requests(&sent);
+    click(cx, "call-mute");
+    assert_eq!(requests(&sent), [Request::Mute(true)]);
+    tell(&app, cx, Event::Call(Some(Call { notes: true, ..call })));
+    assert!(on_screen(cx, "call-recording-band") && on_screen(cx, "call-marked"));
 }
 
 #[gpui::test]
@@ -1892,6 +1933,8 @@ fn mixer_opens_on_call_mix_during_a_call_and_respects_user_choice(cx: &mut TestA
 #[gpui::test]
 fn callers_strip_pulls_unrouted_call_program_and_puts_left_out_channels_back(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, OLD, Page::Mixer);
+    cx.simulate_resize(size(px(1896.), px(3600.)));
+    cx.run_until_parked();
     let callers = Mixer::default().channels.iter().position(|c| c.source == Source::Virtual(Virtual::Chat)).unwrap();
     let mut state = app.read_with(cx, |app, _| app.state.clone());
     state.mixer.enabled = true;
@@ -1959,10 +2002,13 @@ fn settings_log_filters_to_problems_only(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.run_until_parked();
-    assert!(on_screen(cx, "log-problems"));
-    assert!(on_screen(cx, "log-line-0") && on_screen(cx, "log-line-1"));
-    click(cx, "log-problems");
-    assert!(!on_screen(cx, "log-line-0") && on_screen(cx, "log-line-1"));
+    assert!(on_screen(cx, "log-line-1") && !on_screen(cx, "log-line-0"), "problems alone first");
+    click(cx, "log-line-1");
+    assert!(on_screen(cx, "log-cause"), "what is behind it stands in the row");
+    click(cx, "log-everything");
+    assert!(on_screen(cx, "log-line-1") && on_screen(cx, "log-all-0") && on_screen(cx, "log-all-1"));
+    click(cx, "log-everything");
+    assert!(!on_screen(cx, "log-all-0"));
     // A small window has it behind a button, with the same filter.
     cx.simulate_resize(size(px(1280.), px(800.)));
     cx.run_until_parked();

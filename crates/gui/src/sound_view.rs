@@ -173,6 +173,15 @@ impl Step {
         }
     }
 
+    /// The number of this step is the most of a moment, so that it can be read, and says of which.
+    pub fn held(self) -> Option<&'static str> {
+        match self {
+            Self::Gate | Self::Compressor | Self::Clean => Some("Peak, last second"),
+            Self::Deess => Some("Peak, last 2.5 s"),
+            _ => None,
+        }
+    }
+
     /// What it does to the voice at this moment, and the same as a bar from 0 to 1.
     pub fn now(self, app: &MicApp) -> (String, f32) {
         let n = &app.needles;
@@ -259,8 +268,6 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     if let Some(comparing) = app.comparing.as_ref().filter(|_| xdm && !setting_up(app)) {
         return compare_view::render(app, comparing, window, cx);
     }
-    // In a very low window the dials of the open step come before the mic.
-    let short = small && f32::from(size.height) < 700.0;
     let editor = match tune {
         Some(tune) => tune_view::render(app, tune, small, wide, window, cx),
         None => editors::render(app, window, cx),
@@ -271,13 +278,12 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let phones = xdm.then(|| mic_view::headphones(app, low || small, cx));
     let columns = if small {
         let mic = asleep(mic, waits);
-        let (first, second) = if short { (editor, mic) } else { (mic, editor) };
         div()
             .flex()
             .flex_col()
             .gap(gap)
-            .child(first)
-            .child(second)
+            .child(mic)
+            .child(editor)
             .children(phones.map(|phones| {
                 let rumble = mic_view::rumble_card(app, cx);
                 asleep(div().flex().gap(gap).children([rumble, phones].map(|s| s.flex_1().min_w_0().justify_center())), waits)
@@ -376,6 +382,11 @@ fn voice_offered(window: &Window) -> bool {
 /// Whether the voice set-up listens now. It runs a mic check of its own, so no other may show.
 pub fn setting_up(app: &MicApp) -> bool {
     matches!(app.state.tune, Some(Tune::Quiet { .. } | Tune::Speak { .. }))
+}
+
+/// The set-up is done, and the old and the new sound wait for a choice.
+pub fn two_sounds(app: &MicApp) -> bool {
+    app.before_tune.is_some() && matches!(app.state.tune, Some(Tune::Done(_)))
 }
 
 /// A part that cannot be used while the set-up listens, so that nothing is changed under it.
@@ -571,27 +582,47 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
     } else if app.confirm == Some(Confirm::TuneInCall) && !busy {
         let who = app.hearing().join(" and ");
         let words = if small { format!("{who} will hear this.") } else { format!("{who} will hear you during the set-up, unless you start in private.") };
-        return row
-            .px_3()
-            .py(px(5.))
-            .rounded_md()
-            .bg(theme::panel())
-            .border_2()
-            .border_color(theme::amber())
-            .child(icon("triangle-alert", 20., theme::amber()).flex_none())
-            .child(title(words, if small { 16. } else { 18. }).flex_1().min_w_0().truncate())
+        // The answers belong to the question, so they follow it at once. Without the room they go under it together.
+        let answers = div()
+            .flex()
+            .flex_none()
+            .gap_2()
             .child(aside_view::keep_out("tune-private", if small { "In private" } else { "Start in private" }, Look::Lit(theme::amber()), app, cx))
             .child(button("tune-yes", None, "Let them hear it", Look::Quiet, cx, |app, _, _| tune_view::begin(app)))
             .child(button("tune-no", None, "Not now", Look::Quiet, cx, |app, _, cx| {
                 app.confirm = None;
                 cx.notify();
             }));
+        return div()
+            .debug_selector(|| "tune-asks".into())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(20.))
+            .gap_y(px(4.))
+            .px_3()
+            .py(px(5.))
+            .rounded_md()
+            .bg(theme::panel())
+            .border_2()
+            .border_color(theme::amber())
+            .child(
+                div()
+                    .debug_selector(|| "tune-asks-what".into())
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .max_w_full()
+                    .child(icon("triangle-alert", 20., theme::amber()).flex_none())
+                    .child(title(words, if small { 16. } else { 18. }).min_w_0().truncate()),
+            )
+            .child(answers);
     } else if !small && checking && !setting_up(app) {
         // Over the light, so that nothing under it moves when a check starts.
         row.children(hero::mic_check(app, false, !roomy, cx).map(|c| c.flex_1().min_w_0()))
     } else if busy {
         // After the set-up the steps under this are of the sound that goes out, which need not be the new one.
-        row.when(app.before_tune.is_some() && matches!(app.state.tune, Some(Tune::Done(_))), |s| {
+        row.when(two_sounds(app), |s| {
             let (which, whose) = if app.kept.is_some() { ("Old sound", theme::cream()) } else { ("New sound", theme::live()) };
             let to = match app.hearing().as_slice() {
                 [] => "going out now".to_owned(),
@@ -623,7 +654,7 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
             "Read a few lines aloud. It listens to your room and your voice, and sets the gain, the equaliser and \
              the rest to match. You can go back.",
         )))
-        .when(!small && !app.hearing().is_empty(), |s| s.child(aside_view::keep_out("private-on", "Go private", Look::Quiet, app, cx)))
+        .when(!small, |s| s.children(aside_view::either("private-on", false, app, cx)))
     };
     let back = app.going_back(false);
     let says = back.clone().filter(|_| roomy && !busy).map(|what| {
@@ -655,6 +686,8 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
             s.child(div().ml_2().px(px(6.)).rounded_sm().bg(theme::well().opacity(0.72)).text_size(px(14.)).child("Unmute to use these."))
         })
     })
+    // In a narrow window the gap before the two arrows is just wide enough for it.
+    .when(small && !busy && silent.is_none(), |s| s.child(div().flex_1()).children(aside_view::either("private-on", true, app, cx)))
     .when(small || !checking, |s| s.child(div().flex_1()))
     .children(says)
     .child(turn_back("undo", false, back, cx))
@@ -666,6 +699,7 @@ fn compare(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     let other = app.kept.is_some();
     // What is chosen here is what goes out, so it says to whom.
     let to = match app.hearing().as_slice() {
+        [] if app.private() => "Private:".to_owned(),
         [] => "Going out:".to_owned(),
         [one] if small => format!("{one}:"),
         more if small => format!("{} apps:", more.len()),
@@ -678,7 +712,7 @@ fn compare(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
         .items_center()
         .gap_1()
         .when(!small, |s| s.ml(px(10.)))
-        .child(div().px(px(if small { 3. } else { 6. })).rounded_sm().bg(theme::well().opacity(0.72)).text_size(px(14.)).max_w(px(if small { 66. } else { 220. })).truncate().child(to))
+        .child(div().px(px(if small { 3. } else { 6. })).rounded_sm().bg(theme::well().opacity(0.72)).text_size(px(14.)).map(|s| if small { s.w(px(66.)).text_right() } else { s.max_w(px(220.)) }).truncate().child(to))
         .child(
             choices(
                 "compare",
@@ -847,6 +881,7 @@ fn tile(app: &MicApp, step: Step, xdm: bool, tight: bool, stack: bool, cx: &mut 
     let quiet = !on && !open;
     let flips = !matches!(step, Step::Effects | Step::Out) && (xdm || step.effect().is_some());
     opens(app, step, xdm, cx)
+        .tooltip(tip(says(app, step)))
         .h(px(86.))
         // The frame of the open one is a pixel wider, and its words stay where they were.
         .px(px(if open { 8. } else { 9. }))
@@ -877,6 +912,18 @@ fn tile(app: &MicApp, step: Step, xdm: bool, tight: bool, stack: bool, cx: &mut 
         )
 }
 
+/// A tile in words, with what its number stands for.
+fn says(app: &MicApp, step: Step) -> String {
+    let now = step.now(app).0;
+    // An app's name keeps its capital.
+    let now = if step == Step::Out { now } else { now.to_lowercase() };
+    let name = step.name();
+    match step.held().filter(|_| now.starts_with("cuts")) {
+        Some(held) => format!("{name}: {now}. {held}."),
+        None => format!("{name}: {now}"),
+    }
+}
+
 /// The same in a small window. Its switch is in the editor.
 fn chip(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let (now, bar) = step.now(app);
@@ -886,7 +933,7 @@ fn chip(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Statef
         .px(px(if is_open(app, step) { 2. } else { 3. }))
         .pt(px(if is_open(app, step) { 3. } else { 4. }))
         .pb(px(if is_open(app, step) { 5. } else { 6. }))
-        .tooltip(tip(format!("{}: {}", step.name(), now.to_lowercase())))
+        .tooltip(tip(says(app, step)))
         .child(title(briefly(step, "").0, 13.).text_center().truncate().when(quiet, |s| s.text_color(theme::dim())))
         .child(
             div()
@@ -999,7 +1046,12 @@ fn does(app: &MicApp) -> Div {
 /// `alone` says that nothing stands under it.
 fn inside(app: &MicApp, name: &str, roomy: bool, alone: bool, cx: &mut Context<MicApp>) -> Div {
     // The set-up turns steps off while it listens. The sound is still the one from before.
-    let now = app.before_tune.clone().filter(|_| setting_up(app)).unwrap_or_else(|| app.in_use());
+    let now = match &app.before_tune {
+        Some(before) if setting_up(app) => before.clone(),
+        // With two to choose from it shows the one that goes out, as the steps over it do.
+        _ if two_sounds(app) => app.whole(),
+        _ => app.in_use(),
+    };
     let saved = app.saved(name);
     let rows = Step::ALL[..8].iter().map(|step| {
         let (step, set) = (*step, step.set_to(&now));
@@ -1047,8 +1099,8 @@ fn inside(app: &MicApp, name: &str, roomy: bool, alone: bool, cx: &mut Context<M
                     .child(set.unwrap_or_else(|| "Off".into())),
             )
     });
-    let heading = if app.kept.is_some() && matches!(app.state.tune, Some(Tune::Done(_))) {
-        "In the new sound, not in use yet".to_owned()
+    let heading = if two_sounds(app) {
+        if app.kept.is_some() { "In the old sound" } else { "In the new sound, not kept yet" }.to_owned()
     } else if name.is_empty() {
         "In use now".to_owned()
     } else {
@@ -1178,16 +1230,15 @@ fn sound_row(
     // After a set-up its page asks what to do with the new sound, and one place is enough.
     let changed = on && changed;
     let asks = changed && app.state.tune.is_none();
-    let previewing_new = on && app.kept.is_some() && matches!(app.state.tune, Some(Tune::Done(_)));
-    let what = if previewing_new {
-        "New sound ready, not kept yet".into()
+    let what = if on && two_sounds(app) {
+        if app.kept.is_some() { "The old one is on. The new one is not kept yet" } else { "The new one is on, and not kept yet" }.into()
     } else if changed {
         "Changed, and not saved yet".into()
     } else {
         purpose(app, &name)
     };
     // The sound in use shows its steps as they are now.
-    let whole = if on && app.sound_of == Source::Xdm100 { Some(app.in_use()) } else { whole };
+    let whole = if on && app.sound_of == Source::Xdm100 { Some(if two_sounds(app) { app.whole() } else { app.in_use() }) } else { whole };
     let ink = if on { theme::ink() } else { theme::text() };
     let look = if on { Look::Ink } else { Look::Quiet };
     // Shown for the chosen sound and the one under the mouse.

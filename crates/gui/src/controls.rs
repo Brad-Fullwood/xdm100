@@ -460,33 +460,66 @@ pub fn dial_in(
                 .text_color(skin.text)
                 .child(spec.label),
         )
+        .child(value_of(control, value, skin, cx))
+        .into_any_element()
+}
+
+/// The same with its name and value beside it, for a low row.
+pub fn dial_beside(control: Control, value: Option<f64>, diameter: f32, skin: Skin, cx: &mut Context<MicApp>) -> AnyElement {
+    let spec = control.spec();
+    let position = spec.position(value.unwrap_or(spec.default)) as f32;
+    adjustable(control, value, 200.0, cx)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .pr_1()
+        .child(canvas(|_, _, _| (), move |area, (), window, _| paint_dial(area, position, 0.0, skin, window)).size(px(diameter)).when(value.is_none(), |s| s.opacity(0.85)))
         .child(
             div()
-                .id("value")
-                .debug_selector(move || format!("{control:?}-value"))
-                .px_1()
-                .rounded_sm()
-                .text_size(px(14.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .line_height(px(16.))
-                .whitespace_nowrap()
-                .text_color(skin.text)
-                .when_some(value, |s, value| {
-                    s.cursor_text()
-                        .hover(|s| s.bg(skin.text.opacity(0.16)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |app, event: &gpui::ClickEvent, window, cx| {
-                            app.type_value(control, value, event.position(), window, cx);
-                        }))
-                })
-                .child(match (value, control) {
-                    (Some(v), _) => format(&spec, v),
-                    // An effect that is off starts from here.
-                    (None, Control::Voice(_) | Control::PadVoice(_)) => format(&spec, spec.default),
-                    _ => "off".into(),
-                }),
+                .w(px(58.))
+                .child(
+                    div()
+                        .font_family(theme::LABEL)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_size(px(15.))
+                        .line_height(px(17.))
+                        .whitespace_nowrap()
+                        .text_color(skin.text)
+                        .child(spec.label),
+                )
+                .child(div().flex().child(value_of(control, value, skin, cx))),
         )
         .into_any_element()
+}
+
+/// The number of a dial. A click on it lets one be typed.
+fn value_of(control: Control, value: Option<f64>, skin: Skin, cx: &mut Context<MicApp>) -> Stateful<Div> {
+    let spec = control.spec();
+    div()
+        .id("value")
+        .debug_selector(move || format!("{control:?}-value"))
+        .px_1()
+        .rounded_sm()
+        .text_size(px(14.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .line_height(px(16.))
+        .whitespace_nowrap()
+        .text_color(skin.text)
+        .when_some(value, |s, value| {
+            s.cursor_text()
+                .hover(|s| s.bg(skin.text.opacity(0.16)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |app, event: &gpui::ClickEvent, window, cx| {
+                    app.type_value(control, value, event.position(), window, cx);
+                }))
+        })
+        .child(match (value, control) {
+            (Some(v), _) => format(&spec, v),
+            // An effect that is off starts from here.
+            (None, Control::Voice(_) | Control::PadVoice(_)) => format(&spec, spec.default),
+            _ => "off".into(),
+        })
 }
 
 const CAP: f32 = 26.0;
@@ -1106,12 +1139,14 @@ pub fn menu_and(
                 .child(icon("chevron-down", 16., theme::dim())),
         )
         .when(open, |s| {
-            let mut list = div()
-                .id("menu-list")
+            // What can be done stands under the list and not in it, so that a long list does not push it out of sight.
+            let mut done = div().flex().flex_col().flex_none().when(!actions.is_empty() && !items.is_empty(), |s| s.border_t_1().border_color(theme::line()).mt_1().pt_1());
+            let mut list = div().id("menu-list").flex().flex_col().flex_shrink_1().min_h_0();
+            let sheet = div()
                 .occlude()
                 .flex()
                 .flex_col()
-                .max_h(px(420.))
+                .max_h(px(460.))
                 .min_w(px(220.))
                 .max_w(px(420.))
                 .p_1()
@@ -1132,10 +1167,7 @@ pub fn menu_and(
             for (i, (label, glyph)) in rows.enumerate() {
                 let pick = pick.clone();
                 let selector = format!("{id}-{i}");
-                if i == first && first > 0 {
-                    list = list.child(div().flex_none().h(px(1.)).my_1().bg(theme::line()));
-                }
-                list = list.child(
+                let row =
                     div()
                         .id(SharedString::from(selector.clone()))
                         .debug_selector(move || selector)
@@ -1165,15 +1197,15 @@ pub fn menu_and(
                                 .min_w_0()
                                 .child(div().truncate().child(name.to_owned()))
                                 .child(div().truncate().text_size(px(12.5)).line_height(px(15.)).text_color(theme::dim()).child(words.to_owned())),
-                        }),
-                );
+                        });
+                if i < first { list = list.child(row) } else { done = done.child(row) }
             }
             s.child(
                 deferred(
                     anchored()
                         .anchor(Anchor::TopLeft)
                         .snap_to_window_with_margin(px(8.))
-                        .child(div().pt_1().child(list.scrolls("menu-list"))),
+                        .child(div().pt_1().child(sheet.child(list.scrolls("menu-list")).child(done))),
                 )
                 .with_priority(1),
             )

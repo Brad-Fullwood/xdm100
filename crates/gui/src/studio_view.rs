@@ -158,7 +158,7 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
         let names = row().child(names.flex_none()).when(!crate::header::tight(window), |s| s.child(about(words).flex_1().min_w_0()));
         let turns = row().child(dials).child(div().flex_1()).child(tools);
         if small && !crate::editors::picture_first(window) {
-            return page.child(names).child(turns).child(screen.flex_none().h(px(140.)));
+            return page.child(names).child(turns).child(screen.flex_none().h(px(crate::editors::narrow_picture(window))));
         }
         let screen = if small { screen.flex_none().h(px(140.)) } else { screen.flex_1().min_h(px(crate::editors::lowest(window))) };
         return page.child(screen).child(names).child(turns).children(starts.map(|s| s.flex_none()));
@@ -297,7 +297,7 @@ fn screen(app: &MicApp, on: bool, small: bool, tight: bool, cx: &mut Context<Mic
         keys: match (small, app.studio.on) {
             (true, _) => vec![],
             (_, true) => std::iter::once((theme::live(), if tight { "What apps hear" } else { "What apps hear now, in the green numbers" }.into()))
-                .chain((known && !tight).then(|| (theme::live().opacity(0.55), "Usually, while you talk".into())))
+                .chain(known.then(|| (theme::live().opacity(0.55), if tight { "Usually" } else { "Usually, while you talk" }.into())))
                 .chain(on.then(|| (theme::cream(), if tight { "Equaliser" } else { "What the equaliser adds or takes away" }.into())))
                 .chain(takes.then(|| (gone(), if tight { "Taken out" } else { "Taken out on this computer" }.into())))
                 .collect(),

@@ -46,6 +46,29 @@ pub fn short_date(unix: u64) -> String {
     }
 }
 
+/// The time of a line in the log of systemd, which leaves the year out: "Dec 24 05:55:33".
+pub fn from_log(line: &str) -> Option<u64> {
+    let now = Zoned::now();
+    let read = |year: i16| {
+        let at = jiff::civil::DateTime::strptime("%Y %b %d %H:%M:%S", format!("{year} {line}")).ok()?;
+        at.to_zoned(TimeZone::system()).ok()
+    };
+    // In January the log still has lines of December.
+    let at = read(now.year()).filter(|at| at.timestamp() <= now.timestamp() + 1.hours()).or_else(|| read(now.year() - 1))?;
+    u64::try_from(at.timestamp().as_second()).ok()
+}
+
+/// Every midnight between two times.
+pub fn midnights(from: u64, to: u64) -> Vec<u64> {
+    let mut all = Vec::new();
+    let mut day = local(to).start_of_day().ok();
+    while let Some(at) = day.filter(|at| at.timestamp().as_second() > from as i64) {
+        all.insert(0, at.timestamp().as_second() as u64);
+        day = at.checked_sub(1.day()).ok();
+    }
+    all
+}
+
 /// "22 Dec".
 pub fn day_month(unix: u64) -> String {
     local(unix).strftime("%-d %b").to_string()

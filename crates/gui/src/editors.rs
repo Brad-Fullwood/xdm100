@@ -230,7 +230,7 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
         Step::Gate => app.needles.gate,
         _ => app.needles.compressor,
     };
-    let meter = (levels && in_mic).then(|| Meter { face: needle(on.then_some(taken)), words: if on { "Turned down, now".into() } else { idle(app, step).into() } }.fit(window));
+    let meter = (levels && in_mic).then(|| Meter { face: needle(on.then_some(taken)), words: if on { step.held().unwrap_or_default().into() } else { idle(app, step).into() } }.fit(window));
     let rows = stacked && !wide && rule_height(app, window) > 700.0;
     let picture = if rows {
         // On half of a large monitor the voice goes over the whole width, and what the step did stands under it.
@@ -271,7 +271,7 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
     } else {
         tone_plot(app, step, small, cx)
     };
-    let picture = picture.map(|s| if small { s.flex_none().h(px(LOW)) } else { s.flex_1().min_h(px(lowest(window))) }.when(!on, |s| s.opacity(0.9)));
+    let picture = picture.map(|s| if small { s.flex_none().h(px(narrow_picture(window))) } else { s.flex_1().min_h(px(lowest(window))) }.when(!on, |s| s.opacity(0.9)));
     let sound = app.sound();
     let few = face.dials.len() < 3;
     let diameter = dial_size(small, window);
@@ -442,7 +442,10 @@ fn numbers(all: impl IntoIterator<Item = (&'static str, String)>) -> Div {
 }
 
 /// The height of a picture in a small window, so that a whole step fits in one.
-const LOW: f32 = 128.0;
+pub(crate) fn narrow_picture(window: &Window) -> f32 {
+    // In a very low window the dials under it must still be in sight.
+    if f32::from(window.viewport_size().height) < 700.0 { 98.0 } else { 128.0 }
+}
 
 type Pick = Box<dyn Fn(&mut MicApp, &mut Context<MicApp>)>;
 
@@ -598,12 +601,12 @@ fn one_dial(app: &MicApp, step: Step, module: Module, window: &Window, cx: &mut 
     let (words, meter, parts): (_, _, [(&str, &str, f64); 3]) = match module {
         Module::Clean => (
             "Takes out fans, keyboards and traffic, also while you talk.",
-            Meter { face: needle(on.then_some(app.needles.clean)), words: "Taken out, now".into() },
+            Meter { face: needle(on.then_some(app.needles.clean)), words: step.held().unwrap_or_default().into() },
             [("A little", "For a quiet room.", 35.0), ("Normal", "For an office or a fan.", 60.0), ("All of it", "For a very noisy place. Your voice can get thinner.", 100.0)],
         ),
         Module::Deess => (
             "Softens sharp S and T sounds. A white dot marks each one it catches.",
-            Meter { face: needle(on.then_some(app.needles.deess)), words: "Softened, now".into() },
+            Meter { face: needle(on.then_some(app.needles.deess)), words: step.held().unwrap_or_default().into() },
             [("A little", "Only the sharpest.", 35.0), ("Normal", "For most voices.", 60.0), ("Strong", "For a very sharp S.", 90.0)],
         ),
         Module::Steady => (
@@ -635,7 +638,7 @@ fn one_dial(app: &MicApp, step: Step, module: Module, window: &Window, cx: &mut 
         // The meter has no room in the heading here, and the row has.
         let row = row.gap_3().child(turn).child(div().flex_1()).child(about(meter.words)).child(meter.face);
         sheet(app, step, words, None, Some(choose(choices, Starts::Row, cx)), small, cx).map(|s| {
-            let picture = picture.flex_none().h(px(LOW));
+            let picture = picture.flex_none().h(px(narrow_picture(window)));
             if picture_first(window) { s.child(picture).child(row) } else { s.child(row).child(picture) }
         })
     } else {

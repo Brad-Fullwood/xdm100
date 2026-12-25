@@ -47,7 +47,7 @@ struct Row {
     text: SharedString,
     /// Where each word is in `text`.
     words: Vec<Range<usize>>,
-    /// What this short promise answers. It stands in `text` after the words, so that the search finds it too.
+    /// What this short promise answers. It stands in `text` before the words, so that the search finds it too.
     answers: Option<Sentence>,
 }
 
@@ -67,7 +67,11 @@ impl Row {
     fn with_answered(mut self, transcript: &Transcript) -> Self {
         self.answers = answered(transcript, &self.from);
         if let Some(to) = &self.answers {
-            self.text = format!("{}  to: {}", self.text, to.kept(transcript)).into();
+            let before = format!("{}  answer: ", to.kept(transcript));
+            for word in &mut self.words {
+                *word = word.start + before.len()..word.end + before.len();
+            }
+            self.text = format!("{before}{}", self.text).into();
         }
         self
     }
@@ -699,18 +703,18 @@ fn pane(
         ))
         .when(more, |s| s.child(div().absolute().bottom_0().left_0().right_0().h(px(40.)).bg(shade)))
         .child(crate::bar::of_list("transcript", &reading.list));
-    tools(app, transcript, length, cx)
+    tools(app, entry, transcript, length, cx)
         .into_iter()
-        .fold(div().flex().flex_col().gap_3().child(top).children(followup_view::row(app, entry, window, cx)).child(text), |s, row| s.child(row))
+        .fold(div().flex().flex_col().gap_3().child(top).children(followup_view::row(app, window, cx)).child(text), |s, row| s.child(row))
         .children(reading.saved.as_ref().map(result_line))
 }
 
 /// The rows of buttons under the text.
-fn tools(app: &MicApp, transcript: &Transcript, length: f64, cx: &mut Context<MicApp>) -> Vec<Div> {
+fn tools(app: &MicApp, entry: &RecordingEntry, transcript: &Transcript, length: f64, cx: &mut Context<MicApp>) -> Vec<Div> {
     let reading = &app.reading;
     let line = || div().flex().flex_wrap().items_center().gap_2().min_h(px(32.));
     if reading.shown != Shown::Everything {
-        return vec![line().child(note("Click a sentence to hear it. To choose words, go back to Everything."))];
+        return vec![line().children(followup_view::copy_list(app, entry, cx)).child(note("Click a sentence to hear it. To choose words, go back to Everything."))];
     }
     let chosen = reading.chosen_words();
     let count = chosen.iter().map(|w| w.len()).sum::<usize>();
@@ -858,7 +862,7 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
         (at < words[i].end + 0.25).then(|| (span(i, i), marked(theme::live(), Some(theme::ink()))))
     });
     let quiet = row.answers.is_some().then(|| {
-        let from = row.words.last().map_or(0, |w| w.end);
+        let from = row.words.first().map_or(0, |w| w.start.saturating_sub("answer: ".len()));
         (from..row.text.len(), HighlightStyle { color: Some(theme::dim()), ..Default::default() })
     });
     let marks: Vec<_> = quiet.into_iter().chain(crossed).chain(chosen).chain(hits).chain(now).collect();

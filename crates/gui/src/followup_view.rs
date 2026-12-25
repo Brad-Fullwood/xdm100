@@ -2,18 +2,20 @@
 use crate::{
     bar::Scrolls,
     Page, app::MicApp,
-    controls::{Look, choices_by_id, panel, title},
+    controls::{self, Look, choices_by_id, panel, title},
     header,
     page::{self, Width},
     theme,
     transcript_view::copy_button,
     when,
 };
-use gpui::{Context, Div, FontWeight, Role, SharedString, Window, div, linear_color_stop, linear_gradient, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Hsla, Role, SharedString, Window, div, linear_color_stop, linear_gradient, prelude::*, px};
 use xdm100_core::{
-    followup::{FollowUp, Sentence, answered, to_lines},
+    calls::PastCall,
+    followup::{FollowUp, Sentence, answered, follow_up, to_lines},
     recording::RecordingEntry,
     transcript::clock,
+    words::Transcript,
 };
 
 /// What of the transcript is on screen.
@@ -22,6 +24,7 @@ pub enum Shown {
     #[default]
     Everything,
     Promised,
+    Requested,
     Asked,
     Offered,
 }
@@ -32,6 +35,7 @@ impl Shown {
         match self {
             Self::Everything => None,
             Self::Promised => Some(&found.promised),
+            Self::Requested => Some(&found.requested),
             Self::Asked => Some(&found.asked),
             Self::Offered => Some(&found.offered),
         }
@@ -41,6 +45,7 @@ impl Shown {
         match self {
             Self::Everything => "said-all",
             Self::Promised => "said-promised",
+            Self::Requested => "said-requested",
             Self::Asked => "said-asked",
             Self::Offered => "said-offered",
         }
@@ -50,13 +55,115 @@ impl Shown {
     fn label(self, call: bool) -> &'static str {
         match (self, call) {
             (Self::Everything, _) => "Everything",
-            (Self::Promised, true) => "You said you would",
+            (Self::Promised, true) => "You promised",
             (Self::Promised, false) => "Promises",
-            (Self::Asked, true) => "They asked",
-            (Self::Asked, false) => "Questions",
-            (Self::Offered, _) => "They said they would",
+            (Self::Requested, _) => "Requests",
+            (Self::Asked, _) => "Questions",
+            (Self::Offered, _) => "They promised",
         }
     }
+
+    fn colour(self) -> Hsla {
+        match self {
+            Self::Promised => theme::amber(),
+            Self::Requested => theme::steady(),
+            Self::Offered => theme::live(),
+            _ => theme::big_bottom(),
+        }
+    }
+}
+
+/// Something to do after a call, kept for the list of all recent calls.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Open {
+    pub kind: Shown,
+    pub text: String,
+    /// The first and the last moment of the sentence.
+    pub part: [f64; 2],
+}
+
+/// What is to be done after this call. Questions are left out: most are answered in the call.
+pub fn open_ones(transcript: &Transcript) -> Vec<Open> {
+    let found = follow_up(transcript);
+    if !found.call {
+        return vec![];
+    }
+    let one = |kind: Shown, sentence: &Sentence| {
+        let words = sentence.of(transcript);
+        let text = answered(transcript, sentence).as_ref().unwrap_or(sentence).kept(transcript);
+        (!sentence.kept(transcript).is_empty() && !text.is_empty())
+            .then_some(Open { kind, text, part: [words.first()?.start, words.last()?.end] })
+    };
+    let mut all: Vec<Open> = [Shown::Promised, Shown::Requested, Shown::Offered]
+        .into_iter()
+        .flat_map(|kind| kind.sentences(&found).unwrap_or_default().iter().filter_map(move |s| one(kind, s)))
+        .collect();
+    // "Can you send it?" and "Will do" are one thing to do, and it is yours.
+    let mine: Vec<String> = all.iter().filter(|o| o.kind == Shown::Promised).map(|o| o.text.clone()).collect();
+    all.retain(|o| o.kind != Shown::Requested || !mine.contains(&o.text));
+    all
+}
+
+/// Calls, and lines of each, in the list of recent ones.
+const CALLS: usize = 4;
+const LINES: usize = 5;
+
+/// Past calls that left something to do, the newest first.
+fn left_open(app: &MicApp) -> Vec<(&PastCall, &Vec<Open>)> {
+    let open = |call: &PastCall| app.to_do.get(call.recording.as_ref()?).filter(|open| !open.is_empty());
+    app.past_calls.iter().filter_map(|call| Some((call, open(call)?))).take(CALLS).collect()
+}
+
+/// What recent calls left to do, for the time between and during calls. `None` when there is nothing.
+pub fn recent(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
+    let calls = left_open(app);
+    if calls.is_empty() {
+        return None;
+    }
+    if app.back_hidden {
+        return Some(div().flex().flex_none().child(
+            controls::button("recent-show", Some("chevron-down"), "Show what to come back to", Look::Quiet, cx, |app, _, cx| {
+                app.back_hidden = false;
+                cx.notify();
+            }),
+        ));
+    }
+    let mut n = 0usize;
+    let cards: Vec<Div> = calls.into_iter().map(|(call, open)| {
+        let id = call.started_unix;
+        let name = crate::calls_view::name_of(app, call).to_owned();
+        let lines: Vec<_> = open.iter().take(LINES).map(|open| {
+            let (part, i) = (open.part, n);
+            n += 1;
+            div().id(("recent", i)).debug_selector(move || format!("recent-{i}"))
+                .role(Role::Button).tab_index(0).flex().flex_none().gap_3().px_2().py(px(5.)).rounded_md().cursor_pointer()
+                .hover(|s| s.bg(theme::raised())).border_1().border_color(gpui::transparent_black())
+                .focus_visible(|s| s.border_color(theme::text()))
+                // It opens the place in the text and plays nothing: a call may be going on.
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.choose_call(Some(id), cx);
+                    app.reading.go_to(part);
+                    cx.notify();
+                }))
+                .child(div().flex_none().w(px(100.)).text_size(px(13.5)).line_height(px(22.)).text_color(open.kind.colour()).child(open.kind.label(true)))
+                .child(div().flex_1().min_w_0().text_size(px(16.)).line_height(px(22.)).child(open.text.clone()))
+        }).collect();
+        let more = open.len().saturating_sub(LINES);
+        div().flex().flex_col().flex_1().min_w(px(520.)).gap_1()
+            .child(div().flex().items_baseline().gap_2().px_2()
+                .child(title(name, 19.).min_w_0().truncate())
+                .child(div().flex_none().text_size(px(13.5)).text_color(theme::dim()).child(when::date(id))))
+            .children(lines)
+            .when(more > 0, |s| s.child(div().px_2().text_size(px(13.5)).text_color(theme::dim()).child(format!("{more} more in the call"))))
+    }).collect();
+    Some(panel().debug_selector(|| "recent-calls".into())
+        .child(div().flex().flex_none().items_center().justify_between()
+            .child(title("To come back to", 22.))
+            .child(controls::button("recent-hide", Some("x"), "Hide", Look::Quiet, cx, |app, _, cx| {
+                app.back_hidden = true;
+                cx.notify();
+            })))
+        .child(div().flex().flex_wrap().gap_x_6().gap_y_4().children(cards)))
 }
 
 /// How wide the column with these lists is beside a text. On a large monitor the text needs no more than its own width.
@@ -78,6 +185,7 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
     let found = &reading.follow_up;
     let kinds = [
         (Shown::Promised, &found.promised, "back-promised"),
+        (Shown::Requested, &found.requested, "back-requested"),
         (Shown::Asked, &found.asked, "back-asked"),
         (Shown::Offered, &found.offered, "back-offered"),
     ];
@@ -86,11 +194,7 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
     let mut mine = div().flex().flex_col().gap_1();
     let mut theirs = div().flex().flex_col().gap_1();
     for (kind, sentences, id) in kinds.into_iter().filter(|(_, sentences, _)| !sentences.is_empty()) {
-        let colour = match kind {
-            Shown::Promised => theme::amber(),
-            Shown::Offered => theme::live(),
-            _ => theme::big_bottom(),
-        };
+        let colour = kind.colour();
         let mut lines = vec![];
         for (i, sentence) in sentences.iter().enumerate() {
             let to = answered(transcript, sentence);
@@ -134,17 +238,20 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
                             .flex_1()
                             .min_w_0()
                             .text_size(px(if large { 17. } else { 15.5 }))
-                            .child(text)
-                            .children(to.map(|to| {
-                                div().text_size(px(13.5)).text_color(theme::dim()).child(format!("to: {}", to.kept(transcript)))
-                            })),
+                            // What is to be done comes before "Will do".
+                            .map(|s| match &to {
+                                None => s.child(text),
+                                Some(to) => s.child(to.kept(transcript)).child(
+                                    div().text_size(px(13.5)).text_color(theme::dim()).child(format!("answer: {text}")),
+                                ),
+                            }),
                     ),
             );
         }
         if !lines.is_empty() {
             let count = lines.len();
             let head = title(format!("{} ({})", kind.label(found.call), lines.len()), 19.);
-            if large && kind != Shown::Promised {
+            if large && !matches!(kind, Shown::Promised | Shown::Requested) {
                 other += count;
                 theirs = theirs.child(head.text_color(colour).pt_2()).children(lines);
             } else {
@@ -153,7 +260,7 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
             }
         }
     }
-    if found.promised.is_empty() && found.asked.is_empty() && found.offered.is_empty() {
+    if found.promised.is_empty() && found.requested.is_empty() && found.asked.is_empty() && found.offered.is_empty() {
         return None;
     }
     let lists = div().flex().gap_5().child(mine.flex_1().min_w_0()).when(large, |s| s.child(theirs.flex_1().min_w_0()));
@@ -162,7 +269,7 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
         let reading = &app.reading;
         let Some(transcript) = &reading.transcript else { return String::new() };
         let found = &reading.follow_up;
-        [(Shown::Promised, &found.promised), (Shown::Asked, &found.asked), (Shown::Offered, &found.offered)]
+        [(Shown::Promised, &found.promised), (Shown::Requested, &found.requested), (Shown::Asked, &found.asked), (Shown::Offered, &found.offered)]
             .into_iter()
             .filter_map(|(kind, some)| to_lines(transcript, some, &format!("{}, {name}, {on}", kind.label(found.call))))
             .collect::<Vec<_>>()
@@ -193,13 +300,13 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
 }
 
 /// Nothing when the transcript has neither a promise nor a question, or when `card` shows them.
-pub fn row(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Context<MicApp>) -> Option<Div> {
+pub fn row(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Option<Div> {
     let reading = &app.reading;
     if room(app, window) && reading.shown == Shown::Everything {
         return None;
     }
     let found = &reading.follow_up;
-    let options: Vec<(String, Shown, SharedString)> = [Shown::Everything, Shown::Promised, Shown::Asked, Shown::Offered]
+    let options: Vec<(String, Shown, SharedString)> = [Shown::Everything, Shown::Promised, Shown::Requested, Shown::Asked, Shown::Offered]
         .into_iter()
         .filter_map(|shown| {
             let label = shown.label(found.call);
@@ -214,14 +321,6 @@ pub fn row(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Conte
     if options.len() == 1 {
         return None;
     }
-    // A name can be anything, and the text is read on another day than today.
-    let heading = format!("{}, {}", entry.name, when::date(entry.created_unix));
-    let list = |app: &MicApp, heading: &str| {
-        let reading = &app.reading;
-        to_lines(reading.transcript.as_ref()?, reading.shown.sentences(&reading.follow_up)?, heading)
-    };
-    // Not when copies leave out every word of the list.
-    let copies = list(app, &heading).is_some();
     Some(
         div()
             .flex()
@@ -232,11 +331,19 @@ pub fn row(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Conte
             .child(choices_by_id(options, &reading.shown, theme::cream(), cx, |app, shown, cx| {
                 app.reading.show(shown);
                 cx.notify();
-            }))
-            .when(copies, |s| {
-                s.child(copy_button(app, "said-copy-list", "Copy this list", Look::Quiet, cx, move |app| {
-                    list(app, &heading).unwrap_or_default()
-                }))
-            }),
+            })),
     )
+}
+
+/// Copies the list that is shown. It stands under the text, so that nothing moves when a list is chosen. `None` when
+/// copies leave out every word of it.
+pub fn copy_list(app: &MicApp, entry: &RecordingEntry, cx: &mut Context<MicApp>) -> Option<gpui::Stateful<Div>> {
+    // A name can be anything, and the text is read on another day than today.
+    let heading = format!("{}, {}", entry.name, when::date(entry.created_unix));
+    let list = |app: &MicApp, heading: &str| {
+        let reading = &app.reading;
+        to_lines(reading.transcript.as_ref()?, reading.shown.sentences(&reading.follow_up)?, heading)
+    };
+    list(app, &heading)?;
+    Some(copy_button(app, "said-copy-list", "Copy this list", Look::Quiet, cx, move |app| list(app, &heading).unwrap_or_default()))
 }

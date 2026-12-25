@@ -568,12 +568,7 @@ pub fn advise(heard: &Heard, gain_db: f32) -> Result<Advice, String> {
         format!("Your loud and normal words are {swing:.0} dB apart."),
         "The compressor evens out words. Steady keeps you as loud.",
     ));
-    findings.push(finding(
-        Grade::Good,
-        "Steps",
-        format!("On: Compressor, De-noise, {}Equaliser and Steady.", if studio.deess.on { "De-esser, " } else { "" }),
-        "Off: Gate, Exciter and Big Bottom.",
-    ));
+
     Ok(Advice { gain_db: gain_to, sound: sound.complete(), studio: studio.complete(), findings })
 }
 

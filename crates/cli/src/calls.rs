@@ -529,6 +529,7 @@ impl Calls {
         self.save();
         self.tell(News::Started);
         let Some(live) = &self.live else { return };
+        println!("{} call started", title(&live.saved.app));
         if self.settings.pause_music {
             let settings = self.settings.clone();
             let _ = self.desktop.send(Ask::Pause {
@@ -558,6 +559,7 @@ impl Calls {
         // Notes that were started again after a part was kept: the call opens the later ones.
         let recording = recording.or_else(|| live.saved.kept.take().map(|(dir, _)| dir));
         let secs = live.saved.log.secs();
+        println!("{} call ended after {:.0} min", title(&live.saved.app), secs / 60.0);
         if secs >= SHORTEST {
             let past = PastCall {
                 app: title(&live.saved.app),

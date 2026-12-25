@@ -3,7 +3,7 @@
 use crate::{
     app::{Assist, MicApp},
     controls::{
-        Control, Look, about, blocked, button, choices, DIAL_WIDTH, dial, dial_in, lamp, menu, note, on_plate,
+        Control, Look, about, blocked, button, choices, DIAL_WIDTH, dial, dial_beside, dial_in, lamp, menu, note, on_plate,
         panel, plate, tip, title, toggle,
     },
     editors::{Choice, Starts},
@@ -99,12 +99,12 @@ pub fn input(app: &MicApp, xdm: bool, small: bool, low: bool, tall: bool, cx: &m
         )
         // The set-up turns it off to hear the plain mic, and it comes back by itself.
         .child(if setting_up && app.before_tune.is_some() { div().child(on_paint(blocked("rumble-later", "Paused", "The set-up listens to the plain mic. Your choice comes back by itself"))) } else { rumble_choice(app, cx) });
-    let plate = plate(theme::cream()).px(px(18.)).py(px(if small { 10. } else { 14. })).gap(px(if small { 6. } else { 10. }));
     if small {
-        // One row, so that the open step follows at once. The rumble has a card of its own.
-        let row = div().flex().items_center().gap_4().child(dial(gain.0, gain.1, 58., on_plate(), cx)).child(judged);
-        return plate.child(if xdm { row.child(able) } else { row.child(rumble) });
+        // One low row, so that the open step follows at once. The rumble has a card of its own.
+        let row = div().debug_selector(|| "gain-strip".into()).flex().items_center().gap_4().child(dial_beside(gain.0, gain.1, 40., on_plate(), cx)).child(judged);
+        return plate(theme::cream()).px(px(14.)).py(px(4.)).child(if xdm { row.child(able) } else { row.child(rumble) });
     }
+    let plate = plate(theme::cream()).px(px(18.)).py(px(14.)).gap(px(10.));
     let head = div()
         .flex()
         .flex_none()
@@ -225,7 +225,7 @@ pub fn checked(app: &MicApp) -> Option<(&'static str, &'static str, Hsla)> {
 }
 
 /// Whether the level is right, in words, from what was said in the last seconds.
-fn verdict(app: &MicApp) -> (String, &'static str, Hsla) {
+pub fn verdict(app: &MicApp) -> (String, &'static str, Hsla) {
     if app.state.mic.is_none() {
         return ("No level".into(), "", theme::amber());
     }

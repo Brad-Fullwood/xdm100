@@ -95,6 +95,8 @@ const ORDERS: &[&str] = &[
     "forward", "invite", "message", "move", "order", "prepare", "print", "put", "raise", "remind", "ring", "schedule",
     "send", "share", "tell", "update", "write",
 ];
+/// "Can you send it" and "Would you mind closing the door" want something done. "Can you do Friday" is a question.
+const ASKS_FOR: &[&str] = &["create", "find", "finish", "fix", "follow", "get", "give", "look", "mind", "pass", "pick", "set", "sort", "take", "test"];
 const REQUESTS: &[&str] = &["let me know", "let us know", "make sure", "don't forget", "do not forget"];
 
 /// Asked in every call, and answered in it. One more word may follow, as in "How are you today?"
@@ -151,10 +153,13 @@ impl Sentence {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FollowUp {
     pub promised: Vec<Sentence>,
+    /// What the others want you to do: "Send me the picture."
+    pub requested: Vec<Sentence>,
+    /// Their questions.
     pub asked: Vec<Sentence>,
     /// What the others said they would do.
     pub offered: Vec<Sentence>,
-    /// The recording knows who spoke. Without that, both lists are of everyone.
+    /// The recording knows who spoke. Without that, promises and questions are of everyone, and nothing is a request.
     pub call: bool,
 }
 
@@ -168,7 +173,9 @@ pub fn follow_up(transcript: &Transcript) -> FollowUp {
             } else if part.who == Some(Who::Them) && heard.promises() {
                 found.offered.push(Sentence { said, words });
             // Without two sides it may be a talk that tells its listeners what to click.
-            } else if part.who != Some(Who::You) && heard.asks() || part.who == Some(Who::Them) && heard.requests() {
+            } else if part.who == Some(Who::Them) && heard.requests() {
+                found.requested.push(Sentence { said, words });
+            } else if part.who != Some(Who::You) && heard.asks() {
                 found.asked.push(Sentence { said, words });
             }
         }
@@ -220,7 +227,8 @@ pub fn to_lines(transcript: &Transcript, sentences: &[Sentence], heading: &str) 
                 return None;
             }
             let line = match answered(transcript, sentence) {
-                Some(to) => format!("{} (to: {})", text.trim_end_matches(['.', '!']), to.kept(transcript)),
+                // "Will do" says nothing on its own, so what is to be done comes first.
+                Some(to) => format!("{} (answer: {})", to.kept(transcript), text.trim_end_matches(['.', '!'])),
                 None => text,
             };
             Some(format!("{} {line}\n", clock(sentence.of(transcript)[0].start)))
@@ -321,7 +329,13 @@ impl Heard {
     }
 
     fn requests(&self) -> bool {
-        self.count > TAG_WORDS && (self.one_of(0, ORDERS) && !self.opens_with_a_name() || REQUESTS.iter().any(|request| self.has(0, request)))
+        let politely = self.one_of(0, &["can", "could", "would", "will"])
+            && self.has(1, "you")
+            && (self.one_of(2, ORDERS) || self.one_of(2, ASKS_FOR));
+        self.count > TAG_WORDS
+            && (politely
+                || self.one_of(0, ORDERS) && !self.opens_with_a_name()
+                || REQUESTS.iter().any(|request| self.has(0, request)))
     }
 
     /// Many orders are names of things too: "Order number is 12345", "Call quality was excellent". There a verb follows with
@@ -365,6 +379,11 @@ mod tests {
         !follow_up(&transcript).asked.is_empty()
     }
 
+    fn wants(text: &str) -> bool {
+        let transcript = Transcript { said: vec![said(Some(Who::Them), 0.0, text)], cuts: vec![] };
+        !follow_up(&transcript).requested.is_empty()
+    }
+
     #[test]
     fn every_way_to_promise_is_found() {
         for text in [
@@ -405,7 +424,7 @@ mod tests {
     fn questions_are_found_with_and_without_the_mark() {
         for text in [
             "Shall we start with the garden?", "And the shed, is that still green?", "You have the key?",
-            "Can you send me the plan", "So could you ask them.", "Do we need a permit", "When do they arrive", "Who tells the driver",
+            "Can you do Friday?", "Will you be there", "Do we need a permit", "When do they arrive", "Who tells the driver",
             "What is the price", "How many chairs do we need", "What about the roof", "Is there a second key", "Any idea when it opens",
             "Which one is ours", "What's the next step", "How are you getting on with the fence?", "Should we wait for them",
         ] {
@@ -421,7 +440,7 @@ mod tests {
             "Should you need more, call.", "I can do that.", "I wonder who will come.",
             "Can you hear me?", "Hi, how are you today?", "Can you see my screen now?",
         ] {
-            assert!(!asks(text), "{text}");
+            assert!(!asks(text) && !wants(text), "{text}");
         }
     }
 
@@ -431,15 +450,16 @@ mod tests {
             "Fine. Send me the picture when it is done.", "Put it on the same order number.", "Please check the label.",
             "Let me know when it is there.", "So make sure the door is shut.", "Don't forget the keys.",
             "Check the label is right.", "Send Priya what is left.",
+            "Can you send me the plan", "So could you ask them.", "Can you please look at the roof?", "Would you mind closing the door?",
         ] {
-            assert!(asks(text), "{text}");
+            assert!(wants(text) && !asks(text), "{text}");
         }
         for text in ["Send it.", "Sort of a green one.", "Checks are done.", "Look, it is late.", "They send a van.", "Order number is 12345.",
             "Call quality was excellent.", "Change is difficult."] {
-            assert!(!asks(text), "{text}");
+            assert!(!asks(text) && !wants(text), "{text}");
         }
         let one_track = Transcript { said: vec![said(None, 0.0, "Move the slider to the right.")], cuts: vec![] };
-        assert!(follow_up(&one_track).asked.is_empty());
+        assert!(follow_up(&one_track).asked.is_empty() && follow_up(&one_track).requested.is_empty());
     }
 
     #[test]
@@ -514,7 +534,7 @@ mod tests {
             cuts: vec![],
         };
         let found = follow_up(&transcript);
-        assert_eq!(to_lines(&transcript, &found.promised, "Garden").unwrap(), "Garden\n1:06 Will do (to: Can you paint it?)\n");
+        assert_eq!(to_lines(&transcript, &found.promised, "Garden").unwrap(), "Garden\n1:06 Can you paint it? (answer: Will do)\n");
         assert_eq!(to_lines(&transcript, &found.asked, "Garden").unwrap(), "Garden\n1:00 Can you paint it?\n");
     }
 

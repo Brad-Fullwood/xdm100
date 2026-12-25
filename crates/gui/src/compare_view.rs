@@ -567,6 +567,7 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
         .gap_2()
         .child(number)
         .child(title(shown.clone(), if small { 18. } else { 21. }).flex_1().min_w_0().truncate())
+        .children(heard.filter(|_| !hidden).and_then(|h| badge(h, quietest(app) == Some(name.as_str()), small)))
         .when(in_use && !there, |s| s.child(icon("check", 15., ink)).child("In use"))
         .when(!hidden && !small, |s| s.child(sound_view::steps_of(whole, ink)));
     let picture = div()
@@ -600,7 +601,7 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
     let foot = div().flex().flex_none().items_center().gap_3().h(px(30.)).child(
         div().flex().flex_1().min_w_0().items_center().gap_3().text_size(px(13.)).children(heard.filter(|_| !hidden).map(|h| {
             let used = app.state.compare.ready.get(&app.sound_name().0).map(|h| h.lufs);
-            facts(h, small, crate::editors::wide(window), used.filter(|_| !in_use), quietest(app) == Some(name.as_str()), compare.equal)
+            facts(h, small, used.filter(|_| !in_use), compare.equal)
         })),
     );
     let pick = name.clone();
@@ -673,8 +674,9 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
                 div()
                     .id("tone")
                     .flex_none()
-                    .w(gpui::relative(0.36))
-                    .max_w(px(260.))
+                    // How the tone differs is what the eye finds here. How loud the words were looks much the same on all.
+                    .w(gpui::relative(0.63))
+                    .max_w(px(620.))
                     .flex()
                     .flex_col()
                     .rounded_sm()
@@ -731,15 +733,18 @@ fn quietest(app: &MicApp) -> Option<&str> {
     (best.0 - last.0 > 3.0).then_some(best.1)
 }
 
-/// What the ear should notice, in numbers. `used` is how loud the sound in use is, for all others.
-fn facts(heard: &Heard, small: bool, wide: bool, used: Option<f32>, best: bool, equal: bool) -> Stateful<Div> {
-    let cuts = heard.lost > CUTS;
+/// The same two numbers in the same places on every card, so that they are read down and across. `used` is how loud the
+/// sound in use is, for all others.
+fn facts(heard: &Heard, small: bool, used: Option<f32>, equal: bool) -> Stateful<Div> {
     let under = heard.lufs - heard.room;
-    let words = if cuts {
-        format!("{:.0}% of your words are turned down so far that they drop out.", heard.lost * 100.0)
-    } else {
-        "How far the room and the keys between your words are under your voice. More is quieter.".into()
+    let louder = match used.map(|used| (heard.lufs.round() - used.round()) as i32) {
+        None => String::new(),
+        Some(0) => " As loud as the sound in use.".into(),
+        Some(more) => format!(" {} dB {} than the sound in use.", more.abs(), if more > 0 { "louder" } else { "quieter" }),
     };
+    let matched = if equal { " \"Same loudness\" plays all of them equally loud." } else { "" };
+    let words = format!("How loud callers get your voice.{louder}{matched}\nThe room is how far the noise and the keys between your words are under it. More is quieter.");
+    let figure = |wide: f32, words: String| div().flex_none().when(!small, |s| s.w(px(wide))).whitespace_nowrap().child(words);
     div()
         .id("facts")
         .flex()
@@ -747,50 +752,36 @@ fn facts(heard: &Heard, small: bool, wide: bool, used: Option<f32>, best: bool, 
         .gap_3()
         .min_w_0()
         .tooltip(tip(words))
-        .when(!cuts || !small, |s| {
-            let more = used.map(|used| (heard.lufs.round() - used.round()) as i32);
-            // With the same loudness for all, the numbers are not what the ear hears.
-            let words = match more {
-                Some(0) if wide => format!("Voice {:.0} dB, as loud as now", heard.lufs),
-                Some(more) if equal && wide => format!("Before matching: {} dB {}", more.abs(), if more > 0 { "louder" } else { "quieter" }),
-                Some(more) if wide => format!("Voice {:.0} dB, {} dB {}", heard.lufs, more.abs(), if more > 0 { "louder" } else { "quieter" }),
-                Some(0) => "Voice as loud as now".to_owned(),
-                Some(more) => format!("{} {} dB {}", if equal { "Was" } else { "Voice" }, more.abs(), if more > 0 { "louder" } else { "quieter" }),
-                None => format!("Voice {:.0} dB", heard.lufs),
-            };
-            s.child(div().whitespace_nowrap().child(words))
-        })
-        .when(!cuts || !small, |s| s.child(div().whitespace_nowrap().child(format!("Room {under:.0} dB {}", if small { "under" } else { "under it" }))))
-        .when(best && !small, |s| {
-            s.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .px(px(6.))
-                    .rounded_sm()
-                    .bg(theme::well())
-                    .text_color(theme::live())
-                    .whitespace_nowrap()
-                    .child(icon("check", 13., theme::live()))
-                    .child("Quietest room"),
-            )
-        })
-        .when(cuts, |s| {
-            s.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .px(px(6.))
-                    .rounded_sm()
-                    .bg(theme::well())
-                    .text_color(theme::amber())
-                    .whitespace_nowrap()
-                    .child(icon("triangle-alert", 13., theme::amber()))
-                    .child("Cuts words"),
-            )
-        })
+        .child(figure(192., format!("Voice {:.0} dB{}", heard.lufs, if equal && !small { " before matching" } else { "" })))
+        .child(figure(130., format!("Room {under:.0} dB under")))
+}
+
+/// What sets a sound apart from the others: it cuts words, or it has the quietest room.
+fn badge(heard: &Heard, best: bool, small: bool) -> Option<Stateful<Div>> {
+    let (glyph, words, colour, why) = if heard.lost > CUTS {
+        ("triangle-alert", "Cuts words", theme::amber(), format!("{:.0}% of your words are turned down so far that they drop out.", heard.lost * 100.0))
+    } else if best && !small {
+        ("check", "Quietest room", theme::live(), "Of all these, the noise between your words is lowest here.".into())
+    } else {
+        return None;
+    };
+    Some(
+        div()
+            .id("badge")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(5.))
+            .px(px(6.))
+            .rounded_sm()
+            .bg(theme::well())
+            .text_color(colour)
+            .text_size(px(13.))
+            .whitespace_nowrap()
+            .tooltip(tip(why))
+            .child(icon(glyph, 13., colour))
+            .child(words),
+    )
 }
 
 /// The take in grey, what comes out of it in colour, and a yellow mark over the words that are cut away, both from [`xdm100_core::compare::BOTTOM`] to 0 dB.

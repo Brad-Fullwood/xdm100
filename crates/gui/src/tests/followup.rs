@@ -38,11 +38,14 @@ fn a_choice_shows_only_those_sentences_and_copies_them(cx: &mut TestAppContext) 
     let (app, _, cx) = open_with(cx, call());
     assert!(!on_screen(cx, "said-copy-list"), "Copy all is there for everything");
     click(cx, "said-asked");
-    assert!(on_screen(cx, "said-1") && !on_screen(cx, "said-2"));
+    assert!(on_screen(cx, "said-0") && !on_screen(cx, "said-1"));
     click(cx, "said-copy-list");
     let lines = copied(cx);
     assert!(lines[0].starts_with("one, ") && lines[0].ends_with(" 1970"), "{lines:?}");
-    assert_eq!(lines[1..], ["0:01 Who tells the baker?", "0:20 Can you bring the cake?"]);
+    assert_eq!(lines[1..], ["0:01 Who tells the baker?"]);
+    click(cx, "said-requested");
+    click(cx, "said-copy-list");
+    assert_eq!(copied(cx)[1..], ["0:20 Can you bring the cake?"]);
     click(cx, "said-promised");
     assert!(on_screen(cx, "said-0") && !on_screen(cx, "said-1"));
     click(cx, "said-copy-list");
@@ -172,7 +175,7 @@ fn a_short_promise_shows_copies_and_plays_what_it_answers(cx: &mut TestAppContex
     let (app, sent, cx) = open_with(cx, asked);
     click(cx, "said-promised");
     click(cx, "said-copy-list");
-    assert_eq!(copied(cx)[1..], ["0:12 I will ring the baker today.", "0:24 Will do (to: Can you bring the cake?)"]);
+    assert_eq!(copied(cx)[1..], ["0:12 I will ring the baker today.", "0:24 Can you bring the cake? (answer: Will do)"]);
     let at = first_word(cx, "said-1");
     cx.simulate_click(at, Modifiers::default());
     cx.run_until_parked();
@@ -196,15 +199,17 @@ fn a_large_monitor_lists_both_kinds_beside_the_text(cx: &mut TestAppContext) {
     for width in [2196., 3052.] {
         cx.simulate_resize(size(px(width), px(1648.)));
         cx.run_until_parked();
-        assert!(on_screen(cx, "back-promised-0") && on_screen(cx, "back-asked-1"), "at {width}");
+        assert!(on_screen(cx, "back-promised-0") && on_screen(cx, "back-asked-0") && on_screen(cx, "back-requested-0"), "at {width}");
         assert!(on_screen(cx, "said-2") && !on_screen(cx, "said-promised"), "one place for the same list");
     }
     click(cx, "back-copy");
     let lines = copied(cx);
-    assert!(lines[0].starts_with("You said you would, one, "), "{lines:?}");
+    assert!(lines[0].starts_with("You promised, one, "), "{lines:?}");
     assert_eq!(lines[1], "0:12 I will ring the baker today.");
-    assert!(lines[3].starts_with("They asked, one, "), "{lines:?}");
-    assert_eq!(lines[4..], ["0:01 Who tells the baker?", "0:20 Can you bring the cake?"]);
+    assert!(lines[3].starts_with("Requests, one, "), "{lines:?}");
+    assert_eq!(lines[4], "0:20 Can you bring the cake?");
+    assert!(lines[6].starts_with("Questions, one, "), "{lines:?}");
+    assert_eq!(lines[7..], ["0:01 Who tells the baker?"]);
     // The words are chosen in the text, and heard.
     click(cx, "back-promised-0");
     assert_eq!(requests(&sent), [Request::PlayRecording(Some("/recordings/one/mix.wav".into()))]);
@@ -226,6 +231,27 @@ fn words_are_chosen_in_the_text_of_a_large_monitor(cx: &mut TestAppContext) {
     assert_eq!(them.left(), you.left(), "one list for both");
     cx.simulate_click(point(you.left() + px(8.), you.top() + px(12.)), Modifiers::default());
     app.read_with(cx, |app, _| assert_eq!(app.reading.chosen, Some(((1, 0), (1, 0)))));
+}
+
+#[gpui::test]
+fn what_recent_calls_left_to_do_stands_under_a_call(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open_with(cx, call());
+    app.update(cx, |app, cx| app.open_page(Page::Calls, cx));
+    tell(&app, cx, Event::PastCalls(vec![PastCall { app: "Teams".into(), started_unix: 5, recording: Some("/recordings/one".into()), ..PastCall::default() }]));
+    tell(&app, cx, Event::Call(Some(Call { app: "Teams".into(), secs: 60.0, ..Call::default() })));
+    cx.simulate_resize(size(px(2196.), px(1648.)));
+    cx.run_until_parked();
+    assert!(on_screen(cx, "recent-0") && on_screen(cx, "recent-1") && !on_screen(cx, "recent-2"), "a promise and a request");
+    click(cx, "recent-hide");
+    assert!(!on_screen(cx, "recent-0"));
+    click(cx, "recent-show");
+    requests(&sent);
+    click(cx, "recent-0");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.selected_call, Some(5));
+        assert_eq!(app.reading.chosen, Some(((1, 4), (1, 9))));
+    });
+    assert!(!requests(&sent).iter().any(|r| matches!(r, Request::PlayRecording(_))), "nothing plays into the call");
 }
 
 #[gpui::test]

@@ -173,6 +173,8 @@ pub enum InputField {
     Search,
     /// The name of a recording to find.
     Library,
+    /// The past call to find.
+    Calls,
     /// The panel of Ctrl+K.
     Find,
     Term,
@@ -350,13 +352,19 @@ pub struct MicApp {
     pub(crate) show_keys: bool,
     /// The first words of recordings that were written down.
     pub(crate) openings: std::collections::HashMap<PathBuf, String>,
+    /// What each call with a text left to do, and whether the list of it is put away until the window closes.
+    pub(crate) to_do: std::collections::HashMap<PathBuf, Vec<crate::followup_view::Open>>,
+    pub(crate) back_hidden: bool,
+    /// The name or the first words of a past call to find.
+    pub(crate) call_search: String,
     /// The list of recordings shows in the place of the open one, in a narrow window.
     pub(crate) list_open: bool,
     /// The steps of a firmware update are shown although nothing is new.
     pub(crate) update_tool: bool,
     pub(crate) facts: firmware_view::Facts,
     /// Only show problems in the recent log on Settings.
-    pub(crate) log_problems: bool,
+    /// Whether the log is shown with more than its problems, once the user chose that.
+    pub(crate) log_all: Option<bool>,
     pub(crate) show_log: bool,
     /// Where the log was saved, or why not.
     pub(crate) log_saved: Option<Result<String, String>>,
@@ -378,6 +386,9 @@ pub struct MicApp {
     pub(crate) channel_meters: BTreeMap<String, [Peak; 2]>,
     /// The last minute of every channel and every mix of the mixer.
     pub(crate) lanes: Shared<BTreeMap<String, Minute>>,
+    /// Channels of the mixer that were opened by hand or by a program, until the page is left, and those folded away.
+    pub(crate) opened: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    pub(crate) folded: std::cell::RefCell<std::collections::BTreeSet<String>>,
     pub(crate) mix_meters: BTreeMap<Mix, [Peak; 2]>,
     /// How the pages whose faders and pictures take the height that is left fit the window.
     pub(crate) mixer_fit: crate::page::Fitted,
@@ -527,10 +538,13 @@ impl MicApp {
             dictation: Default::default(),
             show_keys: false,
             openings: Default::default(),
+            to_do: Default::default(),
+            back_hidden: false,
+            call_search: String::new(),
             list_open: false,
             update_tool: false,
             facts: Default::default(),
-            log_problems: false,
+            log_all: None,
             show_log: false,
             log_saved: None,
             checked: None,
@@ -547,6 +561,8 @@ impl MicApp {
             channel_meters: BTreeMap::new(),
             lanes: Rc::default(),
             mixer_fit: Default::default(),
+            opened: Default::default(),
+            folded: Default::default(),
             pads_fit: Default::default(),
             mix_meters: BTreeMap::new(),
             presets,
@@ -656,8 +672,8 @@ impl MicApp {
                     self.settle_mix();
                 }
                 self.find_base();
-                // Whoever is in a call keeps hearing the old sound until the new one is wanted.
-                if ready && !self.hearing().is_empty() {
+                // It starts on the old sound, so that whoever listens keeps hearing it until the new one is wanted.
+                if ready {
                     self.hear_before(true, cx);
                 }
                 self.follow_compare(cx);
@@ -765,6 +781,7 @@ impl MicApp {
             Update::Service(Event::Transcript { dir, transcript }) => {
                 if let Some(transcript) = &transcript {
                     self.openings.extend(recordings_view::opening(transcript).map(|words| (dir.clone(), words)));
+                    self.to_do.insert(dir.clone(), crate::followup_view::open_ones(transcript));
                     self.text_is_there(&dir);
                 }
                 self.receive_transcript(dir, transcript);
@@ -1166,6 +1183,7 @@ impl MicApp {
             self.close_compare(cx);
         }
         self.page = page;
+        self.opened.borrow_mut().clear();
         self.watch_sound();
         self.menu = None;
         self.confirm = None;
@@ -1561,6 +1579,7 @@ impl MicApp {
             InputField::CallApp => self.call_app.clone(),
             InputField::Search => self.reading.search.clone(),
             InputField::Library => self.library_search.clone(),
+            InputField::Calls => self.call_search.clone(),
             InputField::Find => self.find_typed(),
             InputField::Term => self.term.clone(),
             InputField::Passages => self.dictation.query.clone(),
@@ -1594,6 +1613,7 @@ impl MicApp {
                 self.library_search = value;
                 self.look_for_said(cx);
             }
+            InputField::Calls => self.call_search = value,
             InputField::Find => self.find_type(value, cx),
             InputField::Term => self.term = value,
             InputField::Passages => self.dictation.query = value,
@@ -1704,7 +1724,7 @@ impl MicApp {
                 }
             }
             InputField::Search => self.reading.next_hit(false),
-            InputField::Library | InputField::Passages => self.active_input = None,
+            InputField::Library | InputField::Calls | InputField::Passages => self.active_input = None,
             // The panel takes Enter itself.
             InputField::Find => {}
             InputField::Mend => self.mend(false, cx),
@@ -1723,7 +1743,7 @@ impl MicApp {
 
     fn handle_input_key(&mut self, field: InputField, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let max_len: usize = match field {
-            InputField::RecordingName | InputField::Search | InputField::Library | InputField::Find | InputField::Term | InputField::Mend | InputField::Passages => 80,
+            InputField::RecordingName | InputField::Search | InputField::Library | InputField::Calls | InputField::Find | InputField::Term | InputField::Mend | InputField::Passages => 80,
             _ => 30,
         };
         let mut val = self.field_value(field);
@@ -1756,7 +1776,7 @@ impl MicApp {
                 if field == InputField::Mend {
                     self.mending = None;
                 }
-                if matches!(field, InputField::Search | InputField::Library | InputField::Passages) {
+                if matches!(field, InputField::Search | InputField::Library | InputField::Calls | InputField::Passages) {
                     self.set_field_value(field, String::new(), cx);
                 }
             }

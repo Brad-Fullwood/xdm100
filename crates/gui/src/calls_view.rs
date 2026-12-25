@@ -8,7 +8,7 @@ use crate::{
         Look, button, choices, decibels, duration, icon, lamp, led_row_in, menu, note, on_rack, panel, plate, tip, title,
         toggle,
     },
-    editors, followup_view, header, other_mic_view,
+    editors, followup_view, header, mic_view, other_mic_view,
     page::{self, Width, filled},
     recordings_view, theme, transcript_view, when,
 };
@@ -127,7 +127,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         if width == Width::Middle && empty {
             panel().flex_row().gap_5().child(options.flex_1().min_w_0()).child(line.w(px(1.))).child(programs.flex_1().min_w_0())
         } else {
-            panel().gap_5().child(options).child(line.h(px(1.))).child(programs)
+            panel().gap_5().child(options).child(line.h(px(1.))).child(programs).children(clearing(app, cx))
         }
     });
     let setup = setup.map(|s| {
@@ -143,13 +143,31 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .tooltip(tip("Close call settings")),
         ))
     });
-    let list = history(app, small, header::low(window), cx);
+    let list = history(app, small, window, cx);
     let list = if small || app.past_calls.is_empty() { list.flex_none() } else { filled(list) };
     let mut main = page::stack().when(!small, |s| s.gap(px(16.)));
+    // A low window has this in one line above the list instead.
+    if app.call.is_none() && !empty && (small || !header::low(window)) {
+        main = main.child(ready(app, small));
+    }
     match current {
         Shown::Live(call) => {
             main = main.child(live(app, call, window, cx).flex_none());
-            if !small {
+            if !small && tall {
+                // The voice, with the marked moments beside it while notes are taken, and what the last calls left to do.
+                let heard = call.other_mic.is_none() && app.state.mic.is_some();
+                if heard || call.notes {
+                    main = main.child(div().flex().flex_none().h(px(400.)).gap(px(16.))
+                        .when(heard, |s| s.child(editors::voice(app).flex_1().min_w_0()))
+                        .when(call.notes, |s| s.child(marked(app, call).map(|m| if heard { m.w(px(400.)).flex_none() } else { m.flex_1() }))));
+                }
+                let left = followup_view::recent(app, cx);
+                let shows = left.is_some() && !app.back_hidden;
+                main = main.children(left.map(|left| if shows { filled(left) } else { left }));
+                if !shows && app.past_calls.len() > 1 {
+                    main = main.child(filled(trend(app, None, false, cx)).min_h(px(TREND)));
+                }
+            } else if !small {
                 if call.notes {
                     main = main.children(flags(app, call));
                 }
@@ -157,13 +175,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 if call.notes && header::low(window) {
                     // The marks need the room.
                 } else if call.other_mic.is_none() && app.state.mic.is_some() {
-                    let share = tall && app.past_calls.len() > 1;
                     main = main.child(filled(editors::voice(app)).min_h(px(180.)).max_h(px(300.)));
-                    if share {
-                        main = main.child(trend(app, None, false, cx).flex_none().h(px(TREND)));
-                    }
-                } else if tall && app.past_calls.len() > 1 {
-                    main = main.child(trend(app, None, false, cx).flex_none().h(px(TREND)));
                 }
             }
         }
@@ -236,6 +248,62 @@ fn waits(app: &MicApp) -> String {
     }
 }
 
+/// The strip of the call while there is none: the sound a call gets, whether the mic is right for it, and what happens by
+/// itself.
+fn ready(app: &MicApp, small: bool) -> Div {
+    let (words, advice, colour) = mic_view::verdict(app);
+    let sound = app.calls.preset.clone().unwrap_or_else(|| app.sound_name().0.to_string());
+    let mut then: Vec<&str> = vec![];
+    if app.calls.pause_music {
+        then.push("Music pauses");
+    }
+    if app.calls.no_pedals {
+        then.push("voice effects go off");
+    }
+    let then = match then.as_slice() {
+        [] => "Nothing else changes".to_owned(),
+        parts => capital(&parts.join(", ")),
+    };
+    let fact = |name: &'static str, value: String, more: String, colour: Hsla| {
+        div().flex_1().min_w(px(if small { 200. } else { 190. }))
+            .child(div().text_size(px(13.)).text_color(theme::dim()).child(name))
+            .child(title(value, 19.).text_color(colour).truncate())
+            .when(!more.is_empty(), |s| s.child(div().text_size(px(13.)).text_color(theme::dim()).truncate().child(more)))
+    };
+    panel().debug_selector(|| "call-ready".into()).flex_none().flex_row().flex_wrap().items_start().gap_x_5().gap_y_3().py_3()
+        .child(div().flex().flex_none().items_center().gap_3().w(px(if small { 300. } else { 320. }))
+            .child(icon("phone", 26., theme::dim()))
+            .child(div().flex_1().min_w_0().child(title("Ready for a call", 22.)).child(div().text_size(px(13.)).text_color(theme::dim()).child(waits(app)))))
+        .child(fact("Sound", sound, if app.calls.preset.is_some() { "Comes on with the call" } else { "The one in use now" }.into(), theme::text()))
+        .child(fact("Mic", words, advice.into(), if colour == theme::red() || colour == theme::amber() || colour == theme::live() { colour } else { theme::text() }))
+        .child(fact("When it starts", then, "Take notes is off until you press it".into(), theme::text()))
+}
+
+/// The end of the settings: forget every call.
+fn clearing(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
+    if app.past_calls.is_empty() {
+        return None;
+    }
+    let row = div().flex().flex_wrap().items_center().gap_2().pt_4().border_t_1().border_color(theme::line());
+    Some(if app.confirm == Some(Confirm::ClearCalls) {
+        row.child("Forget them all? Recordings stay.")
+            .child(button("calls-clear-yes", None, "Forget them", Look::Lit(theme::red()), cx, |app, _, cx| {
+                app.confirm = None;
+                app.send(Request::ClearCalls);
+                cx.notify();
+            }))
+            .child(button("calls-clear-no", None, "Keep them", Look::Quiet, cx, |app, _, cx| {
+                app.confirm = None;
+                cx.notify();
+            }))
+    } else {
+        row.child(button("calls-clear", Some("trash-2"), "Forget all past calls", Look::Quiet, cx, |app, _, cx| {
+            app.confirm = Some(Confirm::ClearCalls);
+            cx.notify();
+        }))
+    })
+}
+
 fn idle(app: &MicApp) -> Div {
     panel()
         .items_center()
@@ -297,7 +365,12 @@ fn live(app: &MicApp, call: &Call, window: &Window, cx: &mut Context<MicApp>) ->
         .flex_wrap()
         .gap_x_6()
         .gap_y_3()
-        .child(side(if app.private() { "You, private" } else if muted { "You, muted" } else { "You" }, call.you_talking && !muted && there, you(), if muted || !there { 0.0 } else { call.you_level }))
+        .child(side(if app.private() { "You, private" } else if muted { "You, muted" } else { "You" }, call.you_talking && !muted && there, you(), if muted || !there { 0.0 } else { call.you_level })
+            // From the last seconds, so that it does not jump with every word.
+            .when(!muted && there && call.other_mic.is_none(), |s| {
+                let words = match mic_view::verdict(app).0 { say if say == "Say something" => "Quiet now".to_owned(), words => words };
+                s.child(div().debug_selector(|| "call-loudness".into()).flex_none().w(px(118.)).font_weight(FontWeight::SEMIBOLD).child(words))
+            }))
         .child(side("Them", call.them_talking, them(), call.them_level));
     plate(if muted { theme::red() } else { theme::live() })
         .px_5()
@@ -323,49 +396,22 @@ fn live(app: &MicApp, call: &Call, window: &Window, cx: &mut Context<MicApp>) ->
                         app.send(Request::Mute(false))
                     }))
                 })
-                .child(title(turn, 22.))
+                .when(!muted && there && call.other_mic.is_none(), |s| {
+                    s.child(button("call-mute", Some("mic-off"), "Mute", Look::Ink, cx, |app, _, _| app.send(Request::Mute(true))))
+                })
+                // The lamps beside the meters say the same.
+                .when(!small, |s| s.child(title(turn, 22.)))
                 .child(title(duration(call.secs), 46.)),
         )
         .child(notes(app, call, small, cx).flex_none())
         .child(timeline(&call.talk, call.secs, true, call.notes_from.map(|from| [(from / call.secs.max(0.1)).min(1.) as f32, 1.]), &call.mark_secs)
             .debug_selector(|| "call-timeline".into())
             .flex_none()
-            .h(px(if small { 126. } else if low { 150. } else { 190. })))
+            .h(px(if small { 126. } else if low { 150. } else { 170. })))
         .child(side_by_side)
-        .child(division(call))
+        .child(share(&call.talk))
 }
 
-/// The parts of a call in whole seconds that add up to the length written over them. The seconds that are left after
-/// cutting each one off go to the parts that lost the most.
-fn whole_secs<const N: usize>(parts: [f64; N], all: f64) -> [f64; N] {
-    let mut whole = parts.map(f64::floor);
-    let mut order: Vec<usize> = (0..N).collect();
-    order.sort_by(|a, b| parts[*b].fract().total_cmp(&parts[*a].fract()));
-    let left = (all.floor() - whole.iter().sum::<f64>()).clamp(0., N as f64) as usize;
-    for i in order.into_iter().take(left) {
-        whole[i] += 1.;
-    }
-    whole
-}
-
-/// The times of the call so far. The chart over them has no numbers. Each second belongs to just one of these four groups, even if
-/// people speak over each other.
-fn division(call: &Call) -> Div {
-    let talk = &call.talk;
-    let times = [
-        ("You alone", (talk.you_secs - talk.both_secs).max(0.), you()),
-        ("Both together", talk.both_secs, theme::cream()),
-        ("Them alone", (talk.them_secs - talk.both_secs).max(0.), them()),
-        ("Neither", (call.secs - talk.you_secs - talk.them_secs + talk.both_secs).max(0.), theme::dim()),
-    ];
-    let shown = whole_secs(times.map(|(_, secs, _)| secs), call.secs);
-    div().debug_selector(|| "call-division".into()).flex().flex_none().flex_wrap().gap_x_4().gap_y_1().children(times.into_iter().zip(shown).map(|((label, _, colour), secs)| {
-        div().flex().flex_1().items_center().gap_2()
-            .child(div().flex_none().size(px(10.)).rounded_full().bg(colour).border_1().border_color(theme::ink()))
-            .child(div().whitespace_nowrap().child(label))
-            .child(title(duration(secs), 21.))
-    }))
-}
 
 /// One side of the call: lamp, name and meter.
 fn side(name: &'static str, talking: bool, colour: Hsla, level: f32) -> Div {
@@ -380,13 +426,10 @@ fn side(name: &'static str, talking: bool, colour: Hsla, level: f32) -> Div {
         .child(div().flex_1().min_w_0().child(led_row_in(colour, decibels(level))))
 }
 
-/// The moments marked so far, while notes run.
-fn flags(app: &MicApp, call: &Call) -> Option<Div> {
-    if call.mark_secs.is_empty() {
-        return None;
-    }
+/// Each moment marked so far, the newest first.
+fn flag_rows(call: &Call) -> Vec<Div> {
     let from = call.started_unix;
-    let marks = call.mark_secs.iter().enumerate().rev().map(|(i, at)| {
+    call.mark_secs.iter().enumerate().rev().map(|(i, at)| {
         div()
             .debug_selector(move || format!("call-flag-{i}"))
             .flex()
@@ -400,12 +443,33 @@ fn flags(app: &MicApp, call: &Call) -> Option<Div> {
             .child(icon("flag", 16., theme::exciter()))
             .child(title(duration(*at), 19.))
             .child(div().text_size(px(14.)).text_color(theme::dim()).child(format!("at {}", when::clock(from + *at as u64))))
-    });
-    let after = if app.state.words_settings.transcribe_new {
+    }).collect()
+}
+
+fn after_call(app: &MicApp) -> &'static str {
+    if app.state.words_settings.transcribe_new {
         "The call is written down when it ends, not while it goes on. Each mark is then named by the words just before it."
     } else {
         "When the call ends you can play it here and get its text. Each mark is then named by the words just before it."
-    };
+    }
+}
+
+/// The marked moments in a column beside the voice.
+fn marked(app: &MicApp, call: &Call) -> Div {
+    let count = call.mark_secs.len();
+    panel()
+        .debug_selector(|| "call-marked".into())
+        .child(title(if count == 0 { "Marked moments".to_owned() } else { format!("Marked moments ({count})") }, 21.).flex_none())
+        .child(note(if count == 0 { "Press M or Mark this moment when something matters." } else { after_call(app) }).text_size(px(13.5)).line_height(px(18.)).flex_none())
+        .child(div().id("call-marked-list").flex().flex_col().flex_1().min_h_0().gap_2().overflow_y_scroll().children(flag_rows(call)))
+}
+
+/// The same above the voice, where the window is not tall.
+fn flags(app: &MicApp, call: &Call) -> Option<Div> {
+    if call.mark_secs.is_empty() {
+        return None;
+    }
+    let (marks, after) = (flag_rows(call), after_call(app));
     Some(panel()
         .flex_none()
         .child(div().flex().items_center().justify_between().gap_4()
@@ -471,20 +535,40 @@ fn keeping(call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div {
     // The next picture takes the light away again. One comes at least once a second in a call.
     let fresh = last.is_some_and(|at| now.saturating_sub(at) < MARK_LIT);
     let marks = match last.map(when::clock) {
-        None => ("Or press M".to_owned(), 14.),
+        None => ("Or press M".to_owned(), 16.),
         Some(at) if call.marks == 1 => (format!("1 mark, at {at}"), 18.),
         Some(at) => (format!("{} marks, the last at {at}", call.marks), 18.),
     };
-    let look = if fresh { Look::Lit(theme::cream()) } else { Look::InkChosen };
+    let look = if fresh { Look::Lit(theme::cream()) } else { Look::Quiet };
+    // A band of its own colour, so that nobody forgets that both sides are kept.
     div()
+        .debug_selector(|| "call-recording-band".into())
         .flex()
         .flex_wrap()
         .items_center()
         .gap_x_4()
         .gap_y_2()
-        .pt_2()
-        .border_t_1()
-        .border_color(theme::ink().opacity(0.28))
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(theme::mix(theme::well(), theme::red(), 0.24))
+        .border_1()
+        .border_color(theme::red())
+        .text_color(theme::text())
+        .child(
+            div()
+                .id("notes-kept")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .child(lamp(true, theme::red(), 15.))
+                .child(div().min_w_0().child(title(match call.notes_from {
+                    Some(from) => format!("Recording both sides {}", duration((call.secs - from).max(0.))),
+                    None => "Recording both sides".into(),
+                }, 19.)).when(!small, |s| s.child(div().text_size(px(13.)).child("To play and read after the call"))))
+                .tooltip(tip("The sound of this call is being kept. When the call ends, you can play and read it here, with you and them as separate files.")),
+        )
         .child(
             button("call-mark", Some("flag"), "Mark this moment", look, cx, |app, _, _| app.send(Request::CallMark))
                 .flex_none(),
@@ -496,34 +580,23 @@ fn keeping(call: &Call, small: bool, cx: &mut Context<MicApp>) -> Div {
                 .flex_none()
                 .tooltip(tip("Each mark is a flag on the notes, named afterwards by the words that were just said.")),
         )
-        .child(div().flex_none().w(px(1.)).h(px(30.)).bg(theme::ink().opacity(0.28)))
+        .child(div().flex_1())
         .child(
-            div()
-                .id("notes-kept")
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .child(lamp(true, theme::red(), 15.))
-                .when(!small, |s| s.child(div().min_w_0().child(title(match call.notes_from {
-                    Some(from) => format!("Recording {}", duration((call.secs - from).max(0.))),
-                    None => "Recording".into(),
-                }, 18.)).child(div().text_size(px(13.)).child("To play and read after the call"))))
-                .tooltip(tip("The sound of this call is being kept. When the call ends, you can play and read it here, with you and them as separate files.")),
-        )
-        .child(
-            button("notes-finish", Some("square"), "Stop and keep", Look::InkChosen, cx, |app, _, _| {
+            button("notes-finish", Some("square"), "Stop and keep", Look::Lit(theme::red()), cx, |app, _, _| {
                 app.send(Request::KeepCallNotes)
             })
             .flex_none()
             .tooltip(tip("The call goes on. The notes so far open here when it ends.")),
         )
         .child(
-            button("notes-stop", Some("trash-2"), if small { "" } else { "Discard" }, Look::Ink, cx, |app, _, cx| {
+            button("notes-stop", Some("trash-2"), if small { "" } else { "Discard" }, Look::Quiet, cx, |app, _, cx| {
                 app.confirm = Some(Confirm::DropNotes);
                 cx.notify();
             })
             .flex_none()
+            // Away from the button that keeps it.
+            .ml(px(if small { 8. } else { 28. }))
+            .aria_label("Discard the recording")
             .tooltip(tip("Stop, and throw away the sound kept so far")),
         )
 }
@@ -805,7 +878,8 @@ fn capital(name: &str) -> String {
 }
 
 /// The call going on now, then past ones by day.
-fn history(app: &MicApp, small: bool, compact: bool, cx: &mut Context<MicApp>) -> Div {
+fn history(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
+    let compact = header::low(window);
     let open = match shown(app) {
         Shown::Past(call) => Some(call.started_unix),
         _ => None,
@@ -842,8 +916,8 @@ fn history(app: &MicApp, small: bool, compact: bool, cx: &mut Context<MicApp>) -
             )
             .child(title(duration(call.secs), 21.))
     });
-    // Without a call the page shows the last one, so it says here that none is on.
-    let none = (app.call.is_none() && !small && !app.past_calls.is_empty()).then(|| {
+    // Without a call the page shows the last one, so a window without room for the strip over it says here that none is on.
+    let none = (app.call.is_none() && !small && compact && !app.past_calls.is_empty()).then(|| {
         div()
             .debug_selector(|| "call-none".into())
             .flex()
@@ -860,8 +934,11 @@ fn history(app: &MicApp, small: bool, compact: bool, cx: &mut Context<MicApp>) -
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(title("No call now", 18.))
-                    .child(div().text_size(px(13.)).text_color(theme::dim()).child("One shows here by itself")),
+                    .child(title("Ready for a call", 18.))
+                    .child(div().text_size(px(13.)).text_color(theme::dim()).truncate().child(match mic_view::verdict(app) {
+                        (words, ..) if words == "Say something" => "It shows here by itself".to_owned(),
+                        (words, ..) => format!("Your mic: {}", words.to_lowercase()),
+                    })),
             )
     });
     let page = panel().children(now).children(none);
@@ -876,16 +953,7 @@ fn history(app: &MicApp, small: bool, compact: bool, cx: &mut Context<MicApp>) -
                 .items_center()
                 .gap_2()
                 .child(title(format!("Past calls ({})", app.past_calls.len()), 22.).flex_1().min_w_0())
-                .when(!small && !matches!(shown(app), Shown::Nothing), |s| s.child(settings_button(app, false, cx)))
-                .when(!app.past_calls.is_empty() && app.confirm != Some(Confirm::ClearCalls), |s| {
-                    s.child(
-                        button("calls-clear", Some("trash-2"), "Clear all", Look::Quiet, cx, |app, _, cx| {
-                            app.confirm = Some(Confirm::ClearCalls);
-                            cx.notify();
-                        })
-                        .tooltip(tip("Forget all past calls")),
-                    )
-                }),
+                .when(!small && !matches!(shown(app), Shown::Nothing), |s| s.child(settings_button(app, false, cx))),
         )
         .children(week(&app.past_calls).map(|text| note(text).text_size(px(13.5)).line_height(px(18.))));
     if app.past_calls.is_empty() {
@@ -893,27 +961,20 @@ fn history(app: &MicApp, small: bool, compact: bool, cx: &mut Context<MicApp>) -
             "None yet. A call that lasts a minute or more is listed here, with who talked and for how long.",
         ));
     }
-    let clear = (app.confirm == Some(Confirm::ClearCalls)).then(|| {
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child("Forget them all? Recordings stay.")
-            .child(button("calls-clear-yes", None, "Forget them", Look::Lit(theme::red()), cx, |app, _, cx| {
-                app.confirm = None;
-                app.send(Request::ClearCalls);
-                cx.notify();
-            }))
-            .child(button("calls-clear-no", None, "Keep them", Look::Quiet, cx, |app, _, cx| {
-                app.confirm = None;
-                cx.notify();
-            }))
+    let wanted = app.call_search.trim().to_lowercase();
+    let find = (app.past_calls.len() > FEW[1]).then(|| {
+        div().flex().flex_none().items_center().gap_2().child(icon("search", 16., theme::dim()))
+            .child(app.text_field("call-search", InputField::Calls, "Find a call", px(if small { 300. } else { 220. }), window, cx))
     });
-    let few = if app.all_calls { usize::MAX } else { FEW[usize::from(small)] };
+    let fits = |call: &PastCall| {
+        let first = call.recording.as_ref().and_then(|dir| app.openings.get(dir)).map_or("", String::as_str);
+        wanted.is_empty() || [name_of(app, call), &call.app, first, &when::date(call.started_unix)].iter().any(|text| text.to_lowercase().contains(&wanted))
+    };
+    let found: Vec<(usize, &PastCall)> = app.past_calls.iter().enumerate().filter(|(_, call)| fits(call)).collect();
+    let few = if app.all_calls || !wanted.is_empty() { usize::MAX } else { FEW[usize::from(small)] };
     let mut list = div().flex().flex_col().gap_1();
     let mut day = String::new();
-    for (i, call) in app.past_calls.iter().take(few).enumerate() {
+    for &(i, call) in found.iter().take(few) {
         let this = when::week(call.started_unix);
         if this != day {
             list = list.child(
@@ -921,13 +982,13 @@ fn history(app: &MicApp, small: bool, compact: bool, cx: &mut Context<MicApp>) -
             );
             day = this;
         }
-        let recording = call.recording.as_ref().and_then(|dir| app.recordings.iter().find(|r| &r.dir == dir));
-        let name = recording.map_or_else(|| if call.name.is_empty() { short_name(&call.app) } else { &call.name }, |r| undated(&r.name, call.started_unix));
+        let name = name_of(app, call);
         let words = call.recording.as_ref().filter(|_| !compact).and_then(|dir| app.openings.get(dir));
         list = list.child(row(i, call, name, words, open == Some(call.started_unix), if compact || words.is_some() { None } else { Some(24.) }, cx));
     }
     page.child(head)
-        .children(clear)
+        .children(find)
+        .when(found.is_empty(), |s| s.child(note("No call has that in its name, its date or its first words. The Library searches in everything said.")))
         .child(list)
         .when(app.past_calls.len() > few, |s| {
             let all = format!("Show all {}", app.past_calls.len());
@@ -936,6 +997,12 @@ fn history(app: &MicApp, small: bool, compact: bool, cx: &mut Context<MicApp>) -
                 cx.notify();
             })))
         })
+}
+
+/// What the lists call it: the name of its recording, or its own, or that of its program.
+pub fn name_of<'a>(app: &'a MicApp, call: &'a PastCall) -> &'a str {
+    let recording = call.recording.as_ref().and_then(|dir| app.recordings.iter().find(|r| &r.dir == dir));
+    recording.map_or_else(|| if call.name.is_empty() { short_name(&call.app) } else { &call.name }, |r| undated(&r.name, call.started_unix))
 }
 
 /// Everybody here runs Linux, so a program's name does not need to say so.
@@ -1211,7 +1278,7 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
     let low = header::low(window) && width != Width::Small;
     // Without room for the strip, the line under the name says what the notes cover.
     let said = (folded && width == Width::Middle).then(|| entry.map(|entry| {
-        format!(". Notes: {}", duration(entry.duration_secs))
+        format!(". {} of {} recorded", duration(entry.duration_secs), duration(call.secs))
     })).flatten();
     let facts = plate(theme::cream())
         .px_5()
@@ -1256,7 +1323,7 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
         Some(entry) if app.selected_recording.as_ref() == Some(&entry.dir) => panel()
             .when(said.is_none(), |s| s.child(div().flex().items_center().gap_2()
                 .child(icon("file-text", 17., theme::live()))
-                .child(title(format!("Notes cover {} of {}", duration(entry.duration_secs), duration(call.secs)), 19.))
+                .child(title(format!("{} of {} recorded", duration(entry.duration_secs), duration(call.secs)), 19.))
                 .when(recording.is_some(), |s| s.child(note(format!("From {}", when::clock(entry.created_unix)))))
                 .children(recording.filter(|_| folded).map(|[from, to]| {
                     div().flex_1().min_w_0().relative().child(lane(talk, 26.)).child(div().absolute().inset_0().child(
@@ -1295,13 +1362,6 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_parts_of_a_call_add_up_to_its_length() {
-        let parts = whole_secs([2.6, 1.7, 3.2, 2.9], 10.4);
-        assert_eq!(parts, [2., 2., 3., 3.]);
-        assert_eq!(parts.iter().sum::<f64>(), 10.);
-        assert_eq!(whole_secs([0.; 4], 0.), [0.; 4]);
-    }
 
     #[test]
     fn who_speaks_now_is_independent_of_how_long_a_turn_lasts() {

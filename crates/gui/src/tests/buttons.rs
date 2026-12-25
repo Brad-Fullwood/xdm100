@@ -31,6 +31,8 @@ fn everything_said_is_cleared_and_the_commands_are_copied(cx: &mut TestAppContex
         (w.last_at, w.last_words) = (50, "One wrod here.".into());
         w.earlier = vec![Passage { at: 20, text: "Earlier.".into() }];
     });
+    assert!(!on_screen(cx, "copy-command") && !on_screen(cx, "term"), "folded once something was dictated");
+    click(cx, "shortcut");
     click(cx, "copy-command");
     assert_eq!(copied(cx), "xdm100d dictate toggle");
     click(cx, "fix-last");
@@ -40,6 +42,7 @@ fn everything_said_is_cleared_and_the_commands_are_copied(cx: &mut TestAppContex
     assert_eq!(requests(&sent), [Request::SetPassage { at: 50, text: "One word here.".into() }]);
     click(cx, "clear-words");
     assert_eq!(requests(&sent), [Request::ClearWords]);
+    click(cx, "names");
     click(cx, "term");
     cx.simulate_input("GPUI");
     click(cx, "add-term");
@@ -117,7 +120,8 @@ fn the_switches_of_the_mixer_are_kept(cx: &mut TestAppContext) {
     assert!(!last_mixer(&sent).enabled);
     click(cx, "mixer-on");
     assert!(last_mixer(&sent).enabled);
-    click(cx, "reset-mixer");
+    click(cx, "mixer-more");
+    click(cx, "mixer-more-0");
     click(cx, "reset-no");
     app.read_with(cx, |app, _| assert!(app.confirm.is_none()));
     assert_eq!(requests(&sent), []);
@@ -325,9 +329,11 @@ fn the_old_sound_is_still_there_after_the_set_up(cx: &mut TestAppContext) {
     let fitted = Studio { on: true, ..old.clone() };
     app.update(cx, |app, cx| app.edit_studio(cx, |s| *s = fitted.clone()));
     show(cx, Tune::Done(TuneReport { findings: vec![], can_undo: true }));
-    requests(&sent);
-    // The steps over it say whose they are, because the old sound still goes out.
+    // It starts on the old sound, also when nobody listens, and the steps over it say whose they are.
+    assert_eq!(last_try(&sent).unwrap().studio.unwrap().on, old.on);
     assert!(on_screen(cx, "which-steps"));
+    click(cx, "tune-compare-1");
+    assert_eq!(last_try(&sent), None);
     click(cx, "tune-compare-0");
     app.read_with(cx, |app, _| assert!(app.kept.is_some(), "the new sound waits"));
     assert_eq!(last_try(&sent).unwrap().studio.unwrap().on, old.on);

@@ -36,15 +36,32 @@ impl MicApp {
 
 /// Keeps the programs away. `label` says what else follows.
 pub fn keep_out(id: &'static str, label: &'static str, look: Look, app: &MicApp, cx: &mut Context<MicApp>) -> Stateful<Div> {
+    keep_out_as(id, Some("unlink"), label, look, app, cx)
+}
+
+fn keep_out_as(id: &'static str, glyph: Option<&'static str>, label: &'static str, look: Look, app: &MicApp, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let starting = app.state.aside == Some(Aside::Starting);
     let label = if starting { "One moment" } else { label };
-    button(id, Some("unlink"), label, look, cx, move |app, _, cx| {
+    button(id, glyph, label, look, cx, move |app, _, cx| {
         if !starting {
             app.send(Request::Aside(true));
         }
         cx.notify();
     })
     .tooltip(tip(format!("{} will hear nothing, and this app still hears you. You switch it back when you are done.", app.listening().join(" and "))))
+}
+
+/// The way into private and out of it again, in one place and at one width, so that nothing beside it moves.
+pub fn either(id: &'static str, small: bool, app: &MicApp, cx: &mut Context<MicApp>) -> Option<Stateful<Div>> {
+    let wide = if small { 92.0 } else { 118.0 };
+    if app.private() {
+        return Some(
+            button(id, (!small).then_some("mic"), "Resume", Look::Lit(theme::cream()), cx, |app, _, _| app.send(Request::Aside(false)))
+                .w(gpui::px(wide))
+                .tooltip(tip("You are private: no app hears you. Press to let them hear you again.")),
+        );
+    }
+    (!app.hearing().is_empty()).then(|| keep_out_as(id, (!small).then_some("unlink"), "Go private", Look::Quiet, app, cx).w(gpui::px(wide)))
 }
 
 /// On every page, as whoever forgets it talks to a call that hears nothing.

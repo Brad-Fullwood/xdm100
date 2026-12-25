@@ -11,8 +11,8 @@ use crate::{
     when,
     workers::{FirmwareRequest, FirmwareTask, Progress},
 };
-use gpui::{Context, Div, FontWeight, Hsla, Stateful, Window, div, linear_color_stop, linear_gradient, prelude::*, px};
-use std::process::Command;
+use gpui::{Context, Div, FontWeight, Hsla, Role, Stateful, Window, div, prelude::*, px, relative};
+use std::{process::Command, time::{SystemTime, UNIX_EPOCH}};
 use xdm100_core::{ipc::{Hears, Request}, protocol::Firmware, recording::recordings_dir, words::Model};
 
 const UNIT: &str = "xdm100.service";
@@ -27,6 +27,51 @@ pub struct Facts {
     pub starts: Option<bool>,
     /// The last lines of the log, newest first: when, and what.
     pub lately: Vec<(String, String)>,
+    /// When the mic was there and when it was gone, oldest first.
+    pub mic: Vec<Span>,
+}
+
+/// A time in which the mic was connected, or was gone while the service looked for it. One without an end goes on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Span {
+    from: u64,
+    to: Option<u64>,
+    on: bool,
+}
+
+/// Three days, as long as the log reaches back.
+const DAYS: u64 = 3 * 24 * 3600;
+
+/// When the mic was there. While the service does not run nobody knows, and nothing is said about it.
+fn spans(log: &str) -> Vec<Span> {
+    let mut all: Vec<Span> = Vec::new();
+    let mut last = None;
+    for line in log.lines() {
+        let at = line.get(..15).and_then(when::from_log);
+        let is = |state: bool| all.last().is_some_and(|s| s.to.is_none() && s.on == state);
+        let next = match at {
+            // A computer that lost its power wrote no line about it.
+            None if line.starts_with("-- Boot") => None,
+            Some(_) if line.contains("systemd[") && line.contains(": Stopp") => None,
+            Some(_) if line.to_lowercase().contains(" connected, firmware") && !is(true) => Some(true),
+            Some(_) if (line.contains("lost the mic") || line.contains("disconnected")) && !is(false) => Some(false),
+            _ => {
+                last = at.or(last);
+                continue;
+            }
+        };
+        let Some(at) = at.or(last) else { continue };
+        // The log begins in the middle: what is lost first was there before.
+        if all.is_empty() && next == Some(false) {
+            all.push(Span { from: at.saturating_sub(DAYS), to: None, on: true });
+        }
+        if let Some(open) = all.last_mut().filter(|s| s.to.is_none()) {
+            open.to = Some(at);
+        }
+        all.extend(next.map(|on| Span { from: at, to: None, on }));
+        last = Some(at);
+    }
+    all
 }
 
 /// What the service wrote down in the last three days. systemd keeps it, so there is no log file of our own.
@@ -60,9 +105,11 @@ impl Facts {
             _ => None,
         });
         let lines = log().unwrap_or_default();
-        let lately = String::from_utf8_lossy(&lines).lines().rev().filter_map(log_line).enumerate()
+        let lines = String::from_utf8_lossy(&lines);
+        let mic = spans(&lines);
+        let lately = lines.lines().rev().filter_map(log_line).enumerate()
             .filter(|(i, (_, says))| *i < NEWEST || is_problem(says)).map(|(_, line)| line).take(4 * NEWEST).collect();
-        Self { kept, starts, lately }
+        Self { kept, starts, lately, mic }
     }
 
     /// Only for the next login: what runs now goes on.
@@ -99,7 +146,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         None => None,
         // Nobody needs three steps when there is nothing to update.
         Some(Ok(_)) if up_to_date && !app.update_tool && app.firmware_task.is_none() => None,
-        Some(Ok(_)) => Some(steps(app, &latest, up_to_date, cx)),
+        Some(Ok(_)) => Some(steps(app, &latest, up_to_date, !small, cx)),
     };
     let knob = mic_view::knob_press(app, cx);
     let computer = panel()
@@ -109,8 +156,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .child(note("It delays your voice by 62 milliseconds, too little to notice in a call.").max_w_full());
     let tall = page::tall(window);
     let shows_log = !small && (tall || width == Width::Large);
-    let log = (!shows_log && app.show_log).then(|| lately(app, false, cx));
-    let state = std::iter::once(first).chain(update).chain([health(app, small, !shows_log, cx)]).chain(log);
+    let all = app.log_all.unwrap_or(tall);
+    let log = (!shows_log && app.show_log).then(|| lately(app, false, all, small, cx));
+    let healthy = health(app, small, !shows_log, cx);
     let sound = [computer, knob, recordings(app, cx), speech(app, cx)];
     // Folded, one card stands for both kinds of keys.
     let folds = small || header::low(window);
@@ -118,8 +166,29 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let help = [Some(keys(app, folds, cx)), everywhere, Some(about(app, cx))];
     // One order at every size: the state, then what is set, then what is only read.
     if small {
-        return page::stack().children(state).children(sound).children(help.into_iter().flatten());
+        return page::stack().child(first).children(update).child(healthy).children(log).children(sound).children(help.into_iter().flatten());
     }
+    // What is to be done about the mic's own program goes over the whole width.
+    let (over, first) = if up_to_date { (None, Some(first)) } else { (Some(first), None) };
+    let over: Vec<Div> = over.into_iter().chain(update).map(|part| part.flex_none()).collect();
+    if tall {
+        // Three columns that end close to each other, and the log over the whole width down to the edge.
+        let pile = |parts: Vec<Div>| div().flex().flex_col().flex_1().min_w_0().gap_4().children(parts.into_iter().map(|p| p.flex_none()));
+        let [computer, knob, recordings, speech] = sound;
+        let [keys_card, commands_card, about_card] = help;
+        let columns = div().flex().flex_none().gap_4()
+            .child(pile(first.into_iter().chain([healthy, computer]).collect()))
+            .child(pile([knob, recordings, speech].into_iter().chain(about_card).collect()))
+            .child(pile([keys_card, commands_card].into_iter().flatten().collect()));
+        let log = lately(app, true, all, width == Width::Middle, cx).flex_grow_1().flex_shrink_0().flex_basis(px(340.));
+        let page = page::column("settings-main", None).children(over).child(columns).child(log).scrolls("settings-main");
+        return page::columns().child(page);
+    }
+    let state = first.into_iter().chain([healthy]).chain(log);
+    // The steps stand over the columns, which then have the rest of the height.
+    let under = |columns: Div| {
+        if over.is_empty() { columns } else { div().size_full().flex().flex_col().gap_4().children(over).child(columns.flex_1()) }
+    };
     // Every panel is as high as what it holds, at every size, and the log gives way when there is no room for all of it.
     let stand = |id: &'static str, width: Option<f32>, parts: Vec<Div>| page::column(id, width).children(parts.into_iter().map(|p| p.flex_none()));
     if width == Width::Middle {
@@ -127,19 +196,105 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         let [computer, knob, recordings, speech] = sound;
         let left = state.chain([computer]).collect();
         let right = [recordings, speech, knob].into_iter().chain(help.into_iter().flatten()).collect();
-        return page::columns()
-            .child(stand("settings-main", None, left).children(shows_log.then(|| lately(app, true, cx))).scrolls("settings-main"))
-            .child(stand("settings-keys", Some(500.), right).scrolls("settings-keys"));
+        return under(page::columns()
+            .child(stand("settings-main", None, left).scrolls("settings-main"))
+            .child(stand("settings-keys", Some(500.), right).scrolls("settings-keys")));
     }
-    let state = stand("settings-main", None, state.collect()).child(lately(app, true, cx)).scrolls("settings-main");
+    let log = lately(app, true, all, true, cx).flex_grow_1().flex_shrink_0().flex_basis(px(300.));
+    let state = stand("settings-main", None, state.collect()).child(log).scrolls("settings-main");
     let [keys_card, commands_card, about_card] = help;
     let middle = sound.into_iter().chain(about_card).collect();
-    let columns = page::columns()
-        .max_w(px(2400.))
+    under(page::columns()
         .child(state)
         .child(stand("settings-sound", None, middle).scrolls("settings-sound"))
-        .child(stand("settings-keys", Some(440.), [keys_card, commands_card].into_iter().flatten().collect()).scrolls("settings-keys"));
-    div().size_full().flex().justify_center().child(columns)
+        .child(stand("settings-keys", Some(440.), [keys_card, commands_card].into_iter().flatten().collect()).scrolls("settings-keys")))
+}
+
+/// What went wrong behind a line of the log, and what to do about it.
+fn explain(says: &str) -> (&'static str, &'static str) {
+    let says = says.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| says.contains(w));
+    if has(&["lost the mic", "disconnected"]) {
+        if has(&["timed out", "protocol error"]) {
+            return ("The mic was connected and gave no answer in time. The program asked again by itself.", "If it comes back often, unplug the mic for a few seconds.");
+        }
+        return (
+            "The USB connection to the mic ended: its cable was pulled, or the cable, a hub or the port failed for a moment.",
+            "If you did not unplug it, plug it straight into the computer, and then try another cable.",
+        );
+    }
+    if has(&["voice was cut", "dropout", "noise got through"]) {
+        return ("This computer was too busy to finish the sound in time.", "Turn De-noise down on the Sound page, or close what keeps the computer busy.");
+    }
+    if has(&["noise removal"]) {
+        return ("De-noise did not start, so calls hear the room as it is.", "Switch De-noise off and on again on the Sound page.");
+    }
+    if has(&["real-time priority"]) {
+        return ("The system did not let the sound go before other programs, so a busy computer can cut it.", "Log out and in again. If the line comes back, check that rtkit runs.");
+    }
+    if has(&["download"]) {
+        return ("The speech model did not arrive whole.", "Check the internet connection, then press Go on on the Dictate page.");
+    }
+    if has(&["transcript", "cuts of", "dictation"]) {
+        return ("Writing speech down stopped. The recording itself is kept.", "Try it again from the Library or the Dictate page.");
+    }
+    if has(&["call"]) {
+        return ("Something about the notes of a call failed. The call itself does not depend on it.", "Look at the call on the Calls page to see what was kept.");
+    }
+    ("The program wrote this down and went on.", "If something does not work, save the log and send it with your question.")
+}
+
+/// Three days as a picture: when the mic was connected, when you were in a call, and when something went wrong.
+fn three_days(app: &MicApp) -> Div {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let start = now.saturating_sub(DAYS);
+    let place = move |at: u64| at.saturating_sub(start) as f32 / DAYS as f32;
+    let midnights = when::midnights(start, now);
+    let lane = |id: &'static str, name: &'static str, marks: Vec<(u64, u64, Hsla, String)>, told: String| {
+        let marks = marks.into_iter().filter(|(_, to, ..)| *to >= start).enumerate().map(|(i, (from, to, colour, says))| {
+            let (from, to) = (place(from), place(to).min(1.0));
+            // Short ones are still seen, and those at the end stay inside.
+            div().id((id, i)).absolute().top_0().bottom_0().left(relative(from.min(0.997))).w(relative(to - from)).min_w(px(4.)).rounded(px(2.)).bg(colour).tooltip(tip(says))
+        });
+        div().flex().items_center().gap_3()
+            .child(div().flex_none().w(px(70.)).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(name))
+            .child(
+                div().debug_selector(move || id.into()).relative().flex_1().h(px(16.)).rounded_sm().overflow_hidden().bg(theme::well())
+                    .children(midnights.iter().map(|at| div().absolute().top_0().bottom_0().left(relative(place(*at))).w(px(1.)).bg(theme::line())))
+                    .children(marks),
+            )
+            .child(div().flex_none().w(px(130.)).text_size(px(13.5)).text_color(theme::dim()).child(told))
+    };
+    let span = |from: u64, to: u64| format!("{} to {}", when::clock(from), when::clock(to));
+    let mic: Vec<_> = app.facts.mic.iter().map(|s| {
+        let to = s.to.unwrap_or(now);
+        let (colour, says) = if s.on { (theme::live(), "Connected") } else { (theme::amber(), "Gone") };
+        (s.from, to, colour, format!("{says}, {}", span(s.from, to)))
+    }).collect();
+    let lost = app.facts.mic.iter().filter(|s| !s.on).count();
+    let calls: Vec<_> = app.past_calls.iter().filter(|c| c.started_unix + c.secs as u64 >= start).map(|c| {
+        let to = c.started_unix + c.secs as u64;
+        (c.started_unix, to, theme::phones(), format!("{} call, {}", c.app, span(c.started_unix, to)))
+    }).collect();
+    let problems: Vec<_> = app.facts.lately.iter().filter(|(_, says)| is_problem(says)).filter_map(|(at, says)| {
+        let at = when::from_log(at)?;
+        Some((at, at, theme::amber(), format!("{}: {says}", when::clock(at))))
+    }).collect();
+    let times = |n: usize, one: &str, many: &str| match n { 0 => format!("No {many}"), 1 => format!("1 {one}"), n => format!("{n} {many}") };
+    let (n_calls, n_problems) = (calls.len(), problems.len());
+    let mut days = div().relative().flex_1().h(px(18.));
+    for (i, from) in std::iter::once(start).chain(midnights.iter().copied()).enumerate() {
+        let next = midnights.get(i).copied().unwrap_or(now);
+        // A piece of a day too short for its name.
+        if next - from > 8 * 3600 {
+            days = days.child(div().absolute().left(relative(place(from))).pl_1().text_size(px(12.5)).text_color(theme::dim()).child(when::day(from)));
+        }
+    }
+    div().debug_selector(|| "three-days".into()).flex().flex_none().flex_col().gap(px(5.))
+        .child(lane("days-mic", "Mic", mic, if lost == 0 { "Never lost".into() } else { times(lost, "loss", "losses") }))
+        .child(lane("days-calls", "Calls", calls, times(n_calls, "call", "calls")))
+        .child(lane("days-problems", "Problems", problems, times(n_problems, "problem", "problems")))
+        .child(div().flex().gap_3().child(div().flex_none().w(px(70.))).child(days).child(div().flex_none().w(px(130.))))
 }
 
 /// Whether a line from the service log looks like a problem worth filtering to.
@@ -209,11 +364,9 @@ fn save_log_button(cx: &mut Context<MicApp>) -> Stateful<Div> {
 /// So many of the newest lines are shown. Problems count from the whole time.
 const NEWEST: usize = 60;
 
-/// What the program in the background wrote down, newest first. Problems alone take only the height they need.
-/// Where it `may_shrink` it is as high as its lines while there is room, and has a height of its own among other cards.
-fn lately(app: &MicApp, may_shrink: bool, cx: &mut Context<MicApp>) -> Div {
-    let problems = app.log_problems;
-    let mut rows: Vec<Div> = vec![];
+/// Lines of the log under the names of their days. A problem opens with what is behind it and what to do.
+fn log_rows(app: &MicApp, problems: bool, cx: &mut Context<MicApp>) -> Vec<gpui::AnyElement> {
+    let mut rows: Vec<gpui::AnyElement> = vec![];
     let mut last_day = String::new();
     for (i, (when, says)) in app.facts.lately.iter().enumerate().filter(|(i, (_, says))| if problems { is_problem(says) } else { *i < NEWEST }) {
         let (day, clock) = log_day_time(when);
@@ -226,86 +379,120 @@ fn lately(app: &MicApp, may_shrink: bool, cx: &mut Context<MicApp>) -> Div {
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::dim())
-                    .child(day.clone()),
+                    .child(day.clone())
+                    .into_any_element(),
             );
             last_day = day;
         }
-        let warn = is_problem(says);
+        let selector = format!("{}-{i}", if problems { "log-line" } else { "log-all" });
+        let line = div()
+            .id(gpui::SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .flex()
+            .flex_none()
+            .items_start()
+            .gap_3()
+            .py(px(5.))
+            .border_b_1()
+            .border_color(theme::line().opacity(0.4))
+            .child(div().flex_none().w(px(66.)).text_color(theme::dim()).child(clock.to_owned()));
+        if !problems {
+            let warn = is_problem(says);
+            rows.push(line.child(div().flex_1().min_w_0().when(warn, |s| s.text_color(theme::amber())).child(says.clone())).into_any_element());
+            continue;
+        }
+        let key = format!("log {when} {says}");
+        let open = app.opened.borrow().contains(&key);
+        let (cause, remedy) = explain(says);
+        let below = |name: &'static str, words: &'static str| {
+            div().flex().gap_3().child(div().flex_none().w(px(76.)).text_color(theme::dim()).child(name)).child(div().flex_1().min_w_0().child(words))
+        };
         rows.push(
-            div()
-                .debug_selector(move || format!("log-line-{i}"))
-                .flex()
-                .flex_none()
-                .items_start()
-                .gap_3()
-                .py(px(5.))
-                .border_b_1()
-                .border_color(theme::line().opacity(0.4))
-                .child(div().flex_none().w(px(74.)).text_color(theme::dim()).child(clock.to_owned()))
-                .child(div().flex_1().min_w_0().when(warn, |s| s.text_color(theme::amber())).child(says.clone())),
+            line.role(Role::Button)
+                .aria_label(says.clone())
+                .tab_index(0)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::raised().opacity(0.5)))
+                .focus_visible(|s| s.bg(theme::raised()))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let mut opened = app.opened.borrow_mut();
+                    if !opened.remove(&key) {
+                        opened.insert(key.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div().flex().flex_col().flex_1().min_w_0().gap_2()
+                        .child(div().text_color(theme::amber()).child(says.clone()))
+                        .when(open, |s| s.child(below("Cause", cause).debug_selector(|| "log-cause".into())).child(below("What to do", remedy).pb_2())),
+                )
+                .child(icon(if open { "chevron-up" } else { "chevron-down" }, 16., theme::dim()).flex_none())
+                .into_any_element(),
         );
     }
-    let empty_note = if app.facts.lately.is_empty() {
-        "Nothing was written down."
-    } else {
-        "No problems in the last three days."
-    };
-    let filter = toggle("log-problems", "Problems only", problems, on_rack(theme::live()), cx, move |app, cx| {
-        app.log_problems = !problems;
+    rows
+}
+
+/// What the program in the background wrote down in three days: a picture of them, the problems, and with `all` every
+/// line. `grows` takes the height it is given, and `narrow` has everything under each other.
+fn lately(app: &MicApp, grows: bool, all: bool, narrow: bool, cx: &mut Context<MicApp>) -> Div {
+    let filter = toggle("log-everything", "Show everything", all, on_rack(theme::live()), cx, move |app, cx| {
+        app.log_all = Some(!all);
         cx.notify();
     });
-    let empty = rows.is_empty();
-    let whole = !problems && may_shrink;
+    let problems = log_rows(app, true, cx);
+    let fine = problems.is_empty();
+    let wrong = div().flex().flex_col().flex_1().min_w_0()
+        .when(!fine, |s| s.child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child("Problems")).children(problems))
+        .when(fine, |s| {
+            s.child(div().debug_selector(|| "log-healthy".into()).flex().items_center().gap_2().py_3()
+                .child(icon("check", 20., theme::live()).flex_none())
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(if app.facts.lately.is_empty() { "Nothing was written down." } else { "Nothing went wrong in the last three days." })))
+        });
+    let every = all.then(|| {
+        div().flex().flex_col().flex_1().min_w_0()
+            .child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child("Everything, newest first"))
+            .children(log_rows(app, false, cx))
+    });
+    let lines = div().flex().flex_none().gap(px(if narrow { 12. } else { 40. })).when(narrow, |s| s.flex_col())
+        .child(if narrow { wrong.flex_none() } else { wrong })
+        .children(every.map(|every| if narrow { every.flex_none() } else { every }));
     let list = div()
         .id("lately")
         .debug_selector(|| "lately".into())
         .flex()
         .flex_col()
         .w_full()
-        .map(|s| if whole { s.flex_initial().min_h_0().pb_6() } else { s.max_h(px(if may_shrink { 520. } else { 380. })).pb_1() })
+        .map(|s| if grows { s.flex_1().min_h_0() } else { s.max_h(px(380.)) })
+        .rounded_md()
+        .bg(theme::well())
         .px_3()
-        .pt_1()
+        .pb_2()
         .text_size(px(14.5))
-        .child(div().flex().flex_col().flex_none().children(rows))
-        .when(empty, |s| s.child(div().py_2().child(note(empty_note))))
+        .child(lines)
         .scrolls("lately");
-    let fade = div()
-        .absolute()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .h(px(26.))
-        .bg(linear_gradient(180., linear_color_stop(theme::well().opacity(0.0), 0.), linear_color_stop(theme::well(), 1.)));
     panel()
-        .map(|s| if whole { s.flex_initial().min_h(px(240.)) } else { s.flex_none() })
+        .when(!grows, |s| s.flex_none())
         .child(
             div()
                 .flex()
+                .flex_none()
                 .flex_wrap()
                 .items_center()
                 .gap_3()
-                .child(title("What happened lately", 22.).flex_1().min_w_0())
+                .child(title("The last three days", 22.).flex_1().min_w_0())
                 .child(filter)
                 .child(save_log_button(cx)),
         )
-        .child(note("From the log of the last three days, newest first. Save the log keeps all of it."))
+        .child(three_days(app))
         .children(app.log_saved.clone().map(|told| {
             let (glyph, colour, text) = match told {
                 Ok(text) => ("check", theme::live(), text),
                 Err(why) => ("triangle-alert", theme::amber(), why),
             };
-            div().flex().items_center().gap_2().child(icon(glyph, 16., colour)).child(note(text).max_w_full().flex_1().min_w_0())
+            div().flex().flex_none().items_center().gap_2().child(icon(glyph, 16., colour)).child(note(text).max_w_full().flex_1().min_w_0())
         }))
-        .child(
-            div()
-                .relative()
-                .when(whole, |s| s.flex().flex_col().flex_initial().min_h_0())
-                .rounded_md()
-                .bg(theme::well())
-                .overflow_hidden()
-                .child(list)
-                .when(whole && !empty, |s| s.child(fade)),
-        )
+        .child(list)
 }
 
 /// Whether everything between the voice and the apps works, a line each, with what to do about it.
@@ -377,7 +564,9 @@ fn health(app: &MicApp, small: bool, with_log: bool, cx: &mut Context<MicApp>) -
         (breaks, _) => (bad, format!("Your voice cut out {} in {time}{when}. This computer was too busy.", times(breaks))),
     };
     // What takes the most work can be turned down or off, which is the one thing to do about it here.
-    let lighter = (state == bad && app.studio.on && app.studio.clean.on).then(|| {
+    let helps = state == bad && app.studio.on && app.studio.clean.on;
+    let told = if helps { format!("{told} With less De-noise it keeps up more easily, and a little more of your room is heard.") } else { told };
+    let lighter = helps.then(|| {
         button("lighter", None, "Turn De-noise down", Look::Quiet, cx, |app, _, cx| {
             app.step = Part::Clean;
             app.open_page(Page::Mic, cx);
@@ -577,29 +766,47 @@ fn model(app: &MicApp, cx: &mut Context<MicApp>) -> Vec<Div> {
             )),
         ];
     }
-    if !sure {
-        let delete = button("delete-model", Some("trash-2"), "Delete the model", Look::Quiet, cx, |app, _, cx| {
-            app.confirm = Some(Confirm::DeleteModel);
+    // Nobody deletes it by accident: this row only opens what that would mean.
+    let fold = div()
+        .id("delete-model")
+        .debug_selector(|| "delete-model".into())
+        .role(Role::Button)
+        .aria_label("Delete the speech model")
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .gap_2()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_color(theme::dim())
+        .hover(|s| s.text_color(theme::text()))
+        .focus_visible(|s| s.bg(theme::raised()))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            app.confirm = (!sure).then_some(Confirm::DeleteModel);
             cx.notify();
-        });
-        return vec![always, line("The speech model takes 672 MB of your disk.").child(delete.tooltip(tip("Delete the speech model")))];
+        }))
+        .child(div().flex_1().min_w_0().child(format!("The speech model, {} on your disk", crate::dictation_view::SIZE)))
+        .child(icon(if sure { "chevron-up" } else { "chevron-down" }, 18., theme::dim()).flex_none());
+    let mut parts = vec![always, div().child(fold)];
+    if sure {
+        parts.push(line("Without it dictation and new transcripts stop. Your recordings and transcripts stay. To get it back, download it again on the Dictate page."));
+        parts.push(
+            div()
+                .flex()
+                .gap_2()
+                .child(button("delete-model-yes", Some("trash-2"), "Delete the model", Look::Lit(theme::red()), cx, |app, _, cx| {
+                    app.confirm = None;
+                    app.send(Request::RemoveModel);
+                    cx.notify();
+                }))
+                .child(button("delete-model-no", None, "Keep it", Look::Quiet, cx, |app, _, cx| {
+                    app.confirm = None;
+                    cx.notify();
+                })),
+        );
     }
-    vec![
-        always,
-        line("Delete the speech model? Your transcripts stay. To dictate again you have to download it again."),
-        div()
-            .flex()
-            .gap_2()
-            .child(button("delete-model-yes", None, "Delete", Look::Lit(theme::red()), cx, |app, _, cx| {
-                app.confirm = None;
-                app.send(Request::RemoveModel);
-                cx.notify();
-            }))
-            .child(button("delete-model-no", None, "Keep it", Look::Quiet, cx, |app, _, cx| {
-                app.confirm = None;
-                cx.notify();
-            })),
-    ]
+    parts
 }
 
 fn again(look: Look, cx: &mut Context<MicApp>) -> Stateful<Div> {
@@ -714,6 +921,8 @@ fn step(number: u8, name: &'static str, state: Step, story: String, action: Div)
     let ink = if state == Step::Later { theme::dim() } else { theme::ink() };
     div()
         .flex()
+        .flex_1()
+        .min_w_0()
         .items_start()
         .gap_4()
         .child(
@@ -803,7 +1012,8 @@ fn action(app: &MicApp, task: FirmwareTask, idle: Div) -> Div {
     }
 }
 
-fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>) -> Div {
+/// `across` has them beside each other.
+fn steps(app: &MicApp, latest: &str, up_to_date: bool, across: bool, cx: &mut Context<MicApp>) -> Div {
     let Some(Ok(check)) = &app.firmware_check else {
         return div();
     };
@@ -910,6 +1120,7 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
         } else {
             "Three steps, one after the other."
         })))
+        .child(div().debug_selector(|| "update-steps".into()).flex().map(|s| if across { s.gap(px(32.)) } else { s.flex_col().gap_6() })
         .child(step(
             1,
             "Download",
@@ -943,12 +1154,36 @@ fn steps(app: &MicApp, latest: &str, up_to_date: bool, cx: &mut Context<MicApp>)
                 .gap_3()
                 .when(!up_to_date && !check.checks.is_empty(), |s| s.child(checks))
                 .child(install),
-        ))
+        )))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_problem, log_day_time, log_line};
+    use super::{is_problem, log_day_time, log_line, spans};
+    use crate::when;
+
+    #[test]
+    fn the_mic_is_known_only_while_the_service_runs() {
+        let now = jiff::Zoned::now();
+        // A log line is never of the future.
+        let day = now.date().yesterday().unwrap().strftime("%b %d").to_string();
+        let at = |clock: &str| when::from_log(&format!("{day} {clock}")).unwrap();
+        let log = format!(
+            "{day} 08:00:00 xdm100d[1]: connected, firmware 1.1.0\n\
+             {day} 08:10:00 xdm100d[1]: lost the mic: Broken pipe\n\
+             {day} 08:10:01 xdm100d[1]: lost the mic: Broken pipe\n\
+             {day} 08:11:00 xdm100d[1]: connected, firmware 1.1.0\n\
+             {day} 09:00:00 systemd[2]: Stopped the service.\n\
+             {day} 10:00:00 xdm100d[3]: connected, firmware 1.1.0\n"
+        );
+        let seen: Vec<_> = spans(&log).into_iter().map(|s| (s.from, s.to, s.on)).collect();
+        assert_eq!(seen, [
+            (at("08:00:00"), Some(at("08:10:00")), true),
+            (at("08:10:00"), Some(at("08:11:00")), false),
+            (at("08:11:00"), Some(at("09:00:00")), true),
+            (at("10:00:00"), None, true),
+        ]);
+    }
 
     #[test]
     fn the_log_is_shown_without_the_lines_of_systemd() {
