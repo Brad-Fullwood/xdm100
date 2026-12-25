@@ -1682,10 +1682,12 @@ fn last_taste(sent: &Sent) -> Option<Taste> {
 #[gpui::test]
 fn the_voice_page_draws_a_recording_at_every_size(cx: &mut TestAppContext) {
     let (_, _, cx) = voice_page(cx);
-    for (width, height) in [(1280., 3600.), (1160., 3600.), (760., 3600.)] {
+    // With the height for both, the dials and what was measured need no tabs.
+    for (width, height, tabs) in [(1280., 3600., false), (1160., 3600., false), (1280., 900., true), (760., 3600., true)] {
         cx.simulate_resize(size(px(width), px(height)));
         cx.run_until_parked();
-        for id in ["land", "lab-before", "lab-after", "lab-play", "lab-strip", "try-fitted", "lab-part-1"] {
+        assert_eq!(on_screen(cx, "lab-part-1"), tabs, "{width} x {height}");
+        for id in ["land", "lab-before", "lab-after", "lab-play", "lab-strip", "try-fitted"] {
             let at = centre(cx, id);
             assert!(at.x < px(width) && at.x > px(0.), "{id} is off the edge at {width}");
         }

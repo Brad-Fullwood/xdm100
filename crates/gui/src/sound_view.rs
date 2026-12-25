@@ -622,8 +622,10 @@ fn turn_back(id: &'static str, forward: bool, what: Option<String>, cx: &mut Con
         None => "Nothing to take back yet".into(),
     };
     button(id, Some(glyph), "", Look::Quiet, cx, move |app, _, cx| app.go_back(forward, cx))
+        // The light runs behind them, so they need a ground of their own.
+        .bg(theme::panel())
         .when(able, |s| s.border_color(theme::dim()))
-        .when(!able, |s| s.opacity(0.55))
+        .when(!able, |s| s.opacity(0.8))
         .tooltip(tip(words))
 }
 
@@ -842,7 +844,13 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
                             window.focus(&app.ground, cx);
                             app.open_compare(cx)
                         })
-                        .tooltip(tip("Talk once, and hear the same words through every sound.")),
+                        .tooltip(tip(if !able {
+                            "It needs your voice. Unmute the mic first."
+                        } else if app.muted() || app.state.mic.is_none() {
+                            "Plays the words you said before through every sound."
+                        } else {
+                            "Talk once, and hear the same words through every sound."
+                        })),
                     )
                 })
                 .child(
@@ -875,7 +883,7 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
         .child(list)
         // On a laptop the tiles over it say the same, and the list needs the height.
         .when(xdm && if small { f32::from(window.viewport_size().height) > 1380.0 } else { !header::low(window) }, |s| s.child(inside(app, &base, cx)))
-        .when(xdm && !small && left > 520.0, |s| s.child(does(app)))
+        .when(xdm && !small && left > 520.0 && app.step != Step::Out, |s| s.child(does(app)))
 }
 
 /// What all the steps came to for the voice, where the column has room for it.

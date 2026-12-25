@@ -75,10 +75,10 @@ fn high(window: &Window) -> bool {
     f32::from(window.viewport_size().height) >= 700.0
 }
 
-/// The highest the list gets. With the box over it and the keys under it that is 0.66 of the window, or 0.6 of a low one.
+/// The highest the list gets. With the box over it and the keys under it that is 0.76 of the window, or 0.6 of a low one.
 fn list_height(window: &Window) -> f32 {
     let tall = f32::from(window.viewport_size().height);
-    if high(window) { tall * 0.66 - 56.0 - KEYS } else { tall * 0.6 - 56.0 }
+    if high(window) { tall * 0.76 - 56.0 - KEYS } else { tall * 0.6 - 56.0 }
 }
 
 /// How many rows are shown at once with an empty box, so that none is cut in half.

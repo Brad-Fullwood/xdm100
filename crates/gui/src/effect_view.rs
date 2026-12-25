@@ -91,7 +91,8 @@ pub fn picture(voice: &Voice, pedal: Pedal, colour: Hsla, on: bool) -> Div {
     let words = match pedal {
         Pedal::Echo => "What comes back",
         Pedal::Reverb => "What the room adds",
-        _ => "What apps hear",
+        _ if on => "What apps hear",
+        _ => "What apps would hear",
     };
     div()
         .flex()

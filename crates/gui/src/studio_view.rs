@@ -125,16 +125,20 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
     for (control, value) in [(Control::BandGain(i), band.gain), (Control::BandFreq(i), band.freq), (Control::BandWidth(i), band.q)] {
         dials = dials.child(dial(control, Some(value), crate::editors::dial_size(small, window), on_plate().lit(on && band.on), cx));
     }
-    let here = toggle("band-here", "", band.on, on_plate(), cx, move |app, cx| {
+    let name = BANDS[i].0;
+    let here = toggle("band-here", if band.on { format!("{name} on") } else { format!("{name} off") }, band.on, on_plate(), cx, move |app, cx| {
         app.edit_studio(cx, |s| s.eq.bands[i].on = !s.eq.bands[i].on)
     })
+    // Its width stays when the name in it changes.
+    .w(px(118.))
+    .whitespace_nowrap()
     .tooltip(tip("Turns only this point on or off, so you can hear what it does."));
-    let close = !small && crate::header::tight(window);
     let tools = div()
         .flex()
         .flex_none()
-        .map(|s| if small { s.gap_2() } else if close { s.gap(px(6.)).mt(px(6.)) } else { s.flex_col().gap(px(6.)) })
-        .child(listen(app, close, cx))
+        .flex_col()
+        .gap(px(6.))
+        .child(listen(app, cx))
         .child(if eq.bands.iter().any(|b| b.gain.abs() > NEAR) {
             blocked("eq-reach", "Shows 12 dB", "A point is further than 6 dB, so the picture shows all")
         } else {
@@ -144,36 +148,34 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
             })
             .tooltip(tip("How much the picture shows up and down: 6 dB to set small changes with care, or all 12."))
         });
-    let (under, beside) = if close { (Some(tools), None) } else { (None, Some(tools)) };
-    let chosen = div()
-        .flex()
-        .flex_1()
-        .min_w(px(if small { 150. } else { 210. }))
-        .items_center()
-        .gap_3()
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .child(points(app, wide, here, cx))
-                .when(!small && !close, |s| s.child(about(words).mt(px(4.))))
-                .children(under),
-        );
-    let row = div().flex().flex_none().items_center().map(|s| if close { s.gap_2() } else { s.gap_5() });
-    let page = div().flex().flex_col().map(|s| if small { s.gap(px(6.)) } else { s.gap_3() });
-    let screen = screen(app, on, small, crate::header::tight(window), cx);
-    if small {
-        return page.child(row.child(chosen).child(dials).children(beside)).child(screen.flex_none().h(px(140.)));
+    let row = || div().flex().flex_none().items_center().gap_5();
+    let page = div().flex().flex_col().gap(px(if small { 6. } else { 12. }));
+    let screen = screen(app, on, small, !wide, cx);
+    let names = points(app, here, cx);
+    if !wide {
+        // Without the width for one row the names have one of their own.
+        let names = row().child(names.flex_none()).when(!crate::header::tight(window), |s| s.child(about(words).flex_1().min_w_0()));
+        let turns = row().child(dials).child(div().flex_1()).child(tools);
+        if small && !crate::editors::picture_first(window) {
+            return page.child(names).child(turns).child(screen.flex_none().h(px(140.)));
+        }
+        let screen = if small { screen.flex_none().h(px(140.)) } else { screen.flex_1().min_h(px(crate::editors::lowest(window))) };
+        return page.child(screen).child(names).child(turns).children(starts.map(|s| s.flex_none()));
     }
-    let row = row.child(chosen.when(wide, |s| s.flex_none().w(px(430.)))).child(dials).children(beside).when(wide, |s| s.child(div().flex_1()));
+    let chosen = div().flex_none().w(px(480.)).child(names).child(about(words).mt(px(4.)));
+    let row = row().child(chosen).child(dials).child(tools).child(div().flex_1());
     let page = page.child(screen.flex_1().min_h(px(crate::editors::lowest(window))));
-    if wide { page.child(row.children(starts.map(|s| s.flex_none().w(px(if crate::header::huge(window) { 1050. } else { 400. }))))) } else { page.child(row).children(starts.map(|s| s.flex_none())) }
+    if crate::header::huge(window) {
+        page.child(row.children(starts.map(|s| s.flex_none().w(px(1050.)))))
+    } else {
+        page.child(row).children(starts.map(|s| s.flex_none()))
+    }
 }
 
 /// Change which modules run. When studio sound as a whole was off, only the changed one comes on, so
 /// what is heard is what was asked for.
 /// The five points by name, in their colours in the picture, and the switch of the chosen one, whose dials follow.
-fn points(app: &MicApp, wide: bool, here: Stateful<Div>, cx: &mut Context<MicApp>) -> Div {
+fn points(app: &MicApp, here: Stateful<Div>, cx: &mut Context<MicApp>) -> Div {
     let all = BANDS.iter().enumerate().map(|(i, (name, words))| {
         let on = i == app.band;
         let id = format!("pick-band-{i}");
@@ -196,8 +198,9 @@ fn points(app: &MicApp, wide: bool, here: Stateful<Div>, cx: &mut Context<MicApp
                 app.band = i;
                 cx.notify();
             }))
-            // Without the room for five names only the chosen one has its own.
-            .map(|s| if wide || on { s.px(px(9.)).py(px(1.)).child(title(*name, 17.)) } else { s.size(px(20.)) })
+            .px(px(9.))
+            .py(px(1.))
+            .child(title(*name, 17.))
     });
     div().flex().items_center().gap(px(5.)).children(all).child(here)
 }
@@ -226,13 +229,13 @@ pub fn reach_of(band: &Band, i: usize) -> [f64; 2] {
 }
 
 /// Plays only what the chosen point works on, during the mic check.
-fn listen(app: &MicApp, close: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+fn listen(app: &MicApp, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let words = "Plays back only the part of your voice that this point works on.";
     if app.muted() || app.state.mic.is_none() {
         return blocked("band-listen", "Hear it alone", "You are not heard now, so there is nothing to play");
     }
     let look = if app.solo { Look::InkChosen } else { Look::Ink };
-    button("band-listen", (!close).then_some("headphones"), "Hear it alone", look, cx, |app, _, cx| {
+    button("band-listen", Some("headphones"), "Hear it alone", look, cx, |app, _, cx| {
         app.solo ^= true;
         if app.solo && app.state.check.is_none() {
             app.send(Request::MicCheck(true));

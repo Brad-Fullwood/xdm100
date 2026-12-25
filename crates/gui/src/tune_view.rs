@@ -348,7 +348,13 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
             }))
         })
         .when(app.before_tune.is_some(), |s| {
-            s.child(
+            // The one that is lit goes out, so it says to whom.
+            s.child(about(match apps.as_slice() {
+                [] => "Going out:".to_owned(),
+                [one] => format!("{one} hears:"),
+                more => format!("{} apps hear:", more.len()),
+            }))
+            .child(
                 choices(
                     "tune-compare",
                     [(true, "Old sound".into()), (false, "New sound".into())],

@@ -460,8 +460,8 @@ pub fn hearers(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             .flex()
             .flex_1()
             .min_w(px(270.))
-            // One alone has the whole row.
-            .when(programs.len() > 1, |s| s.max_w(px(440.)))
+            // The choice belongs to the name, so it stays near it on a wide page.
+            .max_w(px(520.))
             .items_center()
             .gap_2()
             .px_3()

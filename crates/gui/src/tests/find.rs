@@ -297,7 +297,7 @@ fn it_fits_at_every_size(cx: &mut TestAppContext) {
         cx.run_until_parked();
         let panel = cx.debug_bounds("find-panel").unwrap();
         assert!(panel.left() > px(0.) && panel.right() < px(width) && panel.size.width <= px(640.), "{panel:?}");
-        assert!(panel.size.height <= px(height * 0.67) && panel.bottom() < px(height), "{panel:?}");
+        assert!(panel.size.height <= px(height * 0.77) && panel.bottom() < px(height), "{panel:?}");
         // The last row can be reached with the keys.
         cx.simulate_keystrokes("up");
         cx.run_until_parked();

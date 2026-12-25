@@ -463,7 +463,7 @@ fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicAp
             .gap_4()
             .child(title(name, if small { 20. } else { 26. }).min_w_0().truncate())
             .child(div().flex_1().whitespace_nowrap().text_color(theme::dim()).child(at))
-            .when(!small, |s| s.child(key(theme::text().opacity(0.34), "What you said")).child(key(colour(place), "What comes out")))
+            .when(!small, |s| s.child(key(theme::text().opacity(0.46), "What you said")).child(key(colour(place), "What comes out")))
             .when(!small && ready.is_some_and(|h| !h.cuts.is_empty()), |s| s.child(key(theme::amber(), "Words cut away")))
             .child(again),
     )
@@ -581,7 +581,10 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
                 .into_any_element(),
         });
     let foot = div().flex().flex_none().items_center().gap_3().h(px(30.)).child(
-        div().flex().flex_1().min_w_0().items_center().gap_3().text_size(px(13.)).children(heard.filter(|_| !hidden).map(|h| facts(h, small, !compare.equal, quietest(app) == Some(name.as_str())))),
+        div().flex().flex_1().min_w_0().items_center().gap_3().text_size(px(13.)).children(heard.filter(|_| !hidden).map(|h| {
+            let used = app.state.compare.ready.get(&app.sound_name().0).map(|h| h.lufs);
+            facts(h, small, used.filter(|_| !in_use), quietest(app) == Some(name.as_str()))
+        })),
     );
     let pick = name.clone();
     let foot = if in_use && !hidden {
@@ -672,8 +675,8 @@ fn quietest(app: &MicApp) -> Option<&str> {
     (best.0 - last.0 > 3.0).then_some(best.1)
 }
 
-/// What the ear should notice, in numbers. How loud it is counts only while the sounds do not play equally loud.
-fn facts(heard: &Heard, small: bool, loudness: bool, best: bool) -> Stateful<Div> {
+/// What the ear should notice, in numbers. `used` is how loud the sound in use is, for all others.
+fn facts(heard: &Heard, small: bool, used: Option<f32>, best: bool) -> Stateful<Div> {
     let cuts = heard.lost > CUTS;
     let under = heard.lufs - heard.room;
     let words = if cuts {
@@ -688,8 +691,16 @@ fn facts(heard: &Heard, small: bool, loudness: bool, best: bool) -> Stateful<Div
         .gap_3()
         .min_w_0()
         .tooltip(tip(words))
-        .when(loudness && (!cuts || !small), |s| s.child(div().whitespace_nowrap().child(format!("Voice {:.0} dB", heard.lufs))))
-        .when(!cuts || !small, |s| s.child(div().whitespace_nowrap().child(format!("Room {under:.0} dB {}", if small { "under" } else { "under your voice" }))))
+        .when(!cuts || !small, |s| {
+            let more = used.map(|used| (heard.lufs.round() - used.round()) as i32);
+            let words = match more {
+                Some(0) => "Voice as loud as now".to_owned(),
+                Some(more) => format!("Voice {} dB {}", more.abs(), if more > 0 { "louder" } else { "quieter" }),
+                None => format!("Voice {:.0} dB", heard.lufs),
+            };
+            s.child(div().whitespace_nowrap().child(words))
+        })
+        .when(!cuts || !small, |s| s.child(div().whitespace_nowrap().child(format!("Room {under:.0} dB {}", if small { "under" } else { "under it" }))))
         .when(best && !small, |s| {
             s.child(
                 div()
@@ -741,7 +752,7 @@ fn shape(said: Option<Vec<u8>>, out: Option<Vec<u8>>, colour: Hsla, cuts: Vec<[f
             }
         };
         if let Some(said) = &said {
-            bars(said, theme::text().opacity(0.26), 1.0);
+            bars(said, theme::text().opacity(0.42), 1.0);
         }
         if let Some(out) = &out {
             bars(out, colour, 0.55);

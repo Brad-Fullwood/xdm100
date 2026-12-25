@@ -42,12 +42,12 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let width = Width::of(window);
     // What it looks like, the dials, and what was measured. Without room for all three the last two take turns, so that
     // the landscape stays in sight while a dial is turned.
-    let turns = !page::grand(window);
+    let turns = width == Width::Small || !page::tall(window);
     let under = study.map(|study| {
-        let measured = |cx: &mut Context<MicApp>| readings(app, study, crate::header::huge(window), cx);
+        let measured = |cx: &mut Context<MicApp>| readings(app, study, if crate::header::huge(window) { 560. } else if turns { 340. } else { 420. }, cx);
         let stack = page::stack().gap(px(if turns { 12. } else { 16. }));
         if !turns {
-            return stack.child(sounds(app, false, 84., cx)).child(measured(cx));
+            return stack.child(sounds(app, false, if width == Width::Large { 84. } else { 64. }, cx)).child(measured(cx));
         }
         let parts = [(false, "Studio sound".into()), (true, if study.speaker == Some(Who::Them) { "About their voice" } else { "About your voice" }.into())];
         let tabs = choices("lab-part", parts, &app.lab.about, theme::cream(), cx, |app, about, cx| {
@@ -850,7 +850,8 @@ fn of_them(says: &str) -> String {
     says.replace("You stay", "They stay").replace("Your ", "Their ").replace("your ", "their ").replace("behind you", "behind them")
 }
 
-fn readings(app: &MicApp, study: &Study, huge: bool, cx: &mut Context<MicApp>) -> Div {
+/// `least` is how narrow one may be: two stand beside each other on every window that has room for two.
+fn readings(app: &MicApp, study: &Study, least: f32, cx: &mut Context<MicApp>) -> Div {
     let there = app.connected && app.state.mic.is_some();
     let theirs = study.speaker == Some(Who::Them);
     let mut list = list(study);
@@ -882,8 +883,6 @@ fn readings(app: &MicApp, study: &Study, huge: bool, cx: &mut Context<MicApp>) -
         .when(transcribes, |s| s.child(write_words(app, study, cx)))
         .child(sample(there, cx));
     let odd = list.len() % 2 == 1;
-    // Two beside each other on every window that has room for two.
-    let least = if huge { 560. } else { 420. };
     if list.is_empty() {
         return panel().p_5().child(head).child(note("No voice was found in this part of the recording."));
     }

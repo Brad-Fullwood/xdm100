@@ -201,7 +201,7 @@ fn meter(app: &MicApp, live: bool, silent: bool) -> Stateful<Div> {
                     .px(px(12.))
                     .rounded_md()
                     .bg(theme::well().opacity(0.8))
-                    .child(title(if app.call_elsewhere() { "The call hears another microphone" } else { "Nobody can hear you" }, 22.).truncate()),
+                    .child(title(if app.call_elsewhere() { "The call hears another microphone" } else if app.state.mic.is_none() { "No sound from the XDM-100" } else { "Nobody can hear you" }, 22.).truncate()),
             )
         })
 }
@@ -289,6 +289,10 @@ fn places(app: &MicApp) -> [Place; 7] {
 fn goes_on(app: &MicApp, page: Page) -> Option<(Hsla, &'static str)> {
     use xdm100_core::words::Dictation;
     match page {
+        // The colour of the call in the strip.
+        Page::Calls if app.call_elsewhere() => Some((theme::amber(), "you are in a call on another microphone")),
+        Page::Calls if app.call.is_some() && app.state.mic.is_none() => Some((theme::amber(), "you are in a call without a mic")),
+        Page::Calls if app.call.is_some() && app.muted() => Some((theme::text(), "you are muted in a call")),
         Page::Calls if app.call.is_some() => Some((theme::live(), "you are in a call")),
         Page::Recordings if app.state.recorder.recording => Some((theme::red(), "it records")),
         Page::Dictation if matches!(app.state.words.dictation, Dictation::Listening) => Some((theme::amber(), "it types what you say")),
@@ -397,12 +401,15 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .when(!small, |s| {
             // Everything keeps its place when the mic is muted.
             // The meter takes what is left.
-            s.when(roomy(window), |s| s.child(device(app, cx)))
-                // On a large monitor it is long enough, and what is left stands empty between the mic and the call.
+            // The warning about effects needs its place in a tight window.
+            s.when(roomy(window) || !Pedal::ALL.into_iter().any(|p| p.is_on(&app.mixer.voice)), |s| s.child(device(app, cx)))
+                // On a large monitor it is long enough, and the last minute takes what is left.
                 .child(meter(app, live, muted || lost).when(huge(window), |s| s.flex_none().w(px(720.))))
                 .child(level(app, live))
-                .when(minutes(window), |s| s.child(minute(app, there, if huge(window) { 460. } else { 262. })))
-                .when(huge(window), |s| s.child(div().flex_1()))
+                .when(minutes(window), |s| {
+                    let huge = huge(window);
+                    s.child(minute(app, there, if huge { 460. } else { 262. }).when(huge, |s| s.flex_1()))
+                })
         })
         .children(effects(app, small, cx))
         .child(who(app, small, if huge(window) { 420. } else if roomy(window) { 150. } else { 0. }, cx))

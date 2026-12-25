@@ -101,7 +101,6 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             let starts = choose(studio_view::curves(app), match () {
                 () if small => Starts::Row,
                 () if header::huge(window) => Starts::Cards,
-                () if wide(window) => Starts::Stack,
                 () => Starts::Line,
             }, cx);
             let (above, below) = if small { (Some(starts), None) } else { (None, Some(starts)) };
@@ -128,6 +127,12 @@ impl Meter {
     fn fit(self, window: &Window) -> Self {
         if header::tight(window) { Self { words: "", ..self } } else { self }
     }
+}
+
+/// Whether a narrow window has the height for the picture over the dials, as everywhere else. In a low one the dials
+/// must be in sight.
+pub fn picture_first(window: &Window) -> bool {
+    f32::from(window.viewport_size().height) >= 900.0
 }
 
 /// How low a picture may get before the page scrolls.
@@ -252,8 +257,7 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
     let row = div().flex().flex_none().items_center();
     if small {
         return sheet(app, step, face.about, meter, Some(starts), small, cx)
-            .child(row.child(dials))
-            .child(picture);
+            .map(|s| if picture_first(window) { s.child(picture).child(row.child(dials)) } else { s.child(row.child(dials)).child(picture) });
     }
     sheet(app, step, face.about, meter, None, small, cx)
         .child(picture)
@@ -339,8 +343,10 @@ pub fn outcome(app: &MicApp) -> [(&'static str, String, String); 3] {
         }
     };
     let words = say(two(&|i| past.words(|r| r.ends()[i])), "louder", "quieter");
-    let room = say(two(&|i| past.under(0.1, |r| r.ends()[i])), "more of the room", "less of the room and the keys");
-    let even = say(two(&|i| past.spread(|r| r.ends()[i])), "further apart", "closer together, so none is missed");
+    let room = say(two(&|i| past.under(0.1, |r| r.ends()[i])), "more room noise", "less room noise");
+    // Closer together is what a listener wants, so the other way names the step that does it.
+    let apart = if Step::Steady.is_on(app) { "wider. Turn Steady up" } else { "wider. Turn Steady on" };
+    let even = say(two(&|i| past.spread(|r| r.ends()[i])), apart, "closer, which is good");
     [("Your words", words.0, words.1), ("Between words", room.0, room.1), ("Loud to soft words", even.0, even.1)]
 }
 
@@ -549,7 +555,10 @@ fn one_dial(app: &MicApp, step: Step, module: Module, window: &Window, cx: &mut 
     let sheet = if small {
         // The meter has no room in the heading here, and the row has.
         let row = row.gap_3().child(turn).child(div().flex_1()).child(about(meter.words)).child(meter.face);
-        sheet(app, step, words, None, Some(choose(choices, Starts::Row, cx)), small, cx).child(row).child(picture.flex_none().h(px(LOW)))
+        sheet(app, step, words, None, Some(choose(choices, Starts::Row, cx)), small, cx).map(|s| {
+            let picture = picture.flex_none().h(px(LOW));
+            if picture_first(window) { s.child(picture).child(row) } else { s.child(row).child(picture) }
+        })
     } else {
         sheet(app, step, words, Some(meter.fit(window)), None, small, cx)
             .child(picture.flex_1().min_h(px(lowest(window))))
@@ -687,8 +696,8 @@ pub fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &
                 .on_mouse_down(MouseButton::Left, |_, _, _| {})
                 .on_drag(Line(param), |_, _, _, cx| cx.new(|_| Empty))
                 .tooltip(tip("Drag this line up or down"))
-                .child(div().flex_1().h(px(2.)).bg(light))
-                // Something to hold. Its value is over the picture, clear of the voice.
+                .child(div().w(px(10.)).h(px(2.)).bg(light))
+                // Something to hold, on the side of the oldest voice, so that it never covers the newest.
                 .child(
                     div()
                         .flex()
@@ -702,7 +711,7 @@ pub fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &
                         .bg(light)
                         .children([0, 1, 2].map(|_| div().w(px(14.)).h(px(1.5)).bg(theme::ink()))),
                 )
-                .child(div().w(px(10.)).h(px(2.)).bg(light))
+                .child(div().flex_1().h(px(2.)).bg(light))
         }))
         .into_any_element();
     let below = canvas(|_, _, _| (), move |area, (), window, _| {
