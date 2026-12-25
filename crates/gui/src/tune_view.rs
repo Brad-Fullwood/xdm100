@@ -29,15 +29,17 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
         Tune::Quiet { left } => {
             let part = 1.0 - left / 3.0;
             sheet(0, small, wide, cx)
-                .child(says("Stay quiet for a moment", "It hears your room first: fans, the computer, the street.", small))
-                .children(overheard(app, cx))
+                .when(brief(window), |s| s.gap(px(10.)))
+                .child(says("Stay quiet for a moment", "It hears your room first: fans, the computer, the street.", small, window))
+                .children(overheard(app, window, cx))
                 .child(lights("Listening to the room", part, format!("{:.0} s left", left.ceil())))
                 .child(listening(app, "The room, live", true, small, window))
         }
         Tune::Speak { heard } if *heard < 1.0 => sheet(1, small, wide, cx)
-            .child(says("Read this aloud", "Sit where you sit on calls, and talk as loudly as you do there.", small))
+            .when(brief(window), |s| s.gap(px(10.)))
+            .child(says("Read this aloud", "Sit where you sit on calls, and talk as loudly as you do there.", small, window))
             // Before the words, as whoever reads them aloud is heard at once.
-            .children(overheard(app, cx))
+            .children(overheard(app, window, cx))
             .child(
                 div()
                     .flex()
@@ -65,7 +67,7 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
                 }
             }),
         Tune::Speak { .. } => sheet(2, small, wide, cx)
-            .child(says("Working out your sound", "This takes a second.", small))
+            .child(says("Working out your sound", "This takes a second.", small, window))
             .child(lights("Working out your sound", 1.0, "Nearly done".into()))
             .child(levels(app, "Your voice, live", false, small, false)),
         Tune::Done(report) if small => done(app, report, small, wide, window, cx),
@@ -74,7 +76,7 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
             done(app, report, small, wide, window, cx).id("tune-done").flex_1().min_h_0().scrolls("tune-done"),
         ),
         Tune::Failed(why) => sheet(0, small, wide, cx)
-            .child(says("That did not work", why.clone(), small))
+            .child(says("That did not work", why.clone(), small, window))
             .child(
                 div()
                     .flex()
@@ -263,15 +265,18 @@ fn sheet(at: usize, small: bool, wide: bool, cx: &mut Context<MicApp>) -> Div {
     plate(theme::cream()).map(|s| if small { s.p_4().gap_3() } else { s.px(px(26.)).py(px(18.)).gap_4() }).child(row)
 }
 
-fn says(head: impl Into<SharedString>, words: impl Into<SharedString>, small: bool) -> Div {
-    div()
-        .flex_none()
-        .child(title(head, if small { 26. } else { 40. }))
-        .child(about(words).text_size(px(if small { 15. } else { 18. })).line_height(px(if small { 20. } else { 25. })))
+/// A low window has no height to spare: every step must fit it whole.
+fn brief(window: &Window) -> bool {
+    !crate::header::narrow(window) && crate::header::low(window)
+}
+
+fn says(head: impl Into<SharedString>, words: impl Into<SharedString>, small: bool, window: &Window) -> Div {
+    let [large, points, line] = if small { [26., 15., 20.] } else if brief(window) { [30., 16., 21.] } else { [40., 18., 25.] };
+    div().flex_none().child(title(head, large)).child(about(words).text_size(px(points)).line_height(px(line)))
 }
 
 /// The plain mic goes to every app while it listens, so whoever is in a call should know.
-fn overheard(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
+fn overheard(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Option<Div> {
     let apps = app.hearing();
     let who = match apps.as_slice() {
         [] => return None,
@@ -298,7 +303,8 @@ fn overheard(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
                     .gap_3()
                     .child(icon("triangle-alert", 20., theme::amber()))
                     .child(title(who, 19.))
-                    .child(div().text_color(theme::text()).child("Go private, and only this app hears you.")),
+                    // Without the room the button says it, in its tip.
+                    .when(!brief(window) || !crate::header::tight(window), |s| s.child(div().text_color(theme::text()).child("Go private, and only this app hears you."))),
             )
             .child(crate::aside_view::keep_out("private-tune", "Go private", Look::Quiet, app, cx)),
     )
@@ -362,11 +368,13 @@ fn levels(app: &MicApp, name: &'static str, room: bool, small: bool, tight: bool
 
 fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpui::Window, cx: &mut Context<MicApp>) -> Div {
     // In a low window every finding is one line, so that all of them are in sight.
-    let brief = !wide && !crate::editors::picture_first(window);
+    let low = !wide && !crate::editors::picture_first(window);
+    // Cards need the height of a large monitor. Under that the findings are lines beside the picture.
+    let lines = wide && !crate::page::tall(window);
     let poor = report.findings.iter().filter(|f| f.grade == Grade::Poor).count();
     let apps = app.hearing();
     // Which one goes out is said by the switch under it, by the steps over it and by the list beside it.
-    let on = if app.kept.is_some() { "The old one is still on. Nothing changes until you keep the new one." } else { "The new one is on, to try. Keep it, or go back to the old one." };
+    let on = if app.kept.is_some() { "The old one is on. Try the new one, then keep it." } else { "The new one is on, to try. Keep it, or go back." };
     let (head, words) = match poor {
         0 => ("Your new sound is ready", on.to_owned()),
         _ => ("Set up, with something for you to change", format!("{on} What needs you is marked red.")),
@@ -378,6 +386,7 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
         .flex_wrap()
         .items_center()
         .gap_3()
+        .when(low, |s| s.gap_y_2())
         .when(app.before_tune.is_some(), |s| {
             // The one that is lit goes out, so it says to whom.
             s.child(
@@ -401,7 +410,11 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
                             |app, before, cx| app.hear_before(before, cx),
                         )
                         .id("tune-compare")
-                        .tooltip(tip("Switches between your old sound and the new one, at the new gain. Whoever hears you gets the one that is lit.")),
+                        .tooltip(tip(if app.private() {
+                            "Switches between your old sound and the new one, at the new gain. You are private, so only this app gets the one that is lit."
+                        } else {
+                            "Switches between your old sound and the new one, at the new gain. Whoever hears you gets the one that is lit."
+                        })),
                     ),
             )
         })
@@ -414,20 +427,17 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
                 })
                 .tooltip(tip("Your old sound and gain come back, as if nothing had happened.")),
             )
-        })
-        // What helps to decide stands apart from the decision.
-        .child(div().flex_1())
-        .when(app.state.check.is_none(), |s| {
-            s.child(button("tune-hear", Some("play"), "Hear yourself", Look::Ink, cx, |app, _, _| {
-                app.send(Request::MicCheck(true))
-            })
-            .tooltip(tip("Say something, and it plays back to you alone what the lit sound made of it.")))
-        })
-        ;
+        });
+    // What helps to decide stands apart from the decision.
+    let hear = app.state.check.is_none().then(|| {
+        button("tune-hear", Some("play"), "Hear yourself", Look::Ink, cx, |app, _, _| app.send(Request::MicCheck(true)))
+            .tooltip(tip("Say something, and it plays back to you alone what the lit sound made of it."))
+    });
     let other = other_steps(app);
     // What to do next stands above the findings, so that no window cuts it off.
     sheet(2, small, wide, cx)
-        .child(says(head, words, small))
+        .when(low && !small, |s| s.gap(px(10.)))
+        .child(div().flex().flex_none().items_center().gap_3().child(says(head, words, small, window).flex_1().min_w_0()).children(hear))
         .child(next)
         .map(|s| {
             let rows = |found: Vec<&Finding>| {
@@ -442,14 +452,34 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
                     }))
                     .into_any_element()
             };
-            if brief {
+            let went = |points: f32| other.clone().map(|words| div().debug_selector(|| "also-off".into()).py(px(2.)).text_size(px(points)).line_height(px(20.)).text_color(theme::glow()).child(words));
+            if low {
                 let line = |f| line(app, f, small);
                 let (tone, rest): (Vec<_>, Vec<_>) = report.findings.iter().partition(|f| f.what == "Tone");
                 return s.child(
                     div().flex().flex_col().flex_none().px_4().py_2().rounded_md().bg(theme::well()).text_color(theme::text())
-                        .children(rest.into_iter().chain(tone).map(line))
-                        .children(other.clone().map(|words| div().pt_1().text_size(px(14.)).text_color(theme::dim()).child(words))),
+                        // First, as a step that went off is easily missed under the rest.
+                        .children(went(14.))
+                        .children(rest.into_iter().chain(tone).map(line)),
                 );
+            }
+            if lines {
+                let (tone, rest): (Vec<_>, Vec<_>) = report.findings.iter().partition(|f| f.what == "Tone");
+                let left = div().flex().flex_col().flex_1().min_w_0().min_h_0().gap_3()
+                    .children(tone.into_iter().map(|f| card(app, f).flex_none()))
+                    .child(crate::editors::levels_plot(app, crate::sound_view::Step::Out, false, window, cx).flex_1().min_h(px(120.)));
+                let right = div().flex().flex_col().justify_between().flex_1().min_w_0().px_4().py_3().rounded_md().bg(theme::well()).text_color(theme::text())
+                    .children(rest.into_iter().map(|f| {
+                        let (colour, grade) = judged(f, app.kept.is_some());
+                        let changes: Vec<String> = steps_of(f).iter().filter_map(|step| became(app, *step)).collect();
+                        let story = if changes.is_empty() { f.advice.clone() } else { changes.join(", ") };
+                        div()
+                            .child(div().flex().items_center().gap_2().child(lamp(true, colour, 12.)).child(title(SharedString::from(f.what.clone()), 19.).flex_1()).child(div().text_size(px(13.5)).text_color(colour).child(grade)))
+                            .child(div().text_size(px(15.)).line_height(px(20.)).child(f.heard.clone()))
+                            .child(div().text_size(px(14.)).line_height(px(19.)).text_color(theme::dim()).child(story))
+                    }))
+                    .children(went(15.));
+                return s.child(div().flex().flex_1().min_h_0().gap_3().child(left).child(right));
             }
             let s = s.children(other.clone().map(|words| about(words).flex_none().font_weight(gpui::FontWeight::MEDIUM)));
             if !wide {

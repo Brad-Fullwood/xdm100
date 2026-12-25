@@ -341,7 +341,7 @@ fn sums(app: &MicApp, step: Step) -> Div {
         ),
         _ => ("Your words, last 8 s", past.words(|r| pair(r, step)[0]), past.words(|r| pair(r, step)[1])),
     };
-    let most = Some(past.deepest(|r| history::taken(pair(r, step))));
+    let most = Some(past.deepest(|r| if step == Step::Gate { history::taken(pair(r, step)) } else { r.squeezed }));
     let shares = [0, 1].map(|i| if heard { past.shares(|r| pair(r, step)[i]) } else { vec![] });
     let colour = step.colour();
     let plot = canvas(|_, _, _| (), move |area, (), window, _| {
@@ -697,7 +697,7 @@ pub fn levels_plot(app: &MicApp, step: Step, small: bool, window: &Window, cx: &
     // between leaves is worked out from what it says it does.
     let (view, change) = match step {
         Step::Gate => (view(|r| r.gate.unwrap_or([r.input; 2])), cut(|r| r.gate.map_or(0.0, less), -36.0)),
-        Step::Compressor => (view(|r| r.compressor.unwrap_or([r.input; 2])), cut(|r| r.compressor.map_or(0.0, less), -24.0)),
+        Step::Compressor => (view(|r| r.compressor.unwrap_or([r.input; 2])), cut(|r| -r.squeezed, -24.0)),
         Step::Clean => (view(|r| [r.studio[0], r.studio[0] - r.clean]), cut(|r| -r.clean, -24.0)),
         Step::Deess => (view(|r| [r.sharp + QUIETER, r.sharp + QUIETER - r.deess]), Change { marks: true, ..cut(|r| -r.deess, -24.0) }),
         Step::Out => {

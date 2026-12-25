@@ -1,10 +1,10 @@
 //! Trying things out during a call without the call hearing it.
 use crate::{
     app::{Confirm, MicApp},
-    controls::{Look, button, icon, tip, title},
+    controls::{Look, blocked, button, tip},
     theme, tune_view,
 };
-use gpui::{Context, Div, Stateful, div, prelude::*};
+use gpui::{Context, Div, Stateful, prelude::*};
 use xdm100_core::ipc::{Aside, Hears, Request};
 
 impl MicApp {
@@ -61,35 +61,13 @@ pub fn either(id: &'static str, small: bool, app: &MicApp, cx: &mut Context<MicA
                 .tooltip(tip("You are private: no app hears you. Press to let them hear you again.")),
         );
     }
-    (!app.hearing().is_empty()).then(|| keep_out_as(id, (!small).then_some("unlink"), "Go private", Look::Quiet, app, cx).w(gpui::px(wide)))
-}
-
-/// On every page, as whoever forgets it talks to a call that hears nothing.
-pub fn bar(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<Div> {
-    if !app.private() {
+    if app.hearing().is_empty() {
         return None;
     }
-    let names = app.listening();
-    let who = match names.as_slice() {
-        [] => "Private: no app hears you".to_owned(),
-        [one] => format!("Private: {one} hears nothing"),
-        more => format!("Private: {} hear nothing", more.join(" and ")),
-    };
-    Some(
-        div()
-            .debug_selector(|| "private".into())
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_3()
-            .px_4()
-            .py_2()
-            .rounded_md()
-            .bg(theme::cream())
-            .text_color(theme::ink())
-            .child(icon("unlink", 20., theme::ink()))
-            .child(title(who, if small { 18. } else { 20. }).flex_none())
-            .child(div().flex_1().min_w_0().when(!small, |s| s.child("Only this app hears you, so you can try things out during a call.")))
-            .child(button("aside-end", Some("mic"), if small { "End" } else { "Let them hear me again" }, Look::Ink, cx, |app, _, _| app.send(Request::Aside(false)))),
-    )
+    // It keeps its place while muted, so that nothing beside it moves.
+    Some(if app.muted() {
+        blocked(id, "Go private", "You are muted, so nobody hears you already").justify_center().w(gpui::px(wide))
+    } else {
+        keep_out_as(id, (!small).then_some("unlink"), "Go private", Look::Quiet, app, cx).w(gpui::px(wide))
+    })
 }

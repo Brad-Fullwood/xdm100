@@ -65,6 +65,7 @@ fn status(app: &MicApp) -> Status {
         // The call does not use this mic, so its mute does not make you silent there.
         Some(mic) if mic.muted && app.call_elsewhere() => status(theme::red(), true, "Muted", "Not the mic of the call"),
         Some(mic) if mic.muted => status(theme::red(), true, "Muted", "Click to be heard"),
+        Some(_) if app.private() => status(theme::cream(), true, "Private", "Click to be heard"),
         Some(_) => status(theme::live(), true, "Live", "Click to mute"),
     }
 }
@@ -240,13 +241,13 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
         _ if there && app.muted() => Some((theme::dim(), "before mute")),
         _ if !there || talked.len() < 4 => None,
         _ if part(-1.0) > 0.05 => Some((theme::red(), "too loud")),
-        _ if part(GOOD[1]) > 0.3 => Some((theme::amber(), "close to too loud")),
+        _ if part(GOOD[1]) > 0.3 => Some((theme::amber(), "loud")),
         _ => Some((theme::live(), "good")),
     };
     let muted = app.muted();
     let words = |text: &str| div().text_size(px(11.5)).line_height(px(14.)).whitespace_nowrap().text_color(theme::dim()).child(text.to_owned());
-    // An empty half looks like silence, so it says that there is more to come.
-    let filling = (there && levels.len() < history::HALVES).then(|| format!("Filling, {} s so far", levels.len() / 2));
+    // An empty half looks like silence, so it says how much there is yet.
+    let filling = (there && levels.len() < history::HALVES).then(|| format!("Last {} s", levels.len() / 2));
     div()
         .id("minute")
         .debug_selector(|| "minute".into())
@@ -410,7 +411,12 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let lost = app.connected && !there && !app.hearing().is_empty();
     // A call on another microphone still hears you, so the strip must not say in red that nobody does.
     let elsewhere = app.call_elsewhere();
-    let alarm = if muted && !elsewhere { Some(theme::red()) } else { (lost || elsewhere).then(theme::amber) };
+    let private = there && !muted && app.private();
+    let alarm = match () {
+        () if muted && !elsewhere => Some(theme::red()),
+        () if lost || elsewhere => Some(theme::amber()),
+        () => private.then(theme::cream),
+    };
     let ground = alarm.map_or(theme::rail(), |colour| theme::mix(theme::rail(), colour, 0.34));
     let live = there && !muted;
     div()
@@ -452,12 +458,15 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
 
 fn state(app: &MicApp, there: bool, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let (status, muted) = (status(app), app.muted());
-    let ink = if muted { theme::ink() } else { theme::text() };
+    // Whoever forgets that they are private talks to a call that hears nothing, so it fills the button like the mute.
+    let private = there && !muted && app.private();
+    let filled = if muted { Some(theme::red()) } else { private.then(theme::cream) };
+    let ink = if filled.is_some() { theme::ink() } else { theme::text() };
     div()
         .id("mute")
         .debug_selector(|| "mute".into())
         .role(Role::Switch)
-        .aria_label(if muted { "Unmute" } else { "Mute" })
+        .aria_label(if muted { "Unmute" } else if private { "Let apps hear you again" } else { "Mute" })
         .aria_toggled(if muted { Toggled::True } else { Toggled::False })
         .flex()
         .items_center()
@@ -467,8 +476,8 @@ fn state(app: &MicApp, there: bool, small: bool, cx: &mut Context<MicApp>) -> St
         .px_3()
         .rounded_md()
         .border_1()
-        .border_color(if muted { theme::red() } else { theme::line() })
-        .bg(if muted { theme::red() } else { theme::raised() })
+        .border_color(filled.unwrap_or(theme::line()))
+        .bg(filled.unwrap_or(theme::raised()))
         .text_color(ink)
         .when(there, |s| {
             s.tab_index(0)
@@ -476,11 +485,18 @@ fn state(app: &MicApp, there: bool, small: bool, cx: &mut Context<MicApp>) -> St
                 .hover(|s| s.border_color(theme::text()))
                 .focus_visible(|s| s.border_2().border_color(theme::text()))
                 // Right after a click it would lie over the way back, which the words on the button say already.
-                .when(!muted, |s| s.tooltip(tip("Mutes the mic for every app. Ctrl+M")))
-                .on_click(cx.listener(move |app, _, _, _| app.send(Request::Mute(!muted))))
+                .when(private, |s| {
+                    let names = app.listening().join(" and ");
+                    let who = if names.is_empty() { "No app hears you".to_owned() } else { format!("{names} cannot hear you") };
+                    s.tooltip(tip(format!("{who}, only this app does. Click to be heard again. Ctrl+M mutes.")))
+                })
+                .when(!muted && !private, |s| s.tooltip(tip("Mutes the mic for every app. Ctrl+M")))
+                .on_click(cx.listener(move |app, _, _, _| app.send(if private { Request::Aside(false) } else { Request::Mute(!muted) })))
         })
         .child(if muted {
             icon("mic-off", 24., ink).into_any_element()
+        } else if private {
+            div().flex_none().debug_selector(|| "private".into()).child(icon("unlink", 24., ink)).into_any_element()
         } else {
             lamp(status.lit, status.lamp, 20.).into_any_element()
         })
@@ -493,7 +509,7 @@ fn state(app: &MicApp, there: bool, small: bool, cx: &mut Context<MicApp>) -> St
                     div()
                         .text_size(px(12.5))
                         .line_height(px(15.))
-                        .when(muted, |s| s.font_weight(FontWeight::SEMIBOLD))
+                        .when(filled.is_some(), |s| s.font_weight(FontWeight::SEMIBOLD))
                         .child(status.detail),
                 ),
         )
@@ -595,6 +611,7 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
     let call = app.call.as_ref();
     let (muted, there) = (app.muted(), app.state.mic.is_some());
     let elsewhere = app.call_elsewhere();
+    let private = app.private() && there && !muted;
     let (glyph, head, detail, colour) = match (call, names.as_slice()) {
         (Some(call), _) if elsewhere => {
             let time = duration(call.secs);
@@ -602,11 +619,14 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
             ("phone", head, detail, Some(theme::amber()))
         }
         (Some(call), _) => {
-            let (long, short) = crate::calls_view::speaking(call, muted || app.private(), there);
+            let (long, short) = match crate::calls_view::speaking(call, muted || app.private(), there) {
+                (long, "Muted") if private => (long, "Private"),
+                words => words,
+            };
             let time = duration(call.secs);
             let (head, detail) =
                 if small { (time, short.to_owned()) } else { (format!("{} call", call.app), format!("{time}, {long}")) };
-            (if muted { "mic-off" } else { "phone" }, head, detail, Some(if !there { theme::amber() } else if muted { theme::text() } else { theme::live() }))
+            (if muted { "mic-off" } else { "phone" }, head, detail, Some(if !there { theme::amber() } else if muted { theme::text() } else if private { theme::cream() } else { theme::live() }))
         }
         (None, []) if app.private() => ("unlink", "Private".to_owned(), "No app hears you".to_owned(), Some(theme::cream())),
         (None, []) => ("users", "No app listens".to_owned(), "It shows here when one does".to_owned(), None),
@@ -642,6 +662,7 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
             Some(_) if elsewhere => theme::amber(),
             Some(_) if muted => theme::text().opacity(0.6),
             Some(_) if !there => theme::amber(),
+            Some(_) if private => theme::cream(),
             Some(_) => theme::live(),
             None => theme::line(),
         })

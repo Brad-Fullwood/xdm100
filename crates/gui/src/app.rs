@@ -683,6 +683,8 @@ impl MicApp {
             // The reader of the socket gives these their time.
             Update::Service(Event::Meters(_)) => {}
             Update::Meters(meters, at) => {
+                let make_up = if Step::Compressor.is_on(self) { self.sound().get(xdm100_core::settings::Param::CompressorGain) as f32 } else { 0.0 };
+                self.history.borrow_mut().make_up = make_up;
                 self.history.borrow_mut().hear(&meters, at);
                 self.output.update(meters.output);
                 for (peaks, read) in [
@@ -1918,7 +1920,7 @@ impl Render for MicApp {
                     .map(|s| if columns { s.h_full() } else { s.min_h_full() })
                     .gap(gap)
                     .p(gap)
-                    .children(crate::aside_view::bar(self, header::narrow(window), cx))
+
                     .children(header::notices(self, cx))
                     // The Sound page fills the window, the others are as long as they need.
                     .child(if columns { page.flex_1().min_h_0() } else { page.flex_none().when(whole, |s| s.flex_grow_1()) }),

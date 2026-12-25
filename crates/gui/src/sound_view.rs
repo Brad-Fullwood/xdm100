@@ -164,7 +164,7 @@ impl Step {
     pub fn did(self, past: &history::History) -> f32 {
         match self {
             Self::Gate => past.most(1.2, |r| r.gate.map_or(0.0, history::taken)),
-            Self::Compressor => past.most(1.2, |r| r.compressor.map_or(0.0, history::taken)),
+            Self::Compressor => past.most(1.2, |r| r.squeezed),
             Self::Clean => past.most(1.2, |r| r.clean),
             // There is not an S in every second.
             Self::Deess => past.most(2.5, |r| r.deess),
@@ -579,6 +579,7 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
     let row = if let Some(why) = silent.filter(|_| !checking) {
         row.child(blocked("mic-check", hear, why))
             .child(blocked("tune", if small { "Set up" } else { "Set up my voice" }, why))
+            .when(there && !small, |s| s.children(aside_view::either("private-on", false, app, cx)))
     } else if app.confirm == Some(Confirm::TuneInCall) && !busy {
         let who = app.hearing().join(" and ");
         let words = if small { format!("{who} will hear this.") } else { format!("{who} will hear you during the set-up, unless you start in private.") };
@@ -724,7 +725,11 @@ fn compare(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
                 |app, plain, cx| app.hear_plain(plain, cx),
             )
             .id("compare")
-            .tooltip(tip("Everyone in a call hears the one that is lit, so switch back when you are done.")),
+            .tooltip(tip(if app.private() {
+                "You are private, so only this app gets the one that is lit."
+            } else {
+                "Everyone in a call hears the one that is lit, so switch back when you are done."
+            })),
         )
 }
 
@@ -882,7 +887,7 @@ fn tile(app: &MicApp, step: Step, xdm: bool, tight: bool, stack: bool, cx: &mut 
     let quiet = !on && !open;
     let flips = !matches!(step, Step::Effects | Step::Out) && (xdm || step.effect().is_some());
     opens(app, step, xdm, cx)
-        .tooltip(tip(says(app, step)))
+        .tooltip(tip(says(step)))
         .h(px(86.))
         // The frame of the open one is a pixel wider, and its words stay where they were.
         .px(px(if open { 8. } else { 9. }))
@@ -919,16 +924,21 @@ pub fn small_first(words: &str) -> String {
     letters.next().map_or(String::new(), |first| first.to_lowercase().chain(letters).collect())
 }
 
-/// A tile in words, with what its number stands for.
-fn says(app: &MicApp, step: Step) -> String {
-    let now = step.now(app).0;
-    // An app's name keeps its capital.
-    let now = if step == Step::Out { now } else { small_first(&now) };
-    let name = step.name();
-    match step.held().filter(|_| now.starts_with("cuts")) {
-        Some(held) => format!("{name}: {now}. {held}."),
-        None => format!("{name}: {now}"),
-    }
+/// What a tile is for. What it does now stands on it already, and a tip that changes cannot be read.
+fn says(step: Step) -> String {
+    let does = match step {
+        Step::Gate => "silent between your words",
+        Step::Compressor => "turns loud words down",
+        Step::Exciter => "adds sparkle",
+        Step::BigBottom => "adds depth",
+        Step::Clean => "takes out fans and keys",
+        Step::Deess => "softens sharp S sounds",
+        Step::Equaliser => "deep, middle and sharp notes",
+        Step::Steady => "keeps you equally loud",
+        Step::Effects => "echo, robot and others",
+        Step::Out => "who hears you",
+    };
+    format!("{}: {does}", step.name())
 }
 
 /// The same in a small window. Its switch is in the editor.
@@ -940,7 +950,7 @@ fn chip(app: &MicApp, step: Step, xdm: bool, cx: &mut Context<MicApp>) -> Statef
         .px(px(if is_open(app, step) { 2. } else { 3. }))
         .pt(px(if is_open(app, step) { 3. } else { 4. }))
         .pb(px(if is_open(app, step) { 5. } else { 6. }))
-        .tooltip(tip(says(app, step)))
+        .tooltip(tip(says(step)))
         .child(title(briefly(step, "").0, 13.).text_center().truncate().when(quiet, |s| s.text_color(theme::dim())))
         .child(
             div()

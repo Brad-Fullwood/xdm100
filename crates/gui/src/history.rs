@@ -22,6 +22,8 @@ pub struct Reading {
     pub input: f32,
     pub gate: Option<[f32; 2]>,
     pub compressor: Option<[f32; 2]>,
+    /// What the compressor took off, in dB. Its second level has the make-up in it, measured on the real mic.
+    pub squeezed: f32,
     pub studio: [f32; 2],
     /// The loudest part of the notes that an S is made of.
     pub sharp: f32,
@@ -42,6 +44,8 @@ impl Reading {
 pub struct History {
     readings: VecDeque<Reading>,
     minute: Minute,
+    /// What the compressor adds back, in dB, while it is on.
+    pub make_up: f32,
 }
 
 /// The loudest level in dB of each half second of the last minute, with when it began.
@@ -95,6 +99,10 @@ impl History {
             input: decibels(meters.output),
             gate: meters.gate.map(|p| p.map(decibels)),
             compressor: meters.compressor.map(|p| p.map(decibels)),
+            squeezed: meters.compressor.map_or(0.0, |p| {
+                let [before, after] = p.map(decibels);
+                taken([before, after - self.make_up])
+            }),
             studio: studio.peaks.map(decibels),
             sharp: studio
                 .before
@@ -253,6 +261,27 @@ fn together(a: &&Reading, b: &&Reading) -> bool {
     b.at.saturating_duration_since(a.at) < Duration::from_millis(2500)
 }
 
+/// The parts of a line that lie under a height, each cut where the line crosses it.
+fn below(line: &[Point<Pixels>], height: Pixels) -> Vec<Vec<Point<Pixels>>> {
+    let mut parts: Vec<Vec<Point<Pixels>>> = vec![];
+    let mut part = vec![];
+    for (i, now) in line.iter().enumerate() {
+        if let Some(last) = i.checked_sub(1).map(|i| line[i])
+            && (last.y > height) != (now.y > height)
+        {
+            part.push(point(last.x + (now.x - last.x) * ((height - last.y) / (now.y - last.y)), height));
+        }
+        if now.y > height {
+            part.push(*now);
+        } else if !part.is_empty() {
+            parts.push(std::mem::take(&mut part));
+        }
+    }
+    parts.extend((!part.is_empty()).then_some(part));
+    parts.retain(|part| part.len() > 1);
+    parts
+}
+
 /// Where the line through some readings goes. A late one stands for all the time since the one before it, and the newest
 /// stands until the next comes, so that neither makes a slope that nobody said.
 fn outline(area: Bounds<Pixels>, readings: &[&Reading], height: impl Fn(&Reading) -> Pixels) -> Vec<Point<Pixels>> {
@@ -324,17 +353,16 @@ pub fn paint_zones(area: Bounds<Pixels>, history: &History, zones: [([f32; 2], H
 /// Only the moments that are quieter than this, and not what lies under a loud one.
 pub fn paint_under(area: Bounds<Pixels>, history: &History, under: f32, colour: Hsla, window: &mut Window) {
     let readings: Vec<&Reading> = history.readings.iter().collect();
-    for quiet in quiet_parts(&readings, under) {
-        let line = outline(area, quiet, |r| area.bottom() - area.size.height * level_height(r.input));
-        let ground: Vec<Point<Pixels>> = line.iter().map(|p| point(p.x, area.bottom())).collect();
-        ribbon(&line, ground.into_iter(), colour.opacity(0.36), window);
-        stroke(&line, 2.0, colour, window);
-    }
-}
-
-/// The moments that stay under a level, each as one piece.
-fn quiet_parts<'a, 'b>(readings: &'a [&'b Reading], under: f32) -> impl Iterator<Item = &'a [&'b Reading]> {
-    readings.chunk_by(move |a, b| together(a, b) && (a.input < under) == (b.input < under)).filter(move |part| part.len() > 1 && part[0].input < under)
+    let height = |db: f32| area.bottom() - area.size.height * level_height(db);
+    window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
+        for heard in readings.chunk_by(together) {
+            for line in below(&outline(area, heard, |r| height(r.input)), height(under)) {
+                let ground: Vec<Point<Pixels>> = line.iter().map(|p| point(p.x, area.bottom())).collect();
+                ribbon(&line, ground.into_iter(), colour.opacity(0.36), window);
+                stroke(&line, 2.0, colour, window);
+            }
+        }
+    });
 }
 
 fn paint_lines(area: Bounds<Pixels>, seen: Bounds<Pixels>, history: &History, view: &View, window: &mut Window) {
@@ -421,6 +449,23 @@ pub fn paint_rule(area: Bounds<Pixels>, out: impl Fn(f32) -> f32, now: Option<[f
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_quiet_part_ends_where_the_voice_comes_back() {
+        let line = [(0., 10.), (10., 30.), (20., 10.), (30., 10.), (40., 30.), (50., 30.)].map(|(x, y)| point(px(x), px(y)));
+        let parts = below(&line, px(20.));
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].iter().map(|p| f32::from(p.x)).collect::<Vec<_>>(), [5., 10., 15.]);
+        assert_eq!(parts[1].iter().map(|p| f32::from(p.x)).collect::<Vec<_>>(), [35., 40., 50.]);
+    }
+
+    #[test]
+    fn what_the_compressor_adds_back_does_not_hide_its_cut() {
+        let level = |db: f32| 10f32.powf(db / 20.0);
+        let mut history = History { make_up: 6.0, ..History::default() };
+        history.hear(&Meters { compressor: Some([level(-10.0), level(-9.0)]), ..Meters::default() }, Instant::now());
+        assert!((history.readings[0].squeezed - 5.0).abs() < 0.01);
+    }
+
     fn heard(levels: impl Iterator<Item = f32>) -> History {
         let mut history = History::default();
         for level in levels {
@@ -435,6 +480,7 @@ mod tests {
             at: Instant::now(),
             input: -20.0,
             gate: None,
+            squeezed: 0.0,
             compressor: None,
             studio: [-120.0; 2],
             sharp: -90.0,
