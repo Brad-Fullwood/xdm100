@@ -78,6 +78,8 @@ impl Shown {
 pub struct Open {
     pub kind: Shown,
     pub text: String,
+    /// What you said to their request. The text is then theirs and not yours.
+    pub answer: Option<String>,
     /// The first and the last moment of the sentence.
     pub part: [f64; 2],
 }
@@ -90,9 +92,11 @@ pub fn open_ones(transcript: &Transcript) -> Vec<Open> {
     }
     let one = |kind: Shown, sentence: &Sentence| {
         let words = sentence.of(transcript);
-        let text = answered(transcript, sentence).as_ref().unwrap_or(sentence).kept(transcript);
+        let to = answered(transcript, sentence);
+        let text = to.as_ref().unwrap_or(sentence).kept(transcript);
+        let answer = to.map(|_| sentence.kept(transcript));
         (!sentence.kept(transcript).is_empty() && !text.is_empty())
-            .then_some(Open { kind, text, part: [words.first()?.start, words.last()?.end] })
+            .then_some(Open { kind, text, answer, part: [words.first()?.start, words.last()?.end] })
     };
     let mut all: Vec<Open> = [Shown::Promised, Shown::Requested, Shown::Offered]
         .into_iter()
@@ -140,9 +144,10 @@ pub fn recent(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
     let cards: Vec<Div> = calls.into_iter().map(|(call, open)| {
         let id = call.started_unix;
         let name = crate::calls_view::name_of(app, call).to_owned();
-        let lines: Vec<_> = open.iter().take(most).map(|open| {
+        let mut line = |open: &Open| {
             let (part, i) = (open.part, n);
             n += 1;
+            let label = if open.answer.is_some() { "Asked of you" } else { open.kind.label(true) };
             div().id(("recent", i)).debug_selector(move || format!("recent-{i}"))
                 .role(Role::Button).tab_index(0).flex().flex_none().gap_3().px_2().py(px(5.)).rounded_md().cursor_pointer()
                 .hover(|s| s.bg(theme::raised())).border_1().border_color(gpui::transparent_black())
@@ -153,15 +158,20 @@ pub fn recent(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
                     app.reading.go_to(part);
                     cx.notify();
                 }))
-                .child(div().flex_none().w(px(100.)).text_size(px(13.5)).line_height(px(22.)).text_color(open.kind.colour()).child(open.kind.label(true)))
-                .child(div().flex_1().min_w_0().text_size(px(16.)).line_height(px(22.)).child(open.text.clone()))
-        }).collect();
+                .child(div().flex_none().w(px(100.)).text_size(px(13.5)).line_height(px(22.)).text_color(open.kind.colour()).child(label))
+                .child(div().flex_1().min_w_0().text_size(px(16.)).line_height(px(22.)).child(open.text.clone())
+                    .children(open.answer.as_ref().map(|said| div().text_size(px(13.5)).line_height(px(17.)).text_color(theme::dim()).child(format!("You said: {said}")))))
+        };
+        let (theirs, mine): (Vec<_>, Vec<_>) = open.iter().take(most).partition(|open| open.kind == Shown::Offered);
+        let sides = [mine, theirs].into_iter().filter(|side| !side.is_empty())
+            .map(|side| div().flex().flex_col().flex_1().min_w(px(300.)).gap_1().children(side.into_iter().map(&mut line))).collect::<Vec<_>>();
         let more = open.len().saturating_sub(most);
         div().flex().flex_col().flex_1().min_w(px(520.)).gap_1()
             .child(div().flex().items_baseline().gap_2().px_2()
                 .child(title(name, 19.).min_w_0().truncate())
                 .child(div().flex_none().text_size(px(13.5)).text_color(theme::dim()).child(when::date(id))))
-            .children(lines)
+            // What is yours to do on the left, and what you wait for on the right.
+            .child(div().flex().flex_wrap().items_start().gap_x_6().children(sides))
             .when(more > 0, |s| s.child(div().px_2().text_size(px(13.5)).text_color(theme::dim()).child(format!("{more} more in the call"))))
     }).collect();
     Some(panel().debug_selector(|| "recent-calls".into())
@@ -199,9 +209,11 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
     let kinds = [
         (Shown::Promised, &found.promised, "back-promised"),
         (Shown::Requested, &found.requested, "back-requested"),
-        (Shown::Asked, &found.asked, "back-asked"),
         (Shown::Offered, &found.offered, "back-offered"),
+        (Shown::Asked, &found.asked, "back-asked"),
     ];
+    // A request that you answered with a promise stands there, and not twice.
+    let taken: Vec<String> = found.promised.iter().filter_map(|s| answered(transcript, s)).map(|to| to.kept(transcript)).collect();
     // Wide enough for the lists beside each other: what is yours to do on the left, what is theirs on the right.
     let (mut rows, mut other) = (0, 0);
     let mut mine = div().flex().flex_col().gap_1();
@@ -214,7 +226,7 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
             let Some(start) = to.as_ref().unwrap_or(sentence).of(transcript).first().map(|w| w.start) else { continue };
             // A sentence that copies leave out whole is not something to come back to.
             let text = sentence.kept(transcript);
-            if text.is_empty() {
+            if text.is_empty() || (kind == Shown::Requested && taken.contains(&text)) {
                 continue;
             }
             let said_at = sentence.of(transcript).first().map_or(start, |w| w.start);
@@ -255,7 +267,7 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
                             .map(|s| match &to {
                                 None => s.child(text),
                                 Some(to) => s.child(to.kept(transcript)).child(
-                                    div().text_size(px(13.5)).text_color(theme::dim()).child(format!("answer: {text}")),
+                                    div().text_size(px(13.5)).text_color(theme::dim()).child(format!("They asked. You said: {text}")),
                                 ),
                             }),
                     ),

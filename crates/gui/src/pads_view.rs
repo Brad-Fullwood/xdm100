@@ -170,10 +170,10 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
         (true, false) => (110., 96.),
         // With one bank alone the pads and the picture take the height that the others would.
         (false, true) => {
-            let beneath = if more > 0 { 34. + more as f32 * (SMALL_PAD + 56.) } else { 0. };
+            let beneath = if more > 0 && !big { 34. + more as f32 * (SMALL_PAD + 56.) } else { 0. };
             let room = height - AROUND_TALL - beneath - if big { 0. } else { 360. };
-            let high = (room * 0.3).clamp(120., 320.);
-            ((room - 2. * high).clamp(100., 480.), high)
+            let high = (room * 0.3).clamp(120., 350.);
+            ((room - 2. * high).clamp(100., 560.), high)
         }
         // A sound is easy to cut in a picture of this height, matching the controls beside it. The pads get the rest, in two rows.
         (false, false) => {
@@ -182,7 +182,9 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
             (picture, ((room - picture) / 2.0).clamp(if low { 72. } else { 76. }, HIGHEST))
         }
     };
-    let beneath = if more > 0 { Some(others(app, cx).flex_none()) } else { None };
+    let mut beneath = if more > 0 { Some(others(app, if big { 4 } else { 8 }, cx).flex_none()) } else { None };
+    // A large window has them beside the pads, which then get the height.
+    let aside = if big { beneath.take() } else { None };
     // There is room for the ready pads on the page. A lower window has them in a menu.
     let cards = width == Width::Large || tall;
     let mut top = vec![head(app, width, low.then(|| banks(app, false, true, cx)), cards, cx)];
@@ -203,8 +205,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
                 .child(heard(app, true, cx).flex_none()).child(pads.flex_none()).child(edit.flex_none()).children(beneath);
             page::columns().child(page.when(cards, |s| s.child(ready_cards(app, Cards::Columns, cx).flex_none())).scrolls_with("pads-page", &app.pads_fit.scroll))
         }
-        Width::Large => div().size_full().flex().justify_center().child(page::columns()
-            .max_w(px(2200.))
+        Width::Large => page::columns()
             .child(
                 page()
                     .children(top.into_iter().map(|part| part.flex_none()))
@@ -214,11 +215,12 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
                     .scrolls_with("pads-page", &app.pads_fit.scroll),
             )
             .child(
-                page::column("pads-side", Some(if header::huge(window) { 500. } else if big { 460. } else { 380. }))
+                page::column("pads-side", Some(if header::huge(window) { 620. } else if big { 460. } else { 380. }))
                     .child(heard(app, false, cx).flex_none())
-                    .child(if big { page::filled(ready_cards(app, Cards::High, cx)) } else { ready_cards(app, Cards::Rows, cx).flex_none() })
+                    .child(ready_cards(app, if big { Cards::High } else { Cards::Rows }, cx).flex_none())
+                    .children(aside)
                     .scrolls("pads-side"),
-            )),
+            ),
     }
 }
 
@@ -227,7 +229,8 @@ fn used(app: &MicApp, bank: u8) -> bool {
 }
 
 /// The other banks in use, each in a row of small pads that play with a click. The number keys stay with the open bank.
-fn others(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+/// `across` stand beside each other.
+fn others(app: &MicApp, across: u16, cx: &mut Context<MicApp>) -> Div {
     panel().gap_4().children((0..BANKS).filter(|&bank| bank != app.bank && used(app, bank)).map(|bank| {
         let all = bank * PADS_PER_BANK..(bank + 1) * PADS_PER_BANK;
         let count = all.clone().filter(|id| app.pads.contains_key(id)).count();
@@ -241,7 +244,7 @@ fn others(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             .child(div().flex_1())
             .child(open);
         div().flex().flex_col().gap(px(10.)).child(head)
-            .child(div().flex().gap(px(8.)).children(all.map(|id| pad(app, id, SMALL_PAD, None, false, cx))))
+            .child(div().grid().grid_cols(across).gap(px(8.)).children(all.map(|id| div().flex().min_w_0().child(pad(app, id, SMALL_PAD, None, false, cx)))))
     }))
 }
 
@@ -251,7 +254,7 @@ enum Cards {
     Rows,
     /// Rows, two beside each other.
     Columns,
-    /// Rows of two lines that share the height of a tall window.
+    /// Rows of two lines, for a tall window.
     High,
 }
 
@@ -280,7 +283,7 @@ fn ready_cards(app: &MicApp, shape: Cards, cx: &mut Context<MicApp>) -> Div {
     let rows = match shape {
         Cards::Rows => div().flex().flex_col().gap(px(6.)).children(all_ready.map(|(i, told, one)| ready_pad(id, i, one, Some(told), cx))),
         Cards::Columns => div().grid().grid_cols(2).gap(px(8.)).children(all_ready.map(|(i, told, one)| ready_pad(id, i, one, Some(told), cx))),
-        Cards::High => page::filled(div()).flex().flex_col().gap(px(8.)).children(all_ready.map(|(i, told, one)| ready_high(id, i, one, told, cx))),
+        Cards::High => div().flex().flex_col().gap(px(6.)).children(all_ready.map(|(i, told, one)| ready_high(id, i, one, told, cx))),
     };
     all.child(note(format!("One click puts it on pad {}{}.", letter(id / PADS_PER_BANK), id % PADS_PER_BANK + 1))).child(rows)
 }
@@ -314,9 +317,7 @@ fn ready_high(id: u8, i: usize, one: (&'static str, u8, Pad), told: String, cx: 
         .gap_4()
         .px(px(16.))
         .flex_none()
-        .flex_grow_1()
-        .min_h(px(58.))
-        .max_h(px(96.))
+        .h(px(56.))
         .when(there, |s| s.opacity(0.65))
         .child(icon(glyph, 24., colour).flex_none())
         .child(
@@ -679,6 +680,8 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, cx: &mut C
         Some(_) if sample.is_some_and(|s| s.file.as_os_str().is_empty()) => "No file chosen yet".into(),
         Some(_) if broken => "Find the file".into(),
         Some(_) if status.preview => "Only you hear it".into(),
+        // A lower pad has no room for the word beside the pencil, and what it does stands in the editor.
+        Some(_) if edits && app.selected_pad == id && high < 150. && !on => "Editing below".into(),
         // The pads on the Mixer page are narrow, and there only the length matters.
         Some(p) if !edits => match span {
             Some((from, to)) if on => format!("{} left", clock((to - from) * f64::from(1.0 - status.progress).max(0.0))),

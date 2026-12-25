@@ -99,7 +99,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let words = &app.state.words;
     let empty = words.last_words.trim().is_empty() && words.dictation == Dictation::Off && words.earlier.is_empty();
     let width = Width::of(window);
-    let start = dictate(app, width, cx).flex_none();
+    let start = dictate(app, width, header::low(window), cx).flex_none();
     match width {
         Width::Small => page::stack()
             .child(start)
@@ -109,8 +109,10 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .child(vocabulary(app, false, !empty, window, cx))
             .child(shortcut(app, width, !empty, cx)),
         width => {
-            let names = vocabulary(app, !header::low(window), !empty, window, cx).flex_none();
-            let shortcut = shortcut(app, width, !empty, cx).flex_none();
+            // A few passages leave the side with the room for the cards themselves.
+            let folds = !empty && (header::low(window) || !few(app));
+            let names = vocabulary(app, !header::low(window), folds, window, cx).flex_none();
+            let shortcut = shortcut(app, width, folds, cx).flex_none();
             let session = &app.dictation;
             let now = app.state.words.last_words.len();
             if session.shown.replace(now) < now && app.state.words.dictation != Dictation::Off {
@@ -125,7 +127,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             let main = div().flex().flex_col().gap_4().flex_1().min_w_0().min_h_0()
                 .child(start)
                 .child(paper)
-                .child(before(app, window, cx).flex_1().min_h(px(if header::low(window) { 150. } else { 230. })));
+                // It ends with what it holds, and scrolls when the window has no room for all of it.
+                .child(before(app, window, cx).flex_initial().min_h(px(if header::low(window) { 150. } else { 230. })));
             page::columns().child(main).child(
                 page::column("dictate-settings", Some(side))
                     .when(!alone(app), |s| s.child(commands().flex_none()))
@@ -157,9 +160,14 @@ fn alone(app: &MicApp) -> bool {
     others(&app.state.words).next().is_none()
 }
 
-/// What the page looks for, in small letters. The words still change while it listens, so nothing is searched then.
+/// So few passages that the page has room to spare.
+fn few(app: &MicApp) -> bool {
+    others(&app.state.words).count() < 4
+}
+
+/// What the page looks for among the passages before this one, in small letters.
 fn query(app: &MicApp) -> String {
-    if app.state.words.dictation == Dictation::Off { app.dictation.query.trim().to_lowercase() } else { String::new() }
+    app.dictation.query.trim().to_lowercase()
 }
 
 /// Under the paper: the passages before it, or how to shape a text while there are none.
@@ -168,7 +176,7 @@ fn before(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let small = Width::of(window) == Width::Small;
     let list = div().id("words").flex().flex_col();
     let panel = panel().debug_selector(|| "dictate-earlier".into());
-    let scrolls = |list: Stateful<Div>| if small { list } else { list.flex_1().min_h_0().scrolls("words") };
+    let scrolls = |list: Stateful<Div>| if small { list } else { list.flex_initial().min_h_0().scrolls("words") };
     if alone(app) {
         let roomy = !small && !header::low(window);
         let list = list.gap_4()
@@ -177,12 +185,11 @@ fn before(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         return panel.child(title("Say it while you dictate", 22.)).child(scrolls(list));
     }
     let query = query(app);
-    let on = words.dictation != Dictation::Off;
     let count = others(words).count();
     let head = div().flex().flex_none().flex_wrap().items_center().gap_3()
         .child(title("Earlier", 22.))
         .child(note(if count == 1 { "1 passage".to_owned() } else { format!("{count} passages") }))
-        .when(!on, |s| s.child(app.text_field("find-passage", InputField::Passages, "Find a passage", px(250.), window, cx)))
+        .child(app.text_field("find-passage", InputField::Passages, "Find a passage", px(250.), window, cx))
         .when(!query.is_empty(), |s| {
             s.child(button("all-passages", Some("x"), "Show all", Look::Quiet, cx, |app, _, cx| {
                 app.dictation.query.clear();
@@ -310,7 +317,7 @@ fn types(app: &MicApp) -> bool {
 }
 
 /// Start and stop, what it hears, and where the words go.
-fn dictate(app: &MicApp, width: Width, cx: &mut Context<MicApp>) -> Div {
+fn dictate(app: &MicApp, width: Width, low: bool, cx: &mut Context<MicApp>) -> Div {
     let small = width == Width::Small;
     let words = &app.state.words;
     let on = matches!(words.dictation, Dictation::Starting | Dictation::Listening);
@@ -437,7 +444,8 @@ fn dictate(app: &MicApp, width: Width, cx: &mut Context<MicApp>) -> Div {
             .gap_3()
             .child(top.child(state.flex_1().min_w(px(240.))).child(goes))
             .children(audience(app, on, cx))
-            .child(live(app, on, if small { 56. } else { 84. }).flex_grow_1())
+            // In a low window the words need the height, and the strip over the page shows the level.
+            .when(small || !low, |s| s.child(live(app, on, if small { 56. } else { 84. }).flex_grow_1()))
     };
     panel()
         .gap_4()
@@ -570,8 +578,10 @@ fn sheet(app: &MicApp, empty: bool, window: &Window, cx: &mut Context<MicApp>) -
         Width::Large if page::tall(window) => 32.,
         Width::Middle if page::tall(window) => 28.,
         Width::Small => 21.,
+        _ if few(app) && !header::low(window) => 30.,
         _ => 24.,
     };
+    let size = if few(app) && page::tall(window) && width != Width::Small { size * 1.2 } else { size };
     let place = if width == Width::Large { Place::Beside } else { Place::Above };
     let said = newest(words).map(|(i, said)| passage(app, i, &said, size, place, window, cx));
     sheet.child(head).child(tools).children(said)

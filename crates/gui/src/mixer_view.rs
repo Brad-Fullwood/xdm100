@@ -261,10 +261,10 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     };
     // Where the histories of the mixes stand under the faders, those of the channels would push the faders together.
     let histories = tall && !beside && width == Width::Large;
-    let lane = if histories { 0. } else if tall { 96. } else if high >= 1100. && !small { 52. } else { 0. };
+    let lane = if histories || beside { 0. } else if tall { 96. } else if high >= 1100. && !small { 52. } else { 0. };
     // All eight in a row where each is still as wide as it is high.
     let row = if wide >= 1800. { 8 } else { 4 };
-    let pad = 120.;
+    let pad = if beside { 170. } else { 120. };
     let around = AROUND - if beside { UNDER } else { 0. } + lane + if tall { 90.0 + pad * (8 / row) as f32 } else { 0.0 };
     let shown = (app.state.apps.len(), app.state.listeners.len(), (app.mixer.channels.len(), away), not_on_call_mix(app).is_some());
     let less = app.mixer_fit.less((app.active_mix, shown), window);
@@ -273,9 +273,10 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     let links = !low && !small && (app.active_mix != Mix::Stream || app.mixer.channels.iter().any(|c| c.send(Mix::Stream) == Send::Off));
     let fader = if links || low || small { fader } else { fader + LINK_LINE };
     let fit = Fit { fader, form, scale: small || each >= SCALED, master, lane, small, low, beside, links };
-    let programs = programs(app, small || beside, cx);
+    let programs = programs(app, small || beside || histories, cx);
     if beside {
-        let side = div().flex().flex_col().flex_1().min_w_0().gap(px(10.)).child(programs.flex_none()).child(every_mix(app).flex_none());
+        // The histories take the height that the programs leave beside the faders.
+        let side = div().flex().flex_col().flex_1().min_w_0().gap(px(10.)).child(programs.flex_none()).child(every_mix(app, true).flex_none().flex_grow_1());
         return div().size_full().child(
             page::column("mixer-page", None)
                 .size_full()
@@ -292,7 +293,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
         let page = page::stack().child(head(app, true, cx));
         return if high >= 900. { page.child(programs).child(console) } else { page.child(console).child(programs) };
     }
-    let programs = if histories { div().flex().gap(px(16.)).child(programs.flex_1().min_w_0()).child(every_mix(app).flex_none().w(px(620.))) } else { programs };
+    let programs = if histories { div().flex().gap(px(16.)).child(programs.flex_1().min_w_0()).child(every_mix(app, true).flex_1().min_w_0()) } else { programs };
     div().flex().flex_col().gap(px(16.)).size_full().child(
         page::column("mixer-page", None)
             .flex_1()
@@ -385,7 +386,8 @@ fn folded(app: &MicApp, index: usize, cx: &mut Context<MicApp>) -> AnyElement {
 }
 
 /// The last minute of each place the sound goes, under each other: who got the music, and who did not.
-fn every_mix(app: &MicApp) -> Div {
+/// `grows` has them share the height they are given.
+fn every_mix(app: &MicApp, grows: bool) -> Div {
     let lanes = shown_mixes(&app.mixer).into_iter().filter(|mix| app.mixer.output(*mix).enabled).map(|mix| {
         let (glyph, colour, _) = mix_look(mix);
         let dim = if app.mixer.output(mix).muted { 0.35 } else { 1. };
@@ -405,7 +407,8 @@ fn every_mix(app: &MicApp) -> Div {
             .bg(theme::well())
             .overflow_hidden()
             .child(wave(levels, colour.opacity(dim)).absolute().inset(px(3.)));
-        div().flex().flex_none().h(px(40.)).items_center().gap_3().child(name).child(strip)
+        let row = div().flex().flex_none().items_center().gap_3().child(name).child(strip);
+        if grows { row.min_h(px(34.)).max_h(px(150.)).flex_grow_1() } else { row.h(px(40.)) }
     });
     let head = div().flex().items_baseline().gap_3().child(title("What each place got", 22.)).child(note("Last minute"));
     panel().child(head).children(lanes)
@@ -909,7 +912,7 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
         .child(numbers)
         .child(keys.w_full())
         .children(link_row)
-        .child(div().text_size(px(13.)).line_height(px(15.)).text_color(theme::dim()).child("Goes to"))
+        .child(div().text_size(px(13.)).line_height(px(15.)).text_color(theme::dim()).child(if echoes(&channel.source, Mix::Chat) { "A call would echo" } else { "Goes to" }))
         .child(goes_to(app, index, fit, cx).when(idle, |s| s.opacity(0.6)))
         .when(fit.lane > 0., |s| s.child(lane(app, index, fit.lane)));
     div()

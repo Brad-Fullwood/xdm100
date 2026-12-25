@@ -31,7 +31,9 @@ fn everything_said_is_cleared_and_the_commands_are_copied(cx: &mut TestAppContex
         (w.last_at, w.last_words) = (50, "One wrod here.".into());
         w.earlier = vec![Passage { at: 20, text: "Earlier.".into() }];
     });
-    assert!(!on_screen(cx, "copy-command") && !on_screen(cx, "term"), "folded once something was dictated");
+    assert!(on_screen(cx, "copy-command") && on_screen(cx, "term"), "a page with room to spare keeps them open");
+    words_state(&app, cx, |w| w.earlier = (20..24).map(|at| Passage { at, text: "Earlier.".into() }).collect());
+    assert!(!on_screen(cx, "copy-command") && !on_screen(cx, "term"), "folded once much was dictated");
     click(cx, "shortcut");
     click(cx, "copy-command");
     assert_eq!(copied(cx), "xdm100d dictate toggle");

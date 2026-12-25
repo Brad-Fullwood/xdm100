@@ -156,10 +156,12 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             if !small && tall {
                 // The voice, with the marked moments beside it while notes are taken, and what the last calls left to do.
                 let heard = call.other_mic.is_none() && app.state.mic.is_some();
-                if heard || call.notes {
+                let marks = call.notes && !call.mark_secs.is_empty();
+                if heard || marks {
                     main = main.child(div().flex().flex_none().h(px(400.)).gap(px(16.))
                         .when(heard, |s| s.child(editors::voice(app).flex_1().min_w_0()))
-                        .when(call.notes, |s| s.child(marked(app, call).map(|m| if heard { m.w(px(400.)).flex_none() } else { m.flex_1() }))));
+                        // Before the first mark the button in the band says it all.
+                        .when(marks, |s| s.child(marked(app, call).map(|m| if heard { m.w(px(400.)).flex_none() } else { m.flex_1() }))));
                 }
                 let left = followup_view::recent(app, cx);
                 let trends = app.past_calls.len() > 1 && followup_view::short(app, width == Width::Large);
@@ -459,8 +461,8 @@ fn marked(app: &MicApp, call: &Call) -> Div {
     let count = call.mark_secs.len();
     panel()
         .debug_selector(|| "call-marked".into())
-        .child(title(if count == 0 { "Marked moments".to_owned() } else { format!("Marked moments ({count})") }, 21.).flex_none())
-        .child(note(if count == 0 { "Press M or Mark this moment when something matters." } else { after_call(app) }).text_size(px(13.5)).line_height(px(18.)).flex_none())
+        .child(title(format!("Marked moments ({count})"), 21.).flex_none())
+        .child(note(after_call(app)).text_size(px(13.5)).line_height(px(18.)).flex_none())
         .child(div().id("call-marked-list").flex().flex_col().flex_1().min_h_0().gap_2().overflow_y_scroll().children(flag_rows(call)))
 }
 

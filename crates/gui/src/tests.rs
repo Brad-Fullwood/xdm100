@@ -763,10 +763,14 @@ fn a_take_in_private_waits_until_no_program_hears_it(cx: &mut TestAppContext) {
         assert!(on_screen(cx, "private"));
     }
     requests(&sent);
-    click(cx, "aside-end");
+    click(cx, "mute");
     assert_eq!(requests(&sent), [Request::Aside(false)]);
     reach(cx, false, None);
     assert!(!on_screen(cx, "private"));
+    reach(cx, false, Some(Aside::On));
+    requests(&sent);
+    click(cx, "private");
+    assert_eq!(requests(&sent), [Request::Aside(false)], "the state in the header is the way back");
 }
 
 #[gpui::test]
@@ -1426,7 +1430,13 @@ fn the_strip_of_the_call_has_three_states(cx: &mut TestAppContext) {
     click(cx, "call-mute");
     assert_eq!(requests(&sent), [Request::Mute(true)]);
     tell(&app, cx, Event::Call(Some(Call { notes: true, ..call })));
-    assert!(on_screen(cx, "call-recording-band") && on_screen(cx, "call-marked"));
+    assert!(on_screen(cx, "call-recording-band") && !on_screen(cx, "call-marked"), "an empty list says nothing");
+    app.update(cx, |app, cx| {
+        app.call.as_mut().unwrap().mark_secs = vec![12.0];
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(on_screen(cx, "call-marked"));
 }
 
 #[gpui::test]
@@ -2062,7 +2072,7 @@ fn dictation_toolbar_stays_put_while_listening_and_shows_elapsed_time(cx: &mut T
     });
     let before = centre(cx, "copy-passages").x;
     words_state(&app, cx, |w| w.dictation = Dictation::Listening);
-    assert!(!on_screen(cx, "find-passage") && !on_screen(cx, "clear-words"), "nobody looks for old words while talking");
+    assert!(!on_screen(cx, "clear-words"), "the words still change");
     assert!(on_screen(cx, "dictate-elapsed-0:15") || on_screen(cx, "dictate-elapsed-0:16"));
     assert!((centre(cx, "copy-passages").x - before).abs() < px(2.));
 }
@@ -2095,13 +2105,15 @@ fn settings_log_filters_to_problems_only(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.run_until_parked();
-    assert!(on_screen(cx, "log-line-1") && !on_screen(cx, "log-line-0"), "problems alone first");
+    assert!(on_screen(cx, "log-line-1") && on_screen(cx, "log-all-0") && !on_screen(cx, "log-all-1"), "one list, and each line once");
+    click(cx, "log-everything");
+    assert!(on_screen(cx, "log-line-1") && !on_screen(cx, "log-all-0"), "only the problems are left");
     click(cx, "log-line-1");
-    assert!(on_screen(cx, "log-cause"), "what is behind it stands in the row");
+    assert!(on_screen(cx, "log-cause"), "what is behind it opens under it");
+    cx.simulate_resize(size(px(2196.), px(1648.)));
+    cx.run_until_parked();
     click(cx, "log-everything");
-    assert!(on_screen(cx, "log-line-1") && on_screen(cx, "log-all-0") && on_screen(cx, "log-all-1"));
-    click(cx, "log-everything");
-    assert!(!on_screen(cx, "log-all-0"));
+    assert!(on_screen(cx, "log-cause") && on_screen(cx, "log-all-0"), "a large window has the room for it in the row");
     // A small window has it behind a button, with the same filter.
     cx.simulate_resize(size(px(1280.), px(800.)));
     cx.run_until_parked();
