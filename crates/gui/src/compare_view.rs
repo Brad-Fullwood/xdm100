@@ -649,8 +649,16 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
         .when(!small && !hidden, |s| s.child(div().flex_none().text_size(px(14.)).line_height(px(18.)).truncate().opacity(0.88).child(what)))
         .when(there, |s| {
             let tone = (crate::editors::wide(window) && !hidden).then(|| {
-                let eq = &whole.studio.eq;
-                let bands = if whole.studio.on && eq.on { eq.bands } else { xdm100_core::studio::Eq::default().bands };
+                // A service from before this was measured sends none, and then it is what the equaliser is set to.
+                let measured = heard.map(|h| h.tone.as_slice()).filter(|t| t.len() > 1);
+                let curve = match measured {
+                    Some(tone) => crate::studio_view::tone_curve(tone),
+                    None => {
+                        let eq = &whole.studio.eq;
+                        let bands = if whole.studio.on && eq.on { eq.bands } else { xdm100_core::studio::Eq::default().bands };
+                        crate::studio_view::small_curve(None, bands)
+                    }
+                };
                 div()
                     .id("tone")
                     .flex_none()
@@ -658,8 +666,12 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
                     .rounded_sm()
                     .bg(theme::well())
                     .p(px(5.))
-                    .tooltip(tip("What its equaliser does to the tone, from low notes on the left to high ones on the right."))
-                    .child(crate::studio_view::small_curve(None, bands).size_full())
+                    .tooltip(tip(if measured.is_some() {
+                        "What all its steps did to the tone of these words, from low notes on the left to high ones on the right."
+                    } else {
+                        "What its equaliser does to the tone, from low notes on the left to high ones on the right."
+                    }))
+                    .child(curve.size_full())
             });
             s.child(div().flex().flex_1().min_h(px(30.)).gap(px(6.)).child(picture.min_w_0()).children(tone)).child(foot)
         })

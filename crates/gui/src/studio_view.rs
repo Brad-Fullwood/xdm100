@@ -279,7 +279,7 @@ fn screen(app: &MicApp, on: bool, small: bool, tight: bool, cx: &mut Context<Mic
             .absolute()
             .inset_0(),
         );
-    plot = plot.children(crate::editors::rumble(app));
+    plot = plot.children(crate::editors::rumble(app, tight));
     for (i, band) in bands.iter().enumerate() {
         plot = plot.child(handle(i, band, i == selected, on, tight, reach, cx));
     }
@@ -492,6 +492,19 @@ pub fn small_curve(old: Option<[Band; 5]>, new: [Band; 5]) -> Div {
         canvas(|_, _, _| (), move |area, (), window, _| {
             paint_line(area, &old, 1.6, theme::text().opacity(0.45), window);
             paint_line(area, &new, 2.4, theme::live(), window);
+        })
+        .size_full(),
+    )
+}
+
+/// What a whole sound does to every pitch of a take, in dB, as [`xdm100_core::compare::Heard::tone`] has it.
+pub fn tone_curve(tone: &[f32]) -> Div {
+    let heights: Vec<f32> = tone.iter().map(|db| height(f64::from(*db), EQ_GAIN.max).clamp(0.02, 0.98)).collect();
+    let level = vec![0.5; 2];
+    div().child(
+        canvas(|_, _, _| (), move |area, (), window, _| {
+            paint_line(area, &level, 1.6, theme::text().opacity(0.45), window);
+            paint_line(area, &heights, 2.4, theme::live(), window);
         })
         .size_full(),
     )

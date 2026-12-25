@@ -185,13 +185,13 @@ fn where_to_speak(zoned: bool, alone: bool, window: &Window) -> Div {
     };
     let picture = div()
         .relative()
-        .h(px(if short { 100. } else { 150. }))
+        .h(px(if short { 100. } else if zoned || !crate::editors::wide(window) { 150. } else { 250. }))
         .rounded_md()
         .bg(theme::well())
         .overflow_hidden()
         // The front of the mic is a third down its picture, where the arcs begin.
         .child(hero::portrait(mic, Some(theme::live()), window).absolute().right(px(10.)).top(gpui::relative(0.5)).mt(px(-0.31 * mic * hero::TALL)))
-        .child(div().absolute().top_0().bottom_0().left(px(12.)).right(px(mic + 6.)).child(picture.absolute().size_full()).child(mark(5., "5 cm").mt(px(if short { -40. } else { -52. })).mr(px(-30.))).child(mark(15., "15 cm")).child(mark(30., "30 cm")));
+        .child(div().absolute().top_0().bottom_0().left(px(12.)).right(px(mic + 6.)).child(picture.absolute().size_full()).child(mark(5., "5 cm").mt(px(if short { -40. } else { -52. })).mr(px(-30.))).child(mark(15., "15 cm").child(div().text_color(theme::live()).child("Best"))).child(mark(30., "30 cm")));
     panel()
         // The plate around it writes in black.
         .text_color(theme::text())

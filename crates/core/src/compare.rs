@@ -9,6 +9,8 @@ pub const LONGEST: f32 = 30.0;
 pub const SHORTEST: f32 = 1.5;
 /// Slices of a take in its picture.
 pub const SLICES: usize = 240;
+/// Pitches in [`Heard::tone`].
+pub const TONES: usize = 32;
 /// The level at the bottom of the picture, in dB. The top is 0 dB.
 pub const BOTTOM: f32 = -72.0;
 
@@ -57,6 +59,10 @@ pub struct Heard {
     pub cuts: Vec<[f32; 2]>,
     /// The loudest point of each slice, from 0 at [`BOTTOM`] to 255 at 0 dB.
     pub shape: Vec<u8>,
+    /// What the sound did to the tone of the words, in dB at pitches from the lowest to the highest of the equaliser.
+    /// How much louder it made all of them is taken out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tone: Vec<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

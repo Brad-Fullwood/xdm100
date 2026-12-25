@@ -325,6 +325,8 @@ fn the_old_sound_is_still_there_after_the_set_up(cx: &mut TestAppContext) {
     app.update(cx, |app, cx| app.edit_studio(cx, |s| *s = fitted.clone()));
     show(cx, Tune::Done(TuneReport { findings: vec![], can_undo: true }));
     requests(&sent);
+    // The steps over it say whose they are, because the old sound still goes out.
+    assert!(on_screen(cx, "which-steps"));
     click(cx, "tune-compare-0");
     app.read_with(cx, |app, _| assert!(app.kept.is_some(), "the new sound waits"));
     assert_eq!(last_try(&sent).unwrap().studio.unwrap().on, old.on);

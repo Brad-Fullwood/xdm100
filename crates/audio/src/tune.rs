@@ -194,6 +194,10 @@ impl Spectra {
         Self { frames }
     }
 
+    pub fn loudest(&self, loud: impl Fn(&[f32]) -> f32) -> f32 {
+        self.frames.iter().map(|f| loud(f)).fold(0.0, f32::max)
+    }
+
     pub fn mean(&self, keep: impl Fn(&[f32]) -> bool) -> Vec<f32> {
         let mut sum = vec![0.0; FFT / 2 + 1];
         let mut count = 0usize;
@@ -210,7 +214,7 @@ fn bin(freq: f32) -> usize {
     (freq * FFT as f32 / SAMPLE_RATE).round() as usize
 }
 
-fn power(spectrum: &[f32], from: f32, to: f32) -> f32 {
+pub(crate) fn power(spectrum: &[f32], from: f32, to: f32) -> f32 {
     spectrum[bin(from)..=bin(to).min(FFT / 2)].iter().sum()
 }
 

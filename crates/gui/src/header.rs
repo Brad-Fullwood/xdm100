@@ -639,7 +639,7 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(title(head, 18.).text_color(ink))
+                            .child(title(head, 18.).text_color(ink).when(!small && share <= 0.0, |s| s.line_height(px(19.))))
                             .when(notes, |s| s.child(lamp(true, theme::red(), 9.))),
                     )
                     .child(
@@ -654,6 +654,7 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
                         div()
                             .flex()
                             .gap(px(2.))
+                            .mt(px(3.))
                             .h(px(3.))
                             .child(div().h_full().w(relative(yours as f32)).bg(crate::calls_view::you()))
                             .child(div().h_full().flex_1().bg(crate::calls_view::them()))

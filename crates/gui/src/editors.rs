@@ -115,7 +115,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
 /// A needle meter and what it shows. Without words in a tight window, where the tile over it says the same.
 struct Meter {
     face: Div,
-    words: &'static str,
+    words: SharedString,
 }
 
 /// Whether the settings to start from fit beside six dials.
@@ -125,7 +125,7 @@ pub fn wide(window: &Window) -> bool {
 
 impl Meter {
     fn fit(self, window: &Window) -> Self {
-        if header::tight(window) { Self { words: "", ..self } } else { self }
+        if header::tight(window) { Self { words: "".into(), ..self } } else { self }
     }
 }
 
@@ -192,12 +192,26 @@ fn sheet(app: &MicApp, step: Step, words: &'static str, meter: Option<Meter>, st
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .when(!m.words.is_empty(), |s| s.child(div().text_right().child(title(step.now(app).0, 20.)).child(about(if app.muted() || app.state.mic.is_none() { "Nothing to do now" } else { m.words }))))
+                    .when(!m.words.is_empty(), |s| {
+                        // The switch beside it says that it is off.
+                        let does = on.then(|| title(step.now(app).0, 20.));
+                        let words = if on && (app.muted() || app.state.mic.is_none()) { "Nothing to do now".into() } else { m.words };
+                        s.child(div().text_right().children(does).child(about(words)))
+                    })
                     .child(m.face)
             }))
             .children(starts)
             .child(switch),
     )
+}
+
+/// What a step that is off would do.
+fn idle(app: &MicApp, step: Step) -> String {
+    let sound = app.sound();
+    match step {
+        Step::Gate => format!("Would close under {:.0} dB", sound.get(GateThreshold)),
+        _ => format!("Would turn down above {:.0} dB", sound.get(CompressorThreshold)),
+    }
 }
 
 fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -> Div {
@@ -215,7 +229,7 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
         Step::Gate => app.needles.gate,
         _ => app.needles.compressor,
     };
-    let meter = (levels && in_mic).then(|| Meter { face: needle(on.then_some(taken)), words: if on { "Turned down, now" } else { "Off, so nothing" } }.fit(window));
+    let meter = (levels && in_mic).then(|| Meter { face: needle(on.then_some(taken)), words: if on { "Turned down, now".into() } else { idle(app, step).into() } }.fit(window));
     let picture = if levels {
         div()
             .flex()
@@ -477,7 +491,7 @@ pub fn choose(choices: Vec<Choice>, shape: Starts, cx: &mut Context<MicApp>) -> 
             .flex_col()
             .gap(px(6.))
             .child(div().flex().items_center().gap_3().child(title("Start from", 18.)).children(own))
-            .child(div().flex().gap_2().children(choices.into_iter().map(|c| choice_card(c, false, cx).max_w(px(370.)))));
+            .child(div().flex().gap_2().children(choices.into_iter().map(|c| choice_card(c, false, cx).max_w(px(520.)))));
     }
     let dark = matches!(shape, Starts::Dark | Starts::Bare);
     let row = div().flex().flex_none().gap_2().children(choices.into_iter().map(|Choice { id, name, words, chosen, pick }| {
@@ -560,17 +574,17 @@ fn one_dial(app: &MicApp, step: Step, module: Module, window: &Window, cx: &mut 
     let (words, meter, parts): (_, _, [(&str, &str, f64); 3]) = match module {
         Module::Clean => (
             "Takes out fans, keyboards and traffic, also while you talk.",
-            Meter { face: needle(on.then_some(app.needles.clean)), words: "Taken out, now" },
+            Meter { face: needle(on.then_some(app.needles.clean)), words: "Taken out, now".into() },
             [("A little", "For a quiet room.", 35.0), ("Normal", "For an office or a fan.", 60.0), ("All of it", "For a very noisy place. Your voice can get thinner.", 100.0)],
         ),
         Module::Deess => (
             "Softens sharp S and T sounds. A white dot marks each one it catches.",
-            Meter { face: needle(on.then_some(app.needles.deess)), words: "Softened, now" },
+            Meter { face: needle(on.then_some(app.needles.deess)), words: "Softened, now".into() },
             [("A little", "Only the sharpest.", 35.0), ("Normal", "For most voices.", 60.0), ("Strong", "For a very sharp S.", 90.0)],
         ),
         Module::Steady => (
             "Keeps you at one loudness when you lean back or turn away.",
-            Meter { face: swing(on.then_some(app.needles.steady)), words: "Up or down, now" },
+            Meter { face: swing(on.then_some(app.needles.steady)), words: "Up or down, now".into() },
             [("A little", "Keeps most of your own ups and downs.", 40.0), ("Normal", "Even, still lively.", 70.0), ("Strong", "The same loudness all the time.", 100.0)],
         ),
     };
@@ -835,7 +849,8 @@ fn rule_plot(app: &MicApp, step: Step) -> Stateful<Div> {
 struct Tone;
 
 /// The low part that "Cut rumble" takes out, for a picture with pitches along it.
-pub fn rumble(app: &MicApp) -> Option<Div> {
+/// `short` leaves the words out, where the first point stands on them.
+pub fn rumble(app: &MicApp, short: bool) -> Option<Div> {
     let freq = match app.sound().high_pass {
         HighPass::Off => return None,
         HighPass::Low => 75.0,
@@ -851,7 +866,7 @@ pub fn rumble(app: &MicApp) -> Option<Div> {
             .bg(theme::well().opacity(0.62))
             .border_r_1()
             .border_color(theme::text().opacity(0.55))
-            .child(mark(format!("Rumble cut, under {freq:.0} Hz")).left(px(6.)).top(px(6.)).w(px(76.))),
+            .child(mark(if short { "Cut".into() } else { format!("Rumble cut, under {freq:.0} Hz") }).left(px(6.)).top(px(6.)).w(px(76.))),
     )
 }
 
@@ -902,7 +917,7 @@ fn tone_plot(app: &MicApp, step: Step, small: bool, cx: &mut Context<MicApp>) ->
             .inset_0(),
         )
         // Under the weight that is added here.
-        .children((!high).then(|| rumble(app)).flatten())
+        .children((!high).then(|| rumble(app, small)).flatten())
         .child(
             div()
                 .id("tone-point")

@@ -111,7 +111,8 @@ pub fn input(app: &MicApp, xdm: bool, small: bool, low: bool, tall: bool, cx: &m
         .gap_2()
         .child(title("The mic", 23.))
         .when(xdm, |s| s.child(able));
-    let heard = div().relative().flex_1().min_h(px(0.)).rounded_sm().overflow_hidden().bg(theme::well()).child(level_story(app));
+    // Higher than this a voice looks like spikes, and its numbers take the rest.
+    let heard = div().relative().flex_1().min_h(px(0.)).when(tall, |s| s.flex_basis(px(560.)).max_h(px(560.))).rounded_sm().overflow_hidden().bg(theme::well()).child(level_story(app));
     plate
         .child(head)
         .child(
@@ -137,9 +138,9 @@ fn levels(app: &MicApp) -> Div {
         ("Most of your words", past.words(|r| r.input)),
         ("The room between them", past.under(0.1, |r| r.input)),
     ];
-    div().flex().flex_col().flex_none().gap(px(2.)).children(rows.map(|(name, db)| {
+    div().flex().flex_col().flex_grow_1().flex_shrink_0().children(rows.map(|(name, db)| {
         let db = db.filter(|db| heard && *db > -90.0).map_or("...".to_owned(), |db| format!("{db:.0} dB"));
-        div().flex().items_center().justify_between().gap_2().child(about(name)).child(title(db, 19.))
+        div().flex().flex_1().max_h(px(76.)).items_center().justify_between().gap_2().border_t_1().border_color(theme::ink().opacity(0.18)).child(about(name).text_size(px(15.))).child(title(db, 26.))
     }))
 }
 
@@ -561,7 +562,7 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
         if of_pad { "pad-pedal" } else { "pedal" },
         pedal.label().to_lowercase()
     );
-    let mut dials = div().flex().map(|s| if of_pad { s.flex_wrap().items_end() } else { s.flex_1().items_center().justify_around() });
+    let mut dials = div().flex().map(|s| if of_pad { s.flex_wrap().items_end() } else if matches!(shape, Shape::Box(size) if size >= 72.) { s.flex_1().items_center().gap(px(10.)) } else { s.flex_1().items_center().justify_around() });
     for &param in pedal.params() {
         let control = if of_pad { Control::PadVoice(param) } else { Control::Voice(param) };
         // The five of the echo stand as close as their names allow.
@@ -654,7 +655,7 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
                     // One or two dials under the picture would leave the rest of their row empty.
                     s.child(div().flex().flex_1().min_h_0().gap(px(if slim { 10. } else { 22. })).child(seen.min_w_0()).children(dials.map(|d| if slim { d.gap(px(6.)) } else { d })))
                 } else {
-                    s.child(seen).children(dials.map(|d| if slim { d.justify_between().gap_0() } else { d.justify_start().gap(px(30.)).pt(px(8.)) }))
+                    s.child(seen).children(dials.map(|d| if slim && pedal.params().len() > 3 { d.justify_between().gap_0() } else if slim { d.justify_start() } else { d.justify_start().gap(px(30.)).pt(px(8.)) }))
                 }
             });
     }

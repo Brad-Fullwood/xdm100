@@ -8,11 +8,13 @@ use crate::{
     dsp::{ChannelDsp, SAMPLE_RATE, db_to_lin, lin_to_db},
     study,
     taste::{FADE, GAP, Speaker},
+    tune::{self, Spectra},
 };
 use nnnoiseless::DenoiseState;
 use std::sync::Arc;
 use xdm100_core::{
-    compare::{BOTTOM, Contender, Heard, LONGEST, SHORTEST, SLICES},
+    compare::{BOTTOM, Contender, Heard, LONGEST, SHORTEST, SLICES, TONES},
+    studio::EQ_FREQ,
     study::Through,
 };
 
@@ -97,6 +99,28 @@ fn voiced(take: &[f32]) -> Vec<bool> {
     (0..sure.len()).map(|i| sure[i.saturating_sub(2)..(i + 3).min(sure.len())].contains(&true)).collect()
 }
 
+/// What the way from `take` to `sound` did to each pitch of the words, in dB, without what it did to all of them.
+fn timbre(take: &[f32], sound: &[f32]) -> Vec<f32> {
+    // The words alone: between them a noise remover takes out everything, and that is not its tone.
+    let words = |sound: &[f32]| {
+        let spectra = Spectra::of(sound);
+        let loud = |bins: &[f32]| bins.iter().sum::<f32>();
+        let top = spectra.loudest(loud);
+        spectra.mean(|bins| loud(bins) > top / 1000.0)
+    };
+    let (before, after) = (words(take), words(sound));
+    let change: Vec<f32> = (0..TONES)
+        .map(|i| {
+            // Each as wide as the step to the next one, so that single notes of the voice do not stand out.
+            let at = |i: f64| EQ_FREQ.value_at((i / (TONES - 1) as f64).clamp(0.0, 1.0)) as f32;
+            let (from, to) = (at(i as f64 - 1.0), at(i as f64 + 1.0));
+            tune::db(tune::power(&after, from, to)) - tune::db(tune::power(&before, from, to))
+        })
+        .collect();
+    let all = tune::db(after.iter().sum()) - tune::db(before.iter().sum());
+    change.into_iter().map(|db| ((db - all).clamp(-24.0, 24.0) * 10.0).round() / 10.0).collect()
+}
+
 /// What `sound` is like, and what it lost of the words in `take`.
 pub fn look(take: &[f32], sound: &[f32]) -> Heard {
     let (before, after) = (levels(take), levels(sound));
@@ -131,6 +155,7 @@ pub fn look(take: &[f32], sound: &[f32]) -> Heard {
         lost: lost.len() as f32 / said.len().max(1) as f32,
         cuts,
         shape: sound.chunks(slice).map(|part| ((1.0 - peak(part) / BOTTOM).clamp(0.0, 1.0) * 255.0) as u8).collect(),
+        tone: timbre(take, sound),
     }
 }
 
@@ -337,6 +362,27 @@ mod tests {
     fn words(loud: f32) -> Vec<f32> {
         let notes: Vec<_> = (1..12).map(|n| tone(130.0 * n as f32, 0.3, loud / n as f32)).collect();
         (0..notes[0].len()).map(|i| notes.iter().map(|note| note[i]).sum()).collect()
+    }
+
+    #[test]
+    fn the_tone_of_a_sound_shows_what_all_of_its_steps_did() {
+        let word = words(0.15);
+        let take: Vec<f32> = (0..6).flat_map(|_| [vec![0.0; word.len() / 2], word.clone()].concat()).collect();
+        let plain = Contender { sound: Sound::default().complete(), ..Contender::default() };
+        let flat = through(&take, &plain).heard.tone;
+        assert_eq!(flat.len(), TONES);
+        assert!(flat.iter().all(|db| db.abs() < 0.6), "{flat:?}");
+        // Louder alone is no change of tone.
+        let louder: Vec<f32> = take.iter().map(|s| s * 0.5).collect();
+        assert!(timbre(&take, &louder).iter().all(|db| db.abs() < 0.2));
+        // The weight is made inside the mic, without the equaliser.
+        let mut deep = plain.clone();
+        deep.sound.toggle(Effect::BigBottom);
+        deep.sound.set(Param::BigBottomDrive, 80.0);
+        deep.sound.set(Param::BigBottomTune, 200.0);
+        let deep = through(&take, &deep).heard.tone;
+        let at = |hz: f64| (EQ_FREQ.position(hz) * (TONES - 1) as f64).round() as usize;
+        assert!(deep[at(130.0)] - deep[at(1000.0)] > 1.0, "{deep:?}");
     }
 
     #[test]
