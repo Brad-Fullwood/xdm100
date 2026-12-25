@@ -321,7 +321,18 @@ impl Heard {
     }
 
     fn requests(&self) -> bool {
-        self.count > TAG_WORDS && (self.one_of(0, ORDERS) || REQUESTS.iter().any(|request| self.has(0, request)))
+        self.count > TAG_WORDS && (self.one_of(0, ORDERS) && !self.opens_with_a_name() || REQUESTS.iter().any(|request| self.has(0, request)))
+    }
+
+    /// Many orders are names of things too: "Order number is 12345", "Call quality was excellent". There a verb follows with
+    /// nothing before it that belongs to an order, such as "the", "me" or "what".
+    fn opens_with_a_name(&self) -> bool {
+        const IS: &[&str] = &["is", "was", "are", "were", "has", "had", "will", "would", "looks", "went", "seems", "works"];
+        const LINKS: &[&str] = &[
+            "the", "a", "an", "this", "that", "these", "those", "me", "us", "him", "her", "them", "it", "my", "your", "our",
+            "his", "their", "what", "who", "which", "where", "when", "how", "if", "whether", "whatever", "to", "for", "with", "and",
+        ];
+        self.words.iter().skip(1).take(3).take_while(|w| !LINKS.contains(&w.as_str())).any(|w| IS.contains(&w.as_str()))
     }
 
     fn asks(&self) -> bool {
@@ -419,10 +430,12 @@ mod tests {
         for text in [
             "Fine. Send me the picture when it is done.", "Put it on the same order number.", "Please check the label.",
             "Let me know when it is there.", "So make sure the door is shut.", "Don't forget the keys.",
+            "Check the label is right.", "Send Priya what is left.",
         ] {
             assert!(asks(text), "{text}");
         }
-        for text in ["Send it.", "Sort of a green one.", "Checks are done.", "Look, it is late.", "They send a van."] {
+        for text in ["Send it.", "Sort of a green one.", "Checks are done.", "Look, it is late.", "They send a van.", "Order number is 12345.",
+            "Call quality was excellent.", "Change is difficult."] {
             assert!(!asks(text), "{text}");
         }
         let one_track = Transcript { said: vec![said(None, 0.0, "Move the slider to the right.")], cuts: vec![] };

@@ -101,15 +101,32 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         Width::Small => page::stack()
             .child(start)
             .child(sheet(app, empty, false, window, cx).flex_none())
+            .child(shortcut(app, width, cx))
             .child(vocabulary(app, false, window, cx))
-            .when(!empty, |s| s.child(commands()))
-            .child(shortcut(app, width, cx)),
+            .when(!empty, |s| s.child(commands())),
         width => {
+            if page::tall(window) {
+                // The paper ends with its words, and the tools stand under it instead of beside a lot of nothing.
+                return div().size_full().flex().justify_center().child(
+                    div().flex().flex_col().gap_4().w_full().h_full().max_w(px(1960.))
+                        .child(start)
+                        .child(
+                            div().id("dictate-main").flex().flex_col().min_h(px(300.)).flex_shrink_1()
+                                .child(sheet(app, empty, true, window, cx).flex_none())
+                                .scrolls("dictate-main"),
+                        )
+                        .child(
+                            div().flex().flex_none().gap_4()
+                                .child(shortcut(app, width, cx).flex_1().min_w_0())
+                                .child(vocabulary(app, true, window, cx).flex_1().min_w_0()),
+                        ),
+                );
+            }
             let shown = !header::low(window);
             let names = vocabulary(app, shown, window, cx).flex_none();
             let shortcut = shortcut(app, width, cx).flex_none();
             let paper = div().id("dictate-main").flex().flex_col().flex_1().min_w_0().min_h_0().h_full()
-                .child(sheet(app, empty, true, window, cx).map(|s| if page::tall(window) { page::filled(s) } else { s.flex_none() }))
+                .child(sheet(app, empty, true, window, cx).flex_none())
                 .scrolls("dictate-main");
             // Keep Start and Stop in reach while the passage history scrolls.
             let side = if width == Width::Large { 516. } else if header::tight(window) { 390. } else { 424. };
@@ -125,7 +142,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                         page::column("dictate-settings", Some(side))
                             .child(shortcut)
                             .child(names)
-                            .when(!empty && !page::tall(window), |s| s.child(commands().flex_none()))
+                            .when(!empty, |s| s.child(commands().flex_none()))
                             .scrolls("dictate-settings"),
                     ),
             )
@@ -329,8 +346,9 @@ fn dictate(app: &MicApp, width: Width, tall: bool, cx: &mut Context<MicApp>) -> 
                 .when(on, |s| s.child(lamp(true, theme::red(), 14.)))
                 .child(title(heading, 28.))
                 .children(elapsed.map(|time| {
+                    let id = format!("dictate-elapsed-{time}");
                     div()
-                        .debug_selector(|| "dictate-elapsed".into())
+                        .debug_selector(move || id)
                         .px_2()
                         .py(px(2.))
                         .rounded_md()
@@ -446,7 +464,7 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
             .when(tall, |s| s.gap(px(30.)))
             .child(steps(types, header::low(window), if header::tight(window) { 0.75 } else if Width::of(window) == Width::Middle { if tall { 1.15 } else { 0.9 } } else { scale }))
             .child(line())
-            .child(example(!compact, scale).when(tall, |s| page::filled(s.items_stretch())))
+            .child(example(!compact, scale))
             .child(div().text_size(px(14.)).text_color(soft()).child("Punctuation and capitals are automatic in 25 languages."));
     }
     let find = if on {
@@ -522,8 +540,7 @@ fn sheet(app: &MicApp, empty: bool, roomy: bool, window: &Window, cx: &mut Conte
     })
     // A high window has the room to keep showing how to start a line and a paragraph.
     .when(tall, |s| {
-        s.child(div().flex_1())
-            .child(line())
+        s.child(line())
             .child(title("Say it while you dictate", 22.))
             .child(example(true, 0.9))
             .child(div().text_size(px(14.)).text_color(soft()).child("Punctuation and capitals are automatic in 25 languages."))
@@ -841,7 +858,6 @@ fn example(roomy: bool, scale: f32) -> Div {
         .child(
             side("It writes").child(
                 words(written)
-                    .flex_grow_1()
                     .p(px(18. * scale))
                     .rounded_md()
                     .bg(theme::mix(theme::cream(), gpui::white(), 0.6))

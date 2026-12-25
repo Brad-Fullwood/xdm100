@@ -512,7 +512,7 @@ fn banks(app: &MicApp, small: bool, brief: bool, cx: &mut Context<MicApp>) -> Di
                     let names = (start..start + PADS_PER_BANK).filter_map(|id| app.pads.get(&id).map(|p| p.name.as_str())).collect::<Vec<_>>();
                     let mut text = if names.is_empty() { format!("Bank {} is empty", letter(bank)) } else { format!("Bank {}: {}", letter(bank), names.join(", ")) };
                     if missing {
-                        text.push_str(". A sound file is missing.");
+                        text.push_str(". A sound file is missing or cannot be read.");
                     }
                     text
                 }))

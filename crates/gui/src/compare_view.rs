@@ -590,7 +590,7 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
     let foot = div().flex().flex_none().items_center().gap_3().h(px(30.)).child(
         div().flex().flex_1().min_w_0().items_center().gap_3().text_size(px(13.)).children(heard.filter(|_| !hidden).map(|h| {
             let used = app.state.compare.ready.get(&app.sound_name().0).map(|h| h.lufs);
-            facts(h, small, crate::editors::wide(window), used.filter(|_| !in_use), quietest(app) == Some(name.as_str()))
+            facts(h, small, crate::editors::wide(window), used.filter(|_| !in_use), quietest(app) == Some(name.as_str()), compare.equal)
         })),
     );
     let pick = name.clone();
@@ -712,7 +712,7 @@ fn quietest(app: &MicApp) -> Option<&str> {
 }
 
 /// What the ear should notice, in numbers. `used` is how loud the sound in use is, for all others.
-fn facts(heard: &Heard, small: bool, wide: bool, used: Option<f32>, best: bool) -> Stateful<Div> {
+fn facts(heard: &Heard, small: bool, wide: bool, used: Option<f32>, best: bool, equal: bool) -> Stateful<Div> {
     let cuts = heard.lost > CUTS;
     let under = heard.lufs - heard.room;
     let words = if cuts {
@@ -729,11 +729,13 @@ fn facts(heard: &Heard, small: bool, wide: bool, used: Option<f32>, best: bool) 
         .tooltip(tip(words))
         .when(!cuts || !small, |s| {
             let more = used.map(|used| (heard.lufs.round() - used.round()) as i32);
+            // With the same loudness for all, the numbers are not what the ear hears.
+            let was = if equal { "Voice was" } else { "Voice" };
             let words = match more {
                 Some(0) if wide => format!("Voice {:.0} dB, as loud as now", heard.lufs),
-                Some(more) if wide => format!("Voice {:.0} dB, {} dB {}", heard.lufs, more.abs(), if more > 0 { "louder" } else { "quieter" }),
+                Some(more) if wide => format!("{was} {:.0} dB, {} dB {}", heard.lufs, more.abs(), if more > 0 { "louder" } else { "quieter" }),
                 Some(0) => "Voice as loud as now".to_owned(),
-                Some(more) => format!("Voice {} dB {}", more.abs(), if more > 0 { "louder" } else { "quieter" }),
+                Some(more) => format!("{was} {} dB {}", more.abs(), if more > 0 { "louder" } else { "quieter" }),
                 None => format!("Voice {:.0} dB", heard.lufs),
             };
             s.child(div().whitespace_nowrap().child(words))

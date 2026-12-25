@@ -1606,6 +1606,8 @@ impl MicApp {
     pub(crate) fn type_value(&mut self, control: Control, value: f64, at: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let text = crate::controls::format(&control.spec(), value);
         self.typed = Some(Typed { control, text, at });
+        // The number is for the mix on screen, so a call that starts now must not change that mix.
+        self.mix_settled = true;
         self.type_over(InputField::Value, window, cx);
     }
 

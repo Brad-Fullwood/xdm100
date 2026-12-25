@@ -106,7 +106,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .child(title("Sound processing on this computer", 22.))
         .child(toggle("studio", "Process microphone for all apps", app.studio.on, on_rack(theme::live()), cx, crate::studio_view::flip_all))
         .child(note("The steps De-noise, De-esser, Equaliser and Steady. Off, only these steps stop. The steps inside the mic still run.").max_w_full())
-        .child(note("It delays your voice by 0.06 seconds, which nobody notices on a call.").max_w_full());
+        .child(note("It delays your voice by 62 milliseconds, too little to notice in a call.").max_w_full());
     let tall = page::tall(window);
     let shows_log = !small && (tall || width == Width::Large);
     let state = std::iter::once(first).chain(update).chain([health(app, small, !shows_log, cx)]);
@@ -155,14 +155,13 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
 
 /// Whether a line from the service log looks like a problem worth filtering to.
 fn is_problem(says: &str) -> bool {
-    // The space in front keeps "10 errors" a problem.
-    let lower = format!(" {}", says.to_lowercase());
-    if [" 0 error", " no error", " no dropout", " 0 dropout", "nothing lost", "none so far"]
-        .iter()
-        .any(|ok| lower.contains(ok))
-    {
-        return false;
+    // What the service was doing when it went wrong, as it writes these: "download https://...: the server sent nothing".
+    const TASKS: [&str; 8] = ["listen to a call: ", "read the call from before: ", "save the call: ", "transcript of ", "cuts of ", "set the gain back: ", "dictation: ", "download "];
+    if TASKS.iter().any(|task| says.to_lowercase().starts_with(task)) {
+        return true;
     }
+    // Only the good news goes, as the same line can hold bad news too. The space in front keeps "10 errors" a problem.
+    let lower = [" 0 error", " no error", " no dropout", " 0 dropout"].iter().fold(format!(" {}", says.to_lowercase()), |s, ok| s.replace(ok, " "));
     [
         "lost the mic",
         "disconnected",
@@ -208,7 +207,7 @@ const NEWEST: usize = 60;
 fn lately(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     let mut rows = Vec::new();
     let mut last_day = String::new();
-    for (when, says) in app.facts.lately.iter().enumerate().filter(|(i, (_, says))| if app.log_problems { is_problem(says) } else { *i < NEWEST }).map(|(_, line)| line) {
+    for (i, (when, says)) in app.facts.lately.iter().enumerate().filter(|(i, (_, says))| if app.log_problems { is_problem(says) } else { *i < NEWEST }) {
         let (day, clock) = log_day_time(when);
         if !day.is_empty() && day != last_day {
             rows.push(
@@ -226,6 +225,7 @@ fn lately(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         let warn = is_problem(says);
         rows.push(
             div()
+                .debug_selector(move || format!("log-line-{i}"))
                 .flex()
                 .flex_none()
                 .items_start()
@@ -968,6 +968,9 @@ mod tests {
             "XDM-100 disconnected",
             "Failed to start studio sound: device busy",
             "No noise removal: model did not load",
+            "Download https://example.org/model: the server sent nothing",
+            "0 dropouts, 2 errors",
+            "No errors, XDM-100 disconnected",
         ] {
             assert!(is_problem(problem), "should match: {problem}");
         }

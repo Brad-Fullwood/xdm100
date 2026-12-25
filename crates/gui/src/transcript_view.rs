@@ -686,7 +686,7 @@ fn pane(
         .rounded_md()
         .bg(theme::well())
         .relative()
-        .child(div().absolute().inset(px(12.)).child(
+        .child(div().absolute().inset(px(12.)).right(px(20.)).child(
             list(reading.list.clone(), cx.processor(|app, i, window, cx| row(app, i, window, cx).into_any_element())).size_full(),
         ))
         .when(more, |s| s.child(div().absolute().bottom_0().left_0().right_0().h(px(40.)).bg(shade)))

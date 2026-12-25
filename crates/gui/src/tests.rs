@@ -1804,7 +1804,10 @@ fn mixer_opens_on_call_mix_during_a_call_and_respects_user_choice(cx: &mut TestA
     tell(&app, cx, Event::State(state.clone()));
     app.read_with(cx, |app, _| assert_eq!(app.active_mix, Mix::Chat));
     // Leave and open Mixer again while nobody has explicitly picked a mix: opens on Call.
-    app.update(cx, |app, cx| app.open_page(Page::Mic, cx));
+    app.update(cx, |app, cx| {
+        app.open_page(Page::Mic, cx);
+        app.active_mix = Mix::Stream;
+    });
     app.update(cx, |app, cx| app.open_page(Page::Mixer, cx));
     cx.run_until_parked();
     app.read_with(cx, |app, _| assert_eq!(app.active_mix, Mix::Chat));
@@ -1832,8 +1835,15 @@ fn callers_strip_pulls_unrouted_call_program_and_puts_left_out_channels_back(cx:
     assert_eq!(requests(&sent), [Request::RouteApp { id: 42, to: Some(Virtual::Chat) }]);
     click(cx, "mix-call");
     requests(&sent);
-    click(cx, &format!("put-back-{callers}"));
-    assert_ne!(last_mixer(&sent).channels[callers].send(Mix::Chat), Send::Off);
+    // Callers never get their own voices back, by neither way in.
+    assert!(on_screen(cx, format!("no-echo-{callers}").leak()) && !on_screen(cx, format!("put-back-{callers}").leak()));
+    click(cx, &format!("send-{callers}-call"));
+    assert!(requests(&sent).is_empty());
+    let pads = Mixer::default().channels.iter().position(|c| c.source == Source::Pads).unwrap();
+    click(cx, &format!("send-{pads}-call"));
+    assert_eq!(last_mixer(&sent).channels[pads].send(Mix::Chat), Send::Off);
+    click(cx, &format!("put-back-{pads}"));
+    assert_ne!(last_mixer(&sent).channels[pads].send(Mix::Chat), Send::Off);
 }
 
 #[gpui::test]
@@ -1848,7 +1858,8 @@ fn dictation_toolbar_stays_put_while_listening_and_shows_elapsed_time(cx: &mut T
     });
     let before = centre(cx, "copy-passages").x;
     words_state(&app, cx, |w| w.dictation = Dictation::Listening);
-    assert!(on_screen(cx, "find-passage") && on_screen(cx, "clear-words") && on_screen(cx, "dictate-elapsed"));
+    assert!(on_screen(cx, "find-passage") && on_screen(cx, "clear-words"));
+    assert!(on_screen(cx, "dictate-elapsed-0:15") || on_screen(cx, "dictate-elapsed-0:16"));
     assert!((centre(cx, "copy-passages").x - before).abs() < px(2.));
 }
 
@@ -1867,6 +1878,8 @@ fn settings_log_filters_to_problems_only(cx: &mut TestAppContext) {
     assert!(on_screen(cx, "log-problems"));
     // A page of routine lines tells nobody anything, so the problems are what it opens with.
     app.read_with(cx, |app, _| assert!(app.log_problems));
+    assert!(!on_screen(cx, "log-line-0") && on_screen(cx, "log-line-1"));
     click(cx, "log-problems");
+    assert!(on_screen(cx, "log-line-0") && on_screen(cx, "log-line-1"));
     app.read_with(cx, |app, _| assert!(!app.log_problems));
 }

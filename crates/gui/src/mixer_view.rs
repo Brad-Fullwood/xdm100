@@ -689,7 +689,13 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
             .tooltip(tip("Listen to only this channel in your own speakers and headphones")),
         );
     let linked = matches!(send, Send::Linked(_));
-    let link = if !included {
+    let link = if !included && echoes(&source, mix) {
+        Some(
+            div().id(format!("no-echo-{index}")).debug_selector(move || format!("no-echo-{index}")).w_full().h(px(LINK_LINE - 8.)).flex().items_center().justify_center()
+                .text_size(px(12.5)).text_color(theme::dim()).whitespace_nowrap().child(if tight { "Left out" } else { "Would echo" })
+                .tooltip(tip("Callers would hear their own voices, so this channel stays out of what they get.")),
+        )
+    } else if !included {
         let label = if tight { "Put back".to_owned() } else { format!("Put back in {}", mix_name(mix)) };
         Some(
             button(format!("put-back-{index}"), Some("plus"), label, Look::Quiet, cx, move |app, _, cx| {
@@ -764,6 +770,8 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
     let cap_h = if fit.low || fit.small { 22. } else { 34. };
     let caption = if let Some((call_name, ids)) = unrouted_call {
         let label = format!("Put {call_name} here");
+        // Nothing says which of its sounds is the call.
+        let all = if ids.len() > 1 { format!(" It plays {} sounds now, and all of them move.", ids.len()) } else { String::new() };
         div()
             .w_full()
             .h(px(cap_h))
@@ -785,7 +793,7 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
                 .py_0()
                 .px_2()
                 .text_size(px(12.5))
-                .tooltip(tip(format!("Send {call_name} into this channel so this fader controls how loud you hear it."))),
+                .tooltip(tip(format!("Send {call_name} into this channel so this fader controls how loud you hear it.{all}"))),
             )
     } else {
         let caption = if idle { "No program".to_owned() } else if playing.is_empty() { what.to_owned() } else { playing.join(", ") };
@@ -829,6 +837,12 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
         .child(body)
 }
 
+/// What callers say must not go back to them: they would hear themselves a moment later. So this app does not offer it,
+/// and only takes it out where an older setting has it.
+fn echoes(source: &Source, mix: Mix) -> bool {
+    *source == Source::Virtual(Virtual::Chat) && mix == Mix::Chat
+}
+
 /// A key with a name for every mix this channel can be in. A click takes it out or puts it back.
 fn goes_to(app: &MicApp, index: usize, Fit { form, .. }: Fit, cx: &mut Context<MicApp>) -> Div {
     let channel = &app.mixer.channels[index];
@@ -840,7 +854,8 @@ fn goes_to(app: &MicApp, index: usize, Fit { form, .. }: Fit, cx: &mut Context<M
         let (glyph, colour, _) = mix_look(mix);
         let on = channel.send(mix) != Send::Off;
         let id = format!("send-{index}-{}", mix_name(mix).to_lowercase().replace(' ', "-"));
-        let what = if on { format!("In the {} mix. Click to leave it out.", mix_name(mix)) } else { format!("Not in the {} mix. Click to put it in.", mix_name(mix)) };
+        let echo = !on && echoes(&channel.source, mix);
+        let what = if on { format!("In the {} mix. Click to leave it out.", mix_name(mix)) } else if echo { "Callers would hear their own voices.".to_owned() } else { format!("Not in the {} mix. Click to put it in.", mix_name(mix)) };
         // The names in the narrowest channels, where the whole one does not fit.
         let name = match mix {
             Mix::Recording => "Record",
@@ -886,6 +901,9 @@ fn goes_to(app: &MicApp, index: usize, Fit { form, .. }: Fit, cx: &mut Context<M
                 .focus_visible(|s| s.border_color(theme::text()))
                 .tooltip(tip(what))
                 .on_click(cx.listener(move |app, _, _, cx| {
+                    if echo {
+                        return;
+                    }
                     app.edit_mixer(cx, |m| {
                         let Some(c) = m.channels.get_mut(index) else { return };
                         if on {

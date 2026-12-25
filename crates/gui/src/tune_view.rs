@@ -35,6 +35,8 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
         }
         Tune::Speak { heard } if *heard < 1.0 => sheet(1, small, wide, cx)
             .child(says("Read this aloud", "Sit where you sit on calls, and talk as loudly as you do there.", small))
+            // Before the words, as whoever reads them aloud is heard at once.
+            .children(overheard(app))
             .child(
                 div()
                     .flex()
@@ -47,7 +49,6 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
                     .map(|s| if small { s.p_3().text_size(px(17.)).line_height(px(25.)) } else if crate::header::low(window) { s.px_6().py_4().text_size(px(20.)).line_height(px(30.)) } else { s.px_8().py_6().text_size(px(27.)).line_height(px(41.)) })
                     .child(div().flex_1().min_w_0().max_w(px(1080.)).child(TEXT)),
             )
-            .children(overheard(app))
             .child(lights("How much of your voice it has", *heard, match (*heard * 100.0).round() {
                 0.0 => "Waiting for your voice".into(),
                 part => format!("{part:.0}% of what it needs"),

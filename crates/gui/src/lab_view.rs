@@ -627,14 +627,15 @@ fn strip(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> impl IntoElem
     let (left, wide) = ((study.from / total) as f32, (secs / total) as f32);
     let area = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let seen = area.clone();
-    div()
+    let from = duration(study.from);
+    let times = div().flex().justify_between().text_size(px(12.5)).line_height(px(15.)).text_color(theme::dim())
+        .child(format!("Shown: {from} to {}", duration((study.from + secs).min(total)))).child(duration(total));
+    let strip = div()
         .id("lab-strip")
         .debug_selector(|| "lab-strip".into())
         .relative()
-        .flex_1()
-        .min_w(px(200.))
-        .h(px(64.))
-        .p_2()
+        .h(px(50.))
+        .p_1p5()
         .rounded_md()
         .bg(theme::well())
         .cursor_pointer()
@@ -656,7 +657,8 @@ fn strip(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> impl IntoElem
             })
             .absolute()
             .inset_0(),
-        )
+        );
+    div().flex().flex_col().flex_1().min_w(px(200.)).gap(px(2.)).child(strip).child(times)
 }
 
 /// The studio sound that is tried on the recording.
