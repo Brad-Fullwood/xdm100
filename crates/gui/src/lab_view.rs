@@ -115,7 +115,8 @@ fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             window.paint_quad(fill(dot, theme::text()).corner_radii(px(5.)));
         }
     });
-    let picture = page::filled(div())
+    
+    page::filled(div())
         .relative()
         .h(px(stage_height(live && !app.state.recorder.recording, f32::from(window.viewport_size().height))))
         .rounded_lg()
@@ -156,8 +157,7 @@ fn stage(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .children(hover.map(|at| {
             div().absolute().top(px(14.)).left(px(18.)).max_w(px(400.)).child(place(app, at))
         }))
-        .when(!there, |s| s.child(empty(app, cx)));
-    picture
+        .when(!there, |s| s.child(empty(app, cx)))
 }
 
 /// What is looked at, and which of the two sounds is seen and heard.
