@@ -447,8 +447,8 @@ fn destination(app: &MicApp, mix: Mix, low: bool, small: bool, cx: &mut Context<
                     (true, _) if missed.is_some() => s.child(icon("triangle-alert", 16., theme::amber())),
                     (false, _) => s.child(div().text_size(px(13.)).text_color(soft).child("Off")),
                     (true, true) => s.child(icon("volume-x", 18., if chosen { theme::ink() } else { theme::red() })),
-                    // Green only when the sound arrives somewhere.
-                    (true, false) => s.child(lamp(!names.is_empty() || !matches!(mix, Mix::Stream | Mix::Chat), theme::live(), 13.)),
+                    // Enabled and unmuted matches "Mix on"; the subtitle says when no app uses it yet.
+                    (true, false) => s.child(lamp(true, theme::live(), 13.)),
                 }),
         )
         .when(!small, |s| s.child(div().text_size(px(13.5)).line_height(px(16.)).text_color(told).truncate().child(what.clone())))

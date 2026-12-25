@@ -57,7 +57,7 @@ fn tone(voice: &Voice, pedal: Pedal, at: f32) -> f32 {
     }
 }
 
-fn paint(area: Bounds<Pixels>, voice: &Voice, pedal: Pedal, colour: Hsla, window: &mut Window) {
+fn paint(area: Bounds<Pixels>, voice: &Voice, pedal: Pedal, colour: Hsla, on: bool, window: &mut Window) {
     let (plain, middle) = (theme::text().opacity(0.55), area.top() + area.size.height / 2.0);
     let half = area.size.height / 2.0;
     if matches!(pedal, Pedal::Echo | Pedal::Reverb) {
@@ -79,7 +79,9 @@ fn paint(area: Bounds<Pixels>, voice: &Voice, pedal: Pedal, colour: Hsla, window
     };
     stroke(&line(&|at| (at * TAU * 3.0).sin()), 2.0, plain, window);
     let changed = line(&|at| tone(voice, pedal, at));
-    stroke(&changed, 7.0, colour.opacity(0.2), window);
+    if on {
+        stroke(&changed, 7.0, colour.opacity(0.2), window);
+    }
     stroke(&changed, 2.5, colour, window);
 }
 
@@ -87,7 +89,7 @@ pub fn picture(voice: &Voice, pedal: Pedal, colour: Hsla, on: bool) -> Div {
     let voice = voice.clone();
     // The grey of the robot is too near to the plain voice.
     let colour = if pedal == Pedal::Robot { theme::live() } else { colour };
-    let colour = if on { colour } else { colour.opacity(0.75) };
+    let colour = if on { colour } else { colour.opacity(0.42) };
     let words = match pedal {
         Pedal::Echo => "What comes back",
         Pedal::Reverb => "What the room adds",
@@ -107,7 +109,7 @@ pub fn picture(voice: &Voice, pedal: Pedal, colour: Hsla, on: bool) -> Div {
         .text_color(theme::text())
         .child(div().flex().flex_none().gap_4().child(key(theme::text().opacity(0.55), "You")).child(key(colour, words)))
         .child(
-            canvas(|_, _, _| (), move |area, (), window, _| paint(area, &voice, pedal, colour, window)).flex_1().min_h_0().w_full(),
+            canvas(|_, _, _| (), move |area, (), window, _| paint(area, &voice, pedal, colour, on, window)).flex_1().min_h_0().w_full(),
         )
 }
 

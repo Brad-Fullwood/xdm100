@@ -362,7 +362,7 @@ fn missed_call(app: &MicApp) -> bool {
 
 /// Who hears a pad, place by place, with a switch for each.
 fn heard(app: &MicApp, across: bool, cx: &mut Context<MicApp>) -> Div {
-    let card = panel().child(title(if across { "Who hears them" } else { "Who hears the sounds" }, 20.)).when(across, |s| s.flex_row().flex_wrap().items_center().gap_x(px(22.)).gap_y(px(8.)).py_3());
+    let card = panel().child(title("Who hears the sounds", 20.)).when(across, |s| s.flex_row().flex_wrap().items_center().gap_x(px(22.)).gap_y(px(8.)).py_3());
     let Some(index) = app.mixer.channels.iter().position(|c| c.source == Source::Pads).filter(|_| app.mixer.enabled) else {
         let on = app.mixer.enabled;
         return card
@@ -415,12 +415,10 @@ fn heard(app: &MicApp, across: bool, cx: &mut Context<MicApp>) -> Div {
     let called = missed_call(app);
     for mix in [Mix::Chat, Mix::Stream, Mix::Recording, Mix::Monitor].into_iter().filter(|mix| *mix != Mix::Chat || !called) {
         let (id, name) = match mix {
-            Mix::Chat => ("pads-in-call", if across { "Call" } else { "People on a call" }),
-            Mix::Monitor if across => ("pads-in-speakers", "Speakers"),
-            Mix::Stream if across => ("pads-in-stream", "Stream"),
-            Mix::Stream => ("pads-in-stream", "Your stream"),
+            Mix::Chat => ("pads-in-call", "Call"),
+            Mix::Stream => ("pads-in-stream", "Stream"),
             Mix::Recording => ("pads-in-recording", "Recordings"),
-            _ => ("pads-in-speakers", "You, on your speakers"),
+            _ => ("pads-in-speakers", "Speakers"),
         };
         let on = plays_in(app, mix);
         rows = rows.child(toggle(id, name, on, on_rack(theme::live()), cx, move |app, cx| {
@@ -576,7 +574,7 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, cx: &mut C
     let span = sample.zip(sound).and_then(|(sample, sound)| ends(sample, sound));
     let broken = sound.is_some_and(|s| s.failed.is_some());
     let story = match slot {
-        None if next => "Next ready one goes here".to_owned(),
+        None if next => "Next ready goes here".to_owned(),
         None => "Drop a file or click".to_owned(),
         Some(_) if sample.is_some_and(|s| s.file.as_os_str().is_empty()) => "No file chosen yet".into(),
         Some(_) if broken => "Find the file".into(),

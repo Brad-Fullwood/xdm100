@@ -415,8 +415,8 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .children(running(app, small || tight(window), cx))
         .child(who(app, small, if huge(window) { 420. } else if roomy(window) { 150. } else { 0. }, cx))
         .child(sound(app, small, cx))
-        // The Library has a large one of its own.
-        .when(small || !matches!(app.page, Page::Recordings | Page::Voice), |s| s.child(record(app, small, cx)))
+        // The Library has a large one of its own (at small widths, only on Recordings).
+        .when(if small { app.page != Page::Recordings } else { !matches!(app.page, Page::Recordings | Page::Voice) }, |s| s.child(record(app, small, cx)))
 }
 
 fn state(app: &MicApp, there: bool, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
@@ -531,9 +531,21 @@ fn running(app: &MicApp, short: bool, cx: &mut Context<MicApp>) -> Vec<Stateful<
             .tooltip(tip(hint))
     };
     let dictates = app.page != Page::Dictation && matches!(app.state.words.dictation, Dictation::Starting | Dictation::Listening);
+    let notes = app.page != Page::Calls && app.call.as_ref().is_some_and(|c| c.notes);
     let pads = app.state.pad_status.values().filter(|s| s.active || s.preview).count();
     let pads = if matches!(app.page, Page::Pads | Page::Mixer) { 0 } else { pads };
     let mut all = vec![];
+    if notes {
+        all.push(
+            button("open-notes", Some("file-text"), if short { String::new() } else { "Taking notes".into() }, Look::Lit(theme::red()), cx, |app, _, cx| {
+                app.choose_call(None, cx);
+                app.open_page(Page::Calls, cx);
+            })
+            .aria_label("Taking notes")
+            .min_h(px(38.))
+            .tooltip(tip("Recording both sides of the call for notes. Click to open the call.")),
+        );
+    }
     if dictates {
         all.push(pill("stop-dictating", "keyboard", "Dictating".into(), "It writes down what you say. Click to stop.", Request::Dictate(false), cx));
     }
@@ -577,6 +589,7 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
         }
     };
     let ink = colour.unwrap_or(theme::dim());
+    let notes = call.is_some_and(|c| c.notes);
     let to = if call.is_some() { Page::Calls } else { Page::Mic };
     div()
         .id("who")
@@ -602,7 +615,7 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
         .cursor_pointer()
         .hover(|s| s.bg(theme::raised()))
         .focus_visible(|s| s.border_2().border_color(theme::text()))
-        .tooltip(tip(if call.is_some() { "Open the call" } else { "Who hears you, and what each app gets" }))
+        .tooltip(tip(if notes { "Taking notes. Open the call" } else if call.is_some() { "Open the call" } else { "Who hears you, and what each app gets" }))
         .on_click(cx.listener(move |app, _, _, cx| {
             app.step = Step::Out;
             if to == Page::Calls {
@@ -617,7 +630,14 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
                     // The words change while people talk, and the strip must not move with them.
                     .when(!small && call.is_some(), |s| s.min_w(px(158.)))
                     .when(small, |s| s.min_w(px(64.)))
-                    .child(title(head, 18.).text_color(ink))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(title(head, 18.).text_color(ink))
+                            .when(notes, |s| s.child(lamp(true, theme::red(), 9.))),
+                    )
                     .child(
                         div()
                             .text_size(px(12.5))

@@ -289,18 +289,21 @@ fn recordings(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                 .children(much.map(|much| number("on your disk", much))),
         )
         .children(place.map(|place| {
+            let full = place.clone();
             // The end tells more than the beginning.
             let place = match place.rsplitn(3, '/').collect::<Vec<_>>().as_slice() {
                 [last, above, _] if place.len() > 44 => format!("…/{above}/{last}"),
                 _ => place,
             };
             div()
+                .id("recordings-path")
                 .flex()
                 .items_center()
                 .gap_2()
                 .pl_3()
                 .rounded_md()
                 .bg(theme::well())
+                .tooltip(tip(full))
                 .child(div().flex_1().min_w_0().truncate().py(px(6.)).font_family("monospace").text_size(px(13.)).child(place))
                 .children(dir.map(|dir| {
                     button("open-recordings", Some("folder-open"), "Open", Look::Quiet, cx, move |_, _, cx| cx.open_with_system(&dir))

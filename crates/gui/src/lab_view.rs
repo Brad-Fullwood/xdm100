@@ -48,7 +48,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         let measured = |cx: &mut Context<MicApp>| readings(app, study, if crate::header::huge(window) { 560. } else if turns { 340. } else { 420. }, cx);
         let stack = page::stack().gap(px(if turns { 12. } else { 16. }));
         if !turns {
-            return stack.child(sounds(app, false, if width == Width::Large { 84. } else { 64. }, cx)).child(measured(cx));
+            let huge = crate::header::huge(window);
+            return stack.child(sounds(app, false, huge, if huge { 92. } else if width == Width::Large { 84. } else { 64. }, cx)).child(measured(cx));
         }
         let parts = [(false, "Studio sound".into()), (true, if study.speaker == Some(Who::Them) { "About their voice" } else { "About your voice" }.into())];
         let tabs = choices("lab-part", parts, &app.lab.about, theme::cream(), cx, |app, about, cx| {
@@ -59,7 +60,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         if app.lab.about {
             return stack.child(row).child(measured(cx));
         }
-        stack.child(row.child(whose(app, false, cx))).child(sounds(app, width == Width::Small, 58., cx))
+        stack.child(row.child(whose(app, false, cx))).child(sounds(app, width == Width::Small, false, 58., cx))
     });
     let (source, sides) = switches(app, window, cx);
     // One row for all switches where it is wide enough for them.
@@ -204,7 +205,12 @@ fn whose(app: &MicApp, dark: bool, cx: &mut Context<MicApp>) -> Div {
     let words = |words: String| div().text_size(px(14.5)).child(words);
     let row = div().flex().items_center().gap_3();
     if app.lab.studio == app.studio {
-        return row.child(words("Everyone hears this sound now.".into()));
+        let text = if app.lab.processed {
+            "Everyone hears this sound now."
+        } else {
+            "Hearing As recorded. Turn a dial or pick a sound to try studio sound."
+        };
+        return row.child(words(text.into()));
     }
     let name = match &app.lab.origin {
         Origin::Mine | Origin::Own => "your changed sound".to_owned(),
@@ -631,7 +637,7 @@ fn strip(app: &MicApp, study: &Study, cx: &mut Context<MicApp>) -> impl IntoElem
 
 /// The studio sound that is tried on the recording.
 /// `side` is how wide a dial is. Small ones stand under a row that says whose sound it is, large ones say it here.
-fn sounds(app: &MicApp, small: bool, side: f32, cx: &mut Context<MicApp>) -> Div {
+fn sounds(app: &MicApp, small: bool, huge: bool, side: f32, cx: &mut Context<MicApp>) -> Div {
     let lab = &app.lab;
     let study = lab.study.as_deref();
     let fitted = study.and_then(|s| s.fitted.clone());
@@ -671,7 +677,28 @@ fn sounds(app: &MicApp, small: bool, side: f32, cx: &mut Context<MicApp>) -> Div
             app.try_sound(studio.clone(), origin.clone(), cx)
         }));
     }
-    plate(after())
+    let surface = if lab.processed { after() } else { theme::faded(after()) };
+    let deck = grouped(dials, small).when(!lab.processed, |s| s.opacity(0.85));
+    if huge {
+        return plate(surface)
+            .p(px(20.))
+            .flex_row()
+            .items_center()
+            .gap(px(24.))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(780.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(title("Try a studio sound", 26.))
+                    .child(whose(app, true, cx))
+                    .child(row),
+            )
+            .child(deck.flex_1().min_w_0());
+    }
+    plate(surface)
         .p(px(if side > 60. { 20. } else { 16. }))
         .gap(px(if side > 60. { 16. } else { 12. }))
         .when(side > 60., |s| {
@@ -688,7 +715,7 @@ fn sounds(app: &MicApp, small: bool, side: f32, cx: &mut Context<MicApp>) -> Div
             )
         })
         .child(row)
-        .child(grouped(dials, small))
+        .child(deck)
 }
 
 /// The dials by what they are for. Each takes the room of its dials, so that all of them are equally far apart.

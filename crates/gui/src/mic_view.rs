@@ -261,7 +261,7 @@ pub fn headphones(app: &MicApp, low: bool, cx: &mut Context<MicApp>) -> Div {
         div().id("monitoring-needs-update").child("Needs firmware 1.1.0")
     };
     let turn = dial(Control::MonitorLevel, level, if low { 52. } else { 72. }, on_plate().lit(on), cx);
-    let turn = div().when(!on, |s| s.opacity(0.6)).child(turn);
+    let turn = div().when(!on, |s| s.opacity(0.82)).child(turn);
     let plate = plate(theme::mix(theme::phones(), theme::cream(), if on { 0.1 } else { 0.8 })).px(px(18.)).py(px(if low { 6. } else { 12. }));
     if low {
         return plate.child(
@@ -568,6 +568,7 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
         };
         dials = dials.child(dial_in(wide, control, param.get(voice), size, on_plate().lit(on), cx));
     }
+    let mut dials = dials.when(!on, |s| s.opacity(0.82));
     let mut kind = match pedal {
         Pedal::Disguise => {
             // It has no strength of its own: it takes the pitch, and 5 semitones down without one.
@@ -579,7 +580,8 @@ fn pedal_box(voice: &Voice, shape: Shape, pedal: Pedal, cx: &mut Context<MicApp>
                     v.disguise = true;
                     v.pitch = up.then_some(5.0);
                 })
-            });
+            })
+            .when(!on, |s| s.opacity(0.82));
             if strip || line || matches!(shape, Shape::Compact | Shape::Tall { .. }) {
                 Some(ways.into_any_element())
             } else {

@@ -431,7 +431,7 @@ fn sheet(app: &MicApp, part: Part, empty: bool, roomy: bool, window: &Window, cx
         let scale = if compact { 0.75 } else if tall { 1.2 } else { 1.0 };
         return sheet
             .child(line())
-            .when(tall, |s| s.gap(px(40.)).child(div().flex_1()))
+            .when(tall, |s| s.gap(px(28.)))
             .child(steps(types, header::low(window), if header::tight(window) { 0.75 } else if Width::of(window) == Width::Middle { 0.9 } else { scale }))
             .child(line())
             .child(example(!compact, scale))

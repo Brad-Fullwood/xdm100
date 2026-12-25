@@ -877,12 +877,13 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
     // Where nothing stands under the list, its rows take some of the room.
     let left = row_height(app, window) - 100.0 - 58.0 * names.len() as f32;
     let airy = !small && header::low(window) && left > 14.0 * names.len() as f32;
+    let tall_airy = !small && !header::low(window) && left > 400.0;
     // Without a voice there is nothing to compare, except a take from before.
     let able = !app.muted() && app.state.mic.is_some() || app.state.compare.take.is_some();
     for name in names {
         let own = app.presets.contains_key(&name);
         let on = if xdm { base == name } else { app.presets.get(&name).is_some_and(|p| p.sound == *app.sound()) };
-        list = list.child(sound_row(app, name, own, on, changed && xdm, window, cx).when(airy, |s| s.py(px(11.))));
+        list = list.child(sound_row(app, name, own, on, changed && xdm, window, cx).when(airy, |s| s.py(px(11.))).when(tall_airy, |s| s.py(px(8.))));
     }
     div()
         .flex()
@@ -981,7 +982,7 @@ fn inside(app: &MicApp, name: &str, cx: &mut Context<MicApp>) -> Div {
             .gap_2()
             .flex_1()
             .min_h(px(22.))
-            .max_h(px(36.))
+            .max_h(px(52.))
             .px(px(8.))
             .rounded_sm()
             .cursor_pointer()
@@ -1010,6 +1011,13 @@ fn inside(app: &MicApp, name: &str, cx: &mut Context<MicApp>) -> Div {
                     .child(set.unwrap_or_else(|| "Off".into())),
             )
     });
+    let heading = if app.kept.is_some() && matches!(app.state.tune, Some(Tune::Done(_))) {
+        "In the new sound".to_owned()
+    } else if name.is_empty() {
+        "In use now".to_owned()
+    } else {
+        format!("In {name}")
+    };
     div()
         .flex()
         .flex_col()
@@ -1019,7 +1027,7 @@ fn inside(app: &MicApp, name: &str, cx: &mut Context<MicApp>) -> Div {
         .pt(px(6.))
         .border_t_1()
         .border_color(theme::line())
-        .child(title(if name.is_empty() { "In use now".to_owned() } else { format!("In {name}") }, 18.).flex_none().px(px(8.)).pb(px(4.)))
+        .child(title(heading, 18.).flex_none().px(px(8.)).pb(px(4.)))
         .children(rows)
 }
 
@@ -1115,7 +1123,14 @@ fn sound_row(
     // After a set-up its page asks what to do with the new sound, and one place is enough.
     let changed = on && changed;
     let asks = changed && app.state.tune.is_none();
-    let what = if changed { "Changed, and not saved yet".into() } else { purpose(app, &name) };
+    let previewing_new = on && app.kept.is_some() && matches!(app.state.tune, Some(Tune::Done(_)));
+    let what = if previewing_new {
+        "New sound ready, not kept yet".into()
+    } else if changed {
+        "Changed, and not saved yet".into()
+    } else {
+        purpose(app, &name)
+    };
     // The sound in use shows its steps as they are now.
     let whole = if on && app.sound_of == Source::Xdm100 { Some(app.in_use()) } else { whole };
     let ink = if on { theme::ink() } else { theme::text() };
