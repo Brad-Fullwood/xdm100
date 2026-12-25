@@ -1,5 +1,6 @@
 //! The sentences to come back to after a call: a choice above the transcript, or a list beside it on a large monitor.
 use crate::{
+    bar::Scrolls,
     app::MicApp,
     controls::{Look, choices_by_id, panel, title},
     header, page, theme,
@@ -164,9 +165,8 @@ pub fn card(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Cont
                 .id("back-list")
                 .absolute()
                 .inset_0()
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .child(lists.font_weight(FontWeight::NORMAL)),
+                .child(lists.font_weight(FontWeight::NORMAL))
+                .scrolls_with("back-list", scroll),
         )
         .when(more, |s| s.child(div().absolute().left_0().right_0().bottom_0().h(px(56.)).bg(fade)));
     Some(page::filled(panel().child(head).child(area)))

@@ -1,6 +1,7 @@
 //! The Dictate page: speak and have it typed, read back what was said, the words to spell a certain way, and
 //! the speech model.
 use crate::{
+    bar::Scrolls,
     app::{InputField, MicApp, SILENT},
     chart::key,
     controls::{Look, blocked, button, choices, icon, lamp, note, panel, plate, tip, title},
@@ -109,8 +110,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             // A large monitor has room for the newest words in large type, and the earlier ones beside them.
             let apart = page::grand(window) && !words.earlier.is_empty();
             let paper = |id: &'static str, part, cx: &mut Context<MicApp>| {
-                div().id(id).flex().flex_col().flex_1().min_w_0().min_h_0().h_full().overflow_y_scroll()
+                div().id(id).flex().flex_col().flex_1().min_w_0().min_h_0().h_full()
                     .child(page::filled(sheet(app, part, empty, true, window, cx)))
+                    .scrolls(id)
             };
             let papers = if apart {
                 div().flex().gap_4().child(paper("dictate-main", Part::Newest, cx)).child(paper("dictate-earlier", Part::Earlier, cx))
@@ -124,7 +126,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 .child(papers.flex_1().min_h_0());
             page::columns()
                 .child(main)
-                .child(page::column("dictate-settings", Some(side)).child(shortcut).child(names).child(commands))
+                .child(page::column("dictate-settings", Some(side)).child(shortcut).child(names).child(commands).scrolls("dictate-settings"))
         }
     }
 }
@@ -418,7 +420,7 @@ fn sheet(app: &MicApp, part: Part, empty: bool, roomy: bool, window: &Window, cx
         .gap_x_3()
         .gap_y_1()
         .child(title(if part == Part::Earlier { "Earlier" } else { "What you said" }, 24.))
-        .children(saved.filter(|_| part != Part::Earlier).map(|saved| div().debug_selector(|| "words-saved".into()).child(saved)))
+        .children(saved.filter(|_| part != Part::Newest).map(|saved| div().debug_selector(|| "words-saved".into()).child(saved)))
         .child(div().flex_1())
         .when(part != Part::Newest, |s| s.child(div().text_color(soft()).text_size(px(14.)).child("Kept in memory until you clear it or log out.")));
     let sheet = div().debug_selector(|| "dictate-sheet".into()).flex().flex_col().gap_3().p_5()
@@ -435,9 +437,10 @@ fn sheet(app: &MicApp, part: Part, empty: bool, roomy: bool, window: &Window, cx
             .child(example(!compact, scale))
             .when(tall, |s| s.child(div().flex_1()));
     }
-    let sheet = sheet.when(!on && part != Part::Newest, |s| {
+    let sheet = sheet.when(part != Part::Newest, |s| {
         let tools = div().flex().flex_wrap().items_center().gap_2()
-            .child(app.text_field("find-passage", InputField::Passages, "Find a passage", px(250.), window, cx))
+            // While it listens the words could be typed into the field.
+            .when(!on, |s| s.child(app.text_field("find-passage", InputField::Passages, "Find a passage", px(250.), window, cx)))
             .when(!query.is_empty(), |s| {
                 s.child(button("all-passages", Some("x"), "Show all", Look::Ink, cx, |app, _, cx| {
                     app.dictation.query.clear();
@@ -448,12 +451,12 @@ fn sheet(app: &MicApp, part: Part, empty: bool, roomy: bool, window: &Window, cx
                 s.child(copy_button(app, "copy-passages", "Copy all", Look::Ink, cx, |app| joined(&app.state.words))
                     .tooltip(tip("Copy all the passages in the order you spoke them.")))
                     .child(div().flex_1())
-                    .child(button("clear-words", Some("trash-2"), "Clear all", Look::Ink, cx, |app, _, cx| {
+                    .child(if on { blocked("clear-words", "Clear all", "Stop first. Then you can clear them.").bg(gpui::transparent_black()).border_color(theme::ink().opacity(0.5)).text_color(theme::ink()) } else { button("clear-words", Some("trash-2"), "Clear all", Look::Ink, cx, |app, _, cx| {
                         app.mending = None;
                         app.dictation = Session::default();
                         app.send(Request::ClearWords);
                         cx.notify();
-                    }).tooltip(tip("Forget these passages. Text already typed or pasted elsewhere stays.")))
+                    }).tooltip(tip("Forget these passages. Text already typed or pasted elsewhere stays.")) })
             });
         s.child(tools)
     });

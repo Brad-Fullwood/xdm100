@@ -140,9 +140,9 @@ pub fn equaliser(app: &MicApp, starts: Option<Div>, window: &Window, small: bool
         .gap(px(6.))
         .child(listen(app, cx))
         .child(if eq.bands.iter().any(|b| b.gain.abs() > NEAR) {
-            blocked("eq-reach", "Shows 12 dB", "A point is further than 6 dB, so the picture shows all")
+            blocked("eq-reach", "Scale: 12 dB", "A point is further than 6 dB, so the picture shows all")
         } else {
-            button("eq-reach", None, format!("Shows {:.0} dB", reach(app)), Look::Ink, cx, |app, _, cx| {
+            button("eq-reach", None, format!("Scale: {:.0} dB", reach(app)), Look::Ink, cx, |app, _, cx| {
                 app.eq_far ^= true;
                 cx.notify();
             })

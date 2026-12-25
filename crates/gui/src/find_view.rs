@@ -1,5 +1,6 @@
 //! Ctrl+K: type a few letters, press Enter, and it is done, from any page.
 use crate::{
+    bar::Scrolls,
     app::{Confirm, Find, GoTo, InputField, MicApp, Page, Tab, TabBack},
     controls::{icon, note, tip},
     header, said_view,
@@ -557,8 +558,6 @@ pub fn layer(app: &mut MicApp, window: &mut Window, cx: &mut Context<MicApp>) ->
         .flex_col()
         .p(px(EDGE))
         .max_h(px(list_height(window)))
-        .overflow_y_scroll()
-        .track_scroll(&find.list)
         .children(rows.into_iter().enumerate().map(|(i, row)| {
             // In one piece with the row under it, so that the list still scrolls to a row by its place.
             let part = row.part.filter(|_| high).map(|part| {
@@ -568,7 +567,8 @@ pub fn layer(app: &mut MicApp, window: &mut Window, cx: &mut Context<MicApp>) ->
             div().flex().flex_col().flex_none().w_full().children(part).child(line(i, row, armed && i == at, typed, cx))
         }))
         .children(nothing.map(|words| quiet(words).debug_selector(|| "find-nothing".into())))
-        .when(more, |s| s.child(quiet("There is more. Type more words to see fewer.")));
+        .when(more, |s| s.child(quiet("There is more. Type more words to see fewer.")))
+        .scrolls_with("find-list", &find.list);
     let empty = find.typed.is_empty();
     let field = app
         .text_field("find-box", InputField::Find, "Find or do anything", px(0.), window, cx)

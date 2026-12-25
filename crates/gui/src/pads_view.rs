@@ -1,5 +1,6 @@
 //! The Pads page: a bank of eight rubber pads, and what the chosen one does.
 use crate::{
+    bar::Scrolls,
     app::{Confirm, InputField, MicApp, Page},
     controls::{
         Control, Look, button, choices, dial, duration, icon, menu, note, on_rack, panel, tip, title, toggle,
@@ -159,7 +160,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     }
     let pads = grid(app, high, PADS_PER_BANK / 2, true, cx);
     let edit = editor(app, picture, width, cards, window, cx);
-    let page = || page::column("pads-page", None).when(low, |s| s.gap(px(10.))).track_scroll(&app.pads_fit.scroll);
+    let page = || page::column("pads-page", None).when(low, |s| s.gap(px(10.)));
     match width {
         Width::Small => {
             // Whether the call hears them stands before the pads, close to the button that stops them.
@@ -169,20 +170,22 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
         Width::Middle => {
             let page = page().children(top.into_iter().map(|part| part.flex_none()))
                 .child(heard(app, true, cx).flex_none()).child(pads.flex_none()).child(edit.flex_none());
-            page::columns().child(page.when(cards, |s| s.child(ready_cards(app, Cards::Columns, cx).flex_none())))
+            page::columns().child(page.when(cards, |s| s.child(ready_cards(app, Cards::Columns, cx).flex_none())).scrolls_with("pads-page", &app.pads_fit.scroll))
         }
         Width::Large => page::columns()
             .child(
                 page()
                     .children(top.into_iter().map(|part| part.flex_none()))
                     .child(pads.flex_none())
-                    .child(edit.flex_none()),
+                    .child(edit.flex_none())
+                    .scrolls_with("pads-page", &app.pads_fit.scroll),
             )
             .child(
                 page::column("pads-side", Some(if big { 460. } else { 380. }))
                     .child(heard(app, false, cx).flex_none())
                     .child(ready_cards(app, Cards::Rows, cx).flex_none())
-                    .when(big, |s| s.children(others(app, cx))),
+                    .when(big, |s| s.children(others(app, cx)))
+                    .scrolls("pads-side"),
             ),
     }
 }
@@ -444,6 +447,14 @@ fn heard(app: &MicApp, across: bool, cx: &mut Context<MicApp>) -> Div {
 }
 
 /// The banks as they look from far away, in one line: those in use, and the next one.
+/// Whether a pad of this bank misses its file.
+fn lost(app: &MicApp, bank: u8) -> bool {
+    let start = bank * PADS_PER_BANK;
+    (start..start + PADS_PER_BANK).any(|id| {
+        matches!(app.pads.get(&id).map(|p| &p.action), Some(PadAction::Sound(sample)) if sound_of(app, sample).is_some_and(|s| s.failed.is_some()))
+    })
+}
+
 fn banks(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     let mut line = div().flex().gap(px(if small { 5. } else { 8. }));
     let last = (0..BANKS).rev().find(|bank| used(app, *bank)).map_or(0, |bank| bank + 1);
@@ -496,6 +507,7 @@ fn banks(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
                 }))
                 .on_click(cx.listener(move |app, _, _, cx| open_bank(app, bank, cx)))
                 .child(title(letter(bank).to_string(), 20.).text_color(if chosen { theme::ink() } else { theme::dim() }))
+                .when(lost(app, bank), |s| s.child(icon("triangle-alert", 15., if chosen { theme::ink() } else { theme::amber() })))
                 .child(dots),
         );
     }
@@ -1234,9 +1246,14 @@ fn sound(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, width: Width, c
         .child(toggle("pad-repeat", "Play on a loop", sample.repeat, skin, cx, |app, cx| {
             app.edit_sample(cx, |s| s.repeat = !s.repeat)
         }))
-        .child(toggle("pad-resume", "Carry on where it stopped", sample.resume, skin, cx, |app, cx| {
-            app.edit_sample(cx, |s| s.resume = !s.resume)
-        }));
+        // A press never stops a sound that plays to the end, so there is no place to carry on from.
+        .child(if sample.play == Play::OneShot {
+            crate::controls::blocked("pad-resume", "Carry on where it stopped", "For a sound that a press or letting go stops")
+        } else {
+            toggle("pad-resume", "Carry on where it stopped", sample.resume, skin, cx, |app, cx| {
+                app.edit_sample(cx, |s| s.resume = !s.resume)
+            })
+        });
     let dials = div()
         .flex()
         .gap_3()
@@ -1245,7 +1262,7 @@ fn sound(app: &MicApp, sample: &Sample, colour: Hsla, high: f32, width: Width, c
         .child(dial(Control::PadFadeOut, Some(sample.fade_out), 60., skin, cx));
     // A large window has the width for them beside the picture.
     if width == Width::Large {
-        let beside = div().flex().flex_col().flex_none().w(px(340.)).justify_between().gap(px(12.)).child(press).child(dials).child(switches);
+        let beside = div().flex().flex_col().flex_none().w(px(340.)).gap(px(22.)).child(press).child(dials).child(switches);
         return div().flex().gap(px(28.)).child(picture.flex_1().min_w_0()).child(beside);
     }
     let below = div().flex().flex_wrap().items_center().justify_between().gap_x(px(36.)).gap_y(px(12.));

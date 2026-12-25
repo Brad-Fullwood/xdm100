@@ -1,5 +1,6 @@
 //! The Library: record, find a recording, listen, read, and save a copy to share.
 use crate::{
+    bar::Scrolls,
     app::{Confirm, InputField, MicApp, Page, SILENT},
     controls::{
         Control, Look, blocked, button, choices, dial, duration, icon, lamp, led_row, menu, note, on_rack, panel, tip,
@@ -47,7 +48,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         return page::columns().child(library_column(app, window, cx)).child(
             page::column("library-main", None)
                 .child(wave.flex_none())
-                .child(page::beside(text, followup_view::beside_width(window), side)),
+                .child(page::beside(text, followup_view::beside_width(window), side))
+                .scrolls("library-main"),
         );
     }
     let compact = width == Width::Small || (width == Width::Middle && !page::tall(window));
@@ -74,12 +76,12 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         Width::Small => page::stack().child(recorder(app, true, cx)).child(if !making && (app.list_open || (entry.is_none() && !app.recordings.is_empty())) { shelf(app, true, window, cx) } else { main }),
         Width::Middle => page::columns()
             .child(library_column(app, window, cx))
-            .child(page::column("library-main", None).child(filled(main)).children(share.map(Styled::flex_none))),
+            .child(page::column("library-main", None).child(filled(main)).children(share.map(Styled::flex_none)).scrolls("library-main")),
         Width::Large => page::columns()
             .child(library_column(app, window, cx))
-            .child(page::column("library-main", None).child(filled(main)))
+            .child(page::column("library-main", None).child(filled(main)).scrolls("library-main"))
             .children(share.zip(entry).map(|(share, entry)| {
-                page::column("library-share", Some(330.)).child(share.flex_none()).child(about(entry, cx).flex_none())
+                page::column("library-share", Some(330.)).child(share.flex_none()).child(about(entry, cx).flex_none()).scrolls("library-share")
             })),
     }
 }
@@ -99,6 +101,7 @@ pub fn library_column(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -
     page::column("library-list", Some(340.))
         .child(recorder(app, false, cx).flex_none())
         .child(shelf(app, false, window, cx).map(|s| if page::tall(window) { filled(s) } else { s.flex_none() }))
+        .scrolls("library-list")
 }
 
 fn recorder(app: &MicApp, compact: bool, cx: &mut Context<MicApp>) -> Div {
@@ -660,7 +663,7 @@ fn share(app: &MicApp, entry: &RecordingEntry, strip: bool, cx: &mut Context<Mic
         }))
         .child(
             note(if colleague {
-                format!("Speech at {loudness:.0} LUFS. Saves locally.")
+                format!("As loud as other speech online ({loudness:.0} LUFS). Saves locally.")
             } else if ExportPreset::BUILTIN.contains(&app.export_preset) {
                 format!("Set to {loudness:.0} LUFS, the loudness it wants.")
             } else {

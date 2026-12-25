@@ -1,6 +1,7 @@
 //! The Mixer page: where the sound goes, how loud each part is there, and which program plays into
 //! which channel.
 use crate::{
+    bar::Scrolls,
     app::{Confirm, MicApp, SILENT},
     controls::{
         Control, Look, button, fader, fader_scale, format, icon, lamp, led_column, led_row, menu, note, on_rack, panel, tip,
@@ -250,11 +251,11 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
         return div().size_full().child(
             page::column("mixer-page", None)
                 .size_full()
-                .track_scroll(&app.mixer_fit.scroll)
                 .child(head(app, false, cx).flex_none())
                 .child(destinations(app, low, small, cx).flex_none())
                 .child(console_beside(app, fit, side, cx).flex_none())
-                .child(pads(app, pad, row, cx)),
+                .child(pads(app, pad, row, cx))
+                .scrolls_with("mixer-page", &app.mixer_fit.scroll),
         );
     }
     let console = div().flex().flex_col().gap(px(10.)).child(destinations(app, low, small, cx)).child(console(app, fit, cx));
@@ -266,11 +267,11 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
             .flex_1()
             .min_h_0()
             .when(low, |s| s.gap(px(10.)))
-            .track_scroll(&app.mixer_fit.scroll)
             .child(head(app, false, cx).flex_none())
             .child(console.flex_none())
             .child(programs.flex_none())
-            .when(tall, |s| s.child(pads(app, pad, row, cx))),
+            .when(tall, |s| s.child(pads(app, pad, row, cx)))
+            .scrolls_with("mixer-page", &app.mixer_fit.scroll),
     )
 }
 
@@ -393,7 +394,7 @@ fn destination(app: &MicApp, mix: Mix, low: bool, small: bool, cx: &mut Context<
     let soft = if chosen { theme::ink() } else { theme::dim() };
     let names = if output.enabled { hear_it(app, mix) } else { vec![] };
     let missed = (mix == Mix::Chat && output.enabled).then(|| not_on_call_mix(app)).flatten();
-    let put = (missed.is_some() && !small).then(|| give_call_mix(app, "tile-call-mix", false, cx)).flatten();
+    let put = (missed.is_some() && !small && !chosen).then(|| give_call_mix(app, "tile-call-mix", false, cx)).flatten();
     let (what, told): (SharedString, Hsla) = match (&missed, names.as_slice()) {
         (Some(name), _) => (format!("{name} hears the mic alone").into(), if chosen { theme::mix(theme::red(), theme::ink(), 0.35) } else { theme::amber() }),
         (None, [name]) => (format!("{name} hears it").into(), soft),
@@ -687,7 +688,7 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
     let numbers = numbers(Control::Fader(index), value, peaks, cx);
     let link = Some(match link {
         Some(link) => div().w_full().h(px(LINK_LINE - 8.)).child(link),
-        None => div().w_full().h(px(LINK_LINE - 8.)).flex().items_center().justify_center().text_size(px(13.)).text_color(theme::dim()).child(if included { "Sets the others" } else { "Left out" }),
+        None => div().w_full().h(px(LINK_LINE - 8.)).flex().items_center().justify_center().text_size(px(13.)).text_color(theme::dim()).child(if included { "Sets the others" } else { "" }),
     });
     let body = div().flex().flex_col().gap_2().px(px(if tight { 8. } else { 12. })).py(px(10.));
     let body = body.items_center()
@@ -878,6 +879,7 @@ fn master(app: &MicApp, fit: Fit, cx: &mut Context<MicApp>) -> Div {
                     })
                 },
             )
+            .max_w(px(180.))
             .tooltip(tip("Stops all sound going to this mix.")),
         );
         if mix.is_output() {

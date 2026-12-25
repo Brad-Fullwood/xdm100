@@ -1,6 +1,7 @@
 //! The Calls page: who is talking in the call going on now, what the app does when a call starts, and
 //! past calls.
 use crate::{
+    bar::Scrolls,
     app::{Confirm, InputField, MicApp, Page},
     chart::{Frame, Row},
     controls::{
@@ -126,6 +127,19 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             panel().gap_5().child(options).child(line.h(px(1.))).child(programs)
         }
     });
+    let setup = setup.map(|s| {
+        if empty { return s }
+        // The button that opened them can be at the other end of the window.
+        div().relative().child(s).child(div().absolute().top(px(12.)).right(px(12.)).child(
+            button("call-settings-close", Some("x"), "", Look::Quiet, cx, |app, _, cx| {
+                app.call_settings_open = false;
+                app.finding.calls.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            })
+            .aria_label("Close call settings")
+            .tooltip(tip("Close call settings")),
+        ))
+    });
     let list = history(app, small, header::low(window), tall, cx);
     let list = if small { list.flex_none() } else { filled(list) };
     let mut main = page::stack().when(!small, |s| s.gap(px(16.)));
@@ -173,23 +187,24 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         list = setup.flex_none();
     }
     let list = div().relative().flex_none().w(px(left)).h_full()
-        .child(page::column("calls-list", Some(left)).track_scroll(history)
-            .when(!empty, |s| s.child(settings_button(app, cx))).child(list))
+        .child(page::column("calls-list", Some(left))
+            .when(!empty, |s| s.child(settings_button(app, cx))).child(list).scrolls_with("calls-list", history))
         .when(more, |s| s.child(div().absolute().bottom_0().left_0().right_0().h(px(42.)).bg(fade)));
     let columns = page::columns().child(list);
-    let mut body = page::column("calls-main", None).track_scroll(&app.finding.calls);
+    let mut body = page::column("calls-main", None);
     if let Some(setup) = setup {
         if width == Width::Large {
-            return columns.child(body.child(filled(main))).child(page::column("calls-setup", Some(360.)).child(setup.flex_none()));
+            return columns.child(body.child(filled(main)).scrolls_with("calls-main", &app.finding.calls))
+                .child(page::column("calls-setup", Some(360.)).child(setup.flex_none()).scrolls("calls-setup"));
         }
         body = body.child(setup.flex_none());
     }
-    columns.child(body.child(filled(main)))
+    columns.child(body.child(filled(main)).scrolls_with("calls-main", &app.finding.calls))
 }
 
 fn settings_button(app: &MicApp, cx: &mut Context<MicApp>) -> Stateful<Div> {
-    let (name, look) = if app.call_settings_open { ("Close call settings", Look::Lit(theme::cream())) } else { ("Call settings", Look::Quiet) };
-    button("call-settings", Some("settings"), name, look, cx, |app, _, cx| {
+    let look = if app.call_settings_open { Look::Lit(theme::cream()) } else { Look::Quiet };
+    button("call-settings", Some("settings"), "Call settings", look, cx, |app, _, cx| {
         app.call_settings_open = !app.call_settings_open;
         app.finding.calls.set_offset(point(px(0.), px(0.)));
         app.menu = None;
@@ -307,9 +322,22 @@ fn live(app: &MicApp, call: &Call, window: &Window, cx: &mut Context<MicApp>) ->
         .child(timeline(&call.talk, call.secs, true, call.notes_from.map(|from| [(from / call.secs.max(0.1)).min(1.) as f32, 1.]), &call.mark_secs)
             .debug_selector(|| "call-timeline".into())
             .flex_none()
-            .h(px(if small { 126. } else if low { 170. } else if page::tall(window) { 340. } else { 250. })))
+            .h(px(if small { 126. } else if low { 170. } else if page::tall(window) { 520. } else { 250. })))
         .child(side_by_side)
         .child(division(call))
+}
+
+/// The parts of a call in whole seconds that add up to the length written over them. The seconds that are left after
+/// cutting each one off go to the parts that lost the most.
+fn whole_secs<const N: usize>(parts: [f64; N], all: f64) -> [f64; N] {
+    let mut whole = parts.map(f64::floor);
+    let mut order: Vec<usize> = (0..N).collect();
+    order.sort_by(|a, b| parts[*b].fract().total_cmp(&parts[*a].fract()));
+    let left = (all.floor() - whole.iter().sum::<f64>()).clamp(0., N as f64) as usize;
+    for i in order.into_iter().take(left) {
+        whole[i] += 1.;
+    }
+    whole
 }
 
 /// The whole call as one bar with its times under it. Each second belongs to just one of these four groups, even if
@@ -322,9 +350,12 @@ fn division(call: &Call) -> Div {
         ("Them alone", (talk.them_secs - talk.both_secs).max(0.), them()),
         ("Neither", (call.secs - talk.you_secs - talk.them_secs + talk.both_secs).max(0.), theme::dim()),
     ];
-    let whole = times.iter().map(|(_, secs, _)| secs).sum::<f64>().max(1.);
+    // Too short to be written as a second is too short to be drawn.
+    let whole = times.iter().map(|(_, secs, _)| *secs).filter(|secs| *secs >= 0.5).sum::<f64>().max(1.);
+    let shown = whole_secs(times.map(|(_, secs, _)| secs), call.secs);
+    let mut shown = shown.into_iter();
     let bar = div().flex().flex_none().h(px(22.)).p(px(3.)).gap(px(2.)).rounded_sm().bg(theme::well()).children(
-        times.iter().filter(|(_, secs, _)| *secs > 0.).map(|(_, secs, colour)| {
+        times.iter().filter(|(_, secs, _)| *secs >= 0.5).map(|(_, secs, colour)| {
             div().h_full().w(relative((secs / whole) as f32)).bg(*colour)
         }),
     );
@@ -332,7 +363,7 @@ fn division(call: &Call) -> Div {
         div().flex().flex_1().items_center().gap_2()
             .child(div().flex_none().size(px(10.)).rounded_full().bg(colour).border_1().border_color(theme::ink()))
             .child(div().whitespace_nowrap().child(label))
-            .child(title(duration(secs), 21.))
+            .child(title(duration(shown.next().unwrap_or(secs)), 21.))
     }));
     div().debug_selector(|| "call-division".into()).flex().flex_col().flex_none().gap_2().child(bar).child(names)
 }
@@ -1218,6 +1249,14 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_parts_of_a_call_add_up_to_its_length() {
+        let parts = whole_secs([2.6, 1.7, 3.2, 2.9], 10.4);
+        assert_eq!(parts, [2., 2., 3., 3.]);
+        assert_eq!(parts.iter().sum::<f64>(), 10.);
+        assert_eq!(whole_secs([0.; 4], 0.), [0.; 4]);
+    }
 
     #[test]
     fn who_speaks_now_is_independent_of_how_long_a_turn_lasts() {

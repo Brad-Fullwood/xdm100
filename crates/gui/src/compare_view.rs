@@ -386,7 +386,8 @@ fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicAp
             .children(failed)
             .when(!small && why_not.is_none(), |s| {
                 let levels = app.history.borrow().latest(160);
-                s.child(div().flex_1().min_h(px(44.)).opacity(0.45).child(waveform(levels, None, theme::cream(), vec![], vec![])))
+                s.child(div().flex_none().text_size(px(14.)).text_color(theme::dim()).child("The mic hears you now. Nothing is recorded yet."))
+                    .child(div().flex_1().min_h(px(44.)).opacity(0.45).child(waveform(levels, None, theme::cream(), vec![], vec![])))
             });
     };
     let ready = state.ready.get(&compare.now);
@@ -599,6 +600,8 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
                 .child(icon("check", 15., ink))
                 .child("In use"),
         )
+    } else if there && heard.is_none() {
+        foot.child(blocked("use-later", if hidden { "This one" } else { "Use this" }, "Wait until you can hear it"))
     } else {
         let words = if hidden { "This one" } else { "Use this" };
         let (id, look) = if chosen { ("use-compared".into(), Look::InkChosen) } else { (format!("use-{}", place + 1), Look::Quiet) };

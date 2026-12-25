@@ -77,10 +77,12 @@ pub fn columns() -> Div {
     div().flex().size_full().min_h_0().gap(px(16.))
 }
 
-/// Without a width it takes the room that is left. What it holds may grow with `filled`.
+/// It scrolls once `scrolls` was called on it, after its last child. Without a width it takes the room that is left. What it holds may grow with `filled`.
 pub fn column(id: &'static str, width: Option<f32>) -> Stateful<Div> {
-    div().id(id).flex().flex_col().gap(px(16.)).h_full().overflow_y_scroll().map(|s| match width {
-        Some(width) => s.flex_none().w(px(width)),
+    // It reaches into the gap beside it, where its scrollbar stands clear of the cards.
+    let gutter = 10.;
+    div().id(id).flex().flex_col().gap(px(16.)).h_full().pr(px(gutter)).mr(px(-gutter)).map(|s| match width {
+        Some(width) => s.flex_none().w(px(width + gutter)),
         None => s.flex_1().min_w_0(),
     })
 }

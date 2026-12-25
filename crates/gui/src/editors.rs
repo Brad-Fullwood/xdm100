@@ -232,7 +232,7 @@ fn inside(app: &MicApp, step: Step, window: &Window, cx: &mut Context<MicApp>) -
                         .flex_none()
                         .gap_3()
                         .w(px(wide))
-                        .child(rule_plot(app, step).flex_1().min_h_0())
+                        .child(rule_plot(app, step).flex_1().min_h_0().max_h(px(wide * 1.15)))
                         .when(stacked, |s| s.child(sums(app, step))),
                 )
             })
@@ -314,8 +314,8 @@ fn sums(app: &MicApp, step: Step) -> Div {
     div()
         .flex()
         .flex_col()
-        .flex_none()
-        .h(px(SUMS - 12.0))
+        .flex_1()
+        .min_h(px(SUMS - 12.0))
         .justify_between()
         .p_3()
         .rounded_md()
@@ -810,7 +810,7 @@ pub fn rumble(app: &MicApp) -> Option<Div> {
             .bg(theme::well().opacity(0.62))
             .border_r_1()
             .border_color(theme::text().opacity(0.55))
-            .child(mark(format!("Rumble cut, under {freq:.0} Hz")).left(px(8.)).top(px(6.)).w(px(76.))),
+            .child(mark(format!("Rumble cut, under {freq:.0} Hz")).left(px(8.)).bottom(px(24.)).w(px(76.))),
     )
 }
 

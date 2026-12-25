@@ -1,6 +1,7 @@
 //! The parts every page is built from: dials, faders, lamps, LED meters, switches, buttons and
 //! menus.
 use crate::{
+    bar::Scrolls,
     app::MicApp,
     material,
     studio_view::Module,
@@ -81,9 +82,9 @@ impl Control {
             Self::Studio(_) => AMOUNT,
             Self::Try(module) => Spec {
                 label: match module {
-                    Module::Clean => "Noise removal",
+                    Module::Clean => "De-noise",
                     Module::Deess => "De-esser",
-                    Module::Steady => "Steady level",
+                    Module::Steady => "Steady",
                 },
                 default: 0.0,
                 ..AMOUNT
@@ -1086,7 +1087,6 @@ pub fn menu_and(
                 .flex()
                 .flex_col()
                 .max_h(px(420.))
-                .overflow_y_scroll()
                 .min_w(px(220.))
                 .max_w(px(420.))
                 .p_1()
@@ -1148,7 +1148,7 @@ pub fn menu_and(
                     anchored()
                         .anchor(Anchor::TopLeft)
                         .snap_to_window_with_margin(px(8.))
-                        .child(div().pt_1().child(list)),
+                        .child(div().pt_1().child(list.scrolls("menu-list"))),
                 )
                 .with_priority(1),
             )

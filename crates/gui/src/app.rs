@@ -1,5 +1,6 @@
 //! The window's state, and how it reacts to the service, the mouse and the keyboard.
 use crate::{
+    bar::Scrolls,
     calls_view, compare_view::Comparison,
     controls::{Control, Grab},
     dictation_view, find_view, firmware_view, header,
@@ -1827,9 +1828,6 @@ impl Render for MicApp {
             .flex_1()
             .min_h_0()
             // Columns scroll by themselves.
-            .when(!columns, |s| s.overflow_y_scroll())
-            .when(!columns && self.page == Page::Recordings, |s| s.track_scroll(&self.finding.page))
-            .when(!columns && self.page == Page::Calls, |s| s.track_scroll(&self.finding.calls))
             .child(
                 div()
                     .flex()
@@ -1840,7 +1838,15 @@ impl Render for MicApp {
                     .children(header::notices(self, cx))
                     // The Sound page fills the window, the others are as long as they need.
                     .child(if columns { page.flex_1().min_h_0() } else { page.flex_none().when(whole, |s| s.flex_grow_1()) }),
-            );
+            )
+            .when(!columns, |s| {
+                let id = self.page.name();
+                match self.page {
+                    Page::Recordings => s.scrolls_with(id, &self.finding.page),
+                    Page::Calls => s.scrolls_with(id, &self.finding.calls),
+                    _ => s.scrolls(id),
+                }
+            });
         div()
             .relative()
             .size_full()

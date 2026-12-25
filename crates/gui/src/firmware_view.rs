@@ -1,5 +1,6 @@
 //! The Settings page: what the mic runs and updating it in three steps, and what is set once.
 use crate::{
+    bar::Scrolls,
     app::{Confirm, MicApp, Page},
     controls::{Look, blocked, button, icon, lamp, note, on_rack, panel, plate, tip, title, toggle},
     dictation_view::SIZE,
@@ -118,19 +119,19 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let tall = page::tall(window);
     if width == Width::Middle {
         return page::columns()
-            .child(stand("settings-main", None, state.chain(sound).collect()).when(tall, |s| s.child(lately(app))))
-            .child(stand("settings-keys", Some(400.), help.into()));
+            .child(stand("settings-main", None, state.chain(sound).collect()).when(tall, |s| s.child(lately(app))).scrolls("settings-main"))
+            .child(stand("settings-keys", Some(400.), help.into()).scrolls("settings-keys"));
     }
-    let state = stand("settings-main", None, state.collect()).child(lately(app));
+    let state = stand("settings-main", None, state.collect()).child(lately(app)).scrolls("settings-main");
     if tall {
         // Two columns down to the edge, not wider than their lines are read well.
         let settings = sound.into_iter().chain(help).collect();
-        return page::columns().max_w(px(2100.)).mx_auto().child(state).child(stand("settings-sound", None, settings));
+        return page::columns().max_w(px(2100.)).mx_auto().child(state).child(stand("settings-sound", None, settings).scrolls("settings-sound"));
     }
     page::columns()
         .child(state)
-        .child(stand("settings-sound", None, sound.into()))
-        .child(stand("settings-keys", Some(440.), help.into()))
+        .child(stand("settings-sound", None, sound.into()).scrolls("settings-sound"))
+        .child(stand("settings-keys", Some(440.), help.into()).scrolls("settings-keys"))
 }
 
 /// What the program in the background wrote down, newest first, in the room that is left.
@@ -164,10 +165,10 @@ fn lately(app: &MicApp) -> Div {
                 .py_1()
                 .rounded_md()
                 .bg(theme::well())
-                .overflow_y_scroll()
                 .text_size(px(14.5))
                 .children(lines)
-                .when(empty, |s| s.child(note("Nothing was written down."))),
+                .when(empty, |s| s.child(note("Nothing was written down.")))
+                .scrolls("lately"),
         )
 }
 
@@ -350,6 +351,8 @@ fn keys(app: &MicApp, folds: bool, cx: &mut Context<MicApp>) -> Div {
         .child(row("Mute and unmute", &["Ctrl", "M"]))
         .child(row("Find a sound, a page or something said", &["Ctrl", "K"]))
         .child(row("The pages, from top to bottom", &["Ctrl", "1 to 7"]))
+        .child(row("Play a pad, on its page or the mixer", &["1 to 8"]))
+        .child(row("Mark this moment of a call, on its page", &["M"]))
         .child(row("Undo a change to your sound", &["Ctrl", "Z"]))
         .child(row("Do it again", &["Ctrl", "Shift", "Z"]))
         .child(row("Next control", &["Tab"]))

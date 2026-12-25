@@ -12,7 +12,7 @@ use gpui::{
     App, Bounds, Context, Div, FontWeight, Hsla, Pixels, Role, SharedString, Stateful, Toggled, Window, canvas, div, fill, point,
     prelude::*, px, relative, size,
 };
-use xdm100_core::{ipc::Request, protocol::Firmware};
+use xdm100_core::{ipc::Request, protocol::Firmware, words::Dictation};
 
 /// Under this width the rail has no words and the strip leaves out what is only nice to have.
 const NARROW: f32 = 1100.0;
@@ -412,6 +412,7 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 })
         })
         .children(effects(app, small, cx))
+        .children(running(app, small || tight(window), cx))
         .child(who(app, small, if huge(window) { 420. } else if roomy(window) { 150. } else { 0. }, cx))
         .child(sound(app, small, cx))
         // The Library has a large one of its own.
@@ -519,6 +520,28 @@ fn effects(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Option<Statef
         .min_h(px(38.))
         .tooltip(tip(format!("Everyone hears you with: {}. Click to turn it off.", on.join(", ")))),
     )
+}
+
+/// What goes on from another page and would be forgotten there: dictation and pads that play. A click stops it.
+fn running(app: &MicApp, short: bool, cx: &mut Context<MicApp>) -> Vec<Stateful<Div>> {
+    let pill = |id: &'static str, glyph: &'static str, words: String, hint: &'static str, stop: Request, cx: &mut Context<MicApp>| {
+        button(id, Some(glyph), if short { String::new() } else { words.clone() }, Look::Lit(theme::live()), cx, move |app, _, _| app.send(stop.clone()))
+            .aria_label(words)
+            .min_h(px(38.))
+            .tooltip(tip(hint))
+    };
+    let dictates = app.page != Page::Dictation && matches!(app.state.words.dictation, Dictation::Starting | Dictation::Listening);
+    let pads = app.state.pad_status.values().filter(|s| s.active || s.preview).count();
+    let pads = if matches!(app.page, Page::Pads | Page::Mixer) { 0 } else { pads };
+    let mut all = vec![];
+    if dictates {
+        all.push(pill("stop-dictating", "keyboard", "Dictating".into(), "It writes down what you say. Click to stop.", Request::Dictate(false), cx));
+    }
+    if pads > 0 {
+        let words = if pads == 1 { "A pad is on".to_owned() } else { format!("{pads} pads are on") };
+        all.push(pill("stop-playing", "square", words, "Pads are on. Click to stop them all.", Request::PadStopAll, cx));
+    }
+    all
 }
 
 /// The call going on, or the programs that listen.

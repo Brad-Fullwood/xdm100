@@ -1,4 +1,5 @@
 //! Voice set-up: it listens to the room and to the voice, and says what it heard and changed.
+use crate::bar::Scrolls;
 use crate::{
     app::{Confirm, InputField, MicApp},
     chart::{Frame, Row, key},
@@ -65,7 +66,11 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
             .child(says("Working out your sound", "This takes a second.", small))
             .child(lights("Working out your sound", 1.0, "Nearly done".into()))
             .child(levels(app, "Your voice, live", false, small, false)),
-        Tune::Done(report) => done(app, report, small, wide, window, cx),
+        Tune::Done(report) if small => done(app, report, small, wide, window, cx),
+        // A low window has less room than the findings need.
+        Tune::Done(report) => div().flex().flex_col().child(
+            done(app, report, small, wide, window, cx).id("tune-done").flex_1().min_h_0().scrolls("tune-done"),
+        ),
         Tune::Failed(why) => sheet(0, small, wide, cx)
             .child(says("That did not work", why.clone(), small))
             .child(
@@ -351,7 +356,7 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
         _ => "The new sound is on now.".into(),
     };
     let (head, words) = match poor {
-        0 => ("Your mic is set up for your voice", format!("{on} This is what it heard and what it did.")),
+        0 => (if app.kept.is_some() { "Your new sound is ready" } else { "Your mic is set up for your voice" }, format!("{on} This is what it heard and what it did.")),
         _ => ("Set up, with something for you to change", format!("{on} What needs you is marked red.")),
     };
     let across = if small { 1 } else { 2 };

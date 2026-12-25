@@ -1,6 +1,7 @@
 //! The Voice page: a recording of the voice as a landscape, the studio sound to try on it, and what it
 //! says about the voice.
 use crate::{
+    bar::Scrolls,
     app::MicApp,
     controls::{
         Control, DIAL_WIDTH, Look, blocked, button, choices, dial_in, duration, icon, lamp, menu, note, on_plate,
@@ -78,7 +79,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     }
     page::columns()
         .child(recordings_view::library_column(app, window, cx))
-        .child(page::column("voice-main", None).child(page::filled(lab)))
+        .child(page::column("voice-main", None).child(page::filled(lab)).scrolls("voice-main"))
 }
 
 /// Seconds between two words that start a new phrase under the landscape.
@@ -635,7 +636,8 @@ fn sounds(app: &MicApp, small: bool, side: f32, cx: &mut Context<MicApp>) -> Div
     let study = lab.study.as_deref();
     let fitted = study.and_then(|s| s.fitted.clone());
     let presets = presets(app);
-    let skin = on_plate();
+    // As recorded, nothing here is heard.
+    let skin = on_plate().lit(lab.processed);
     let module = |module: Module| {
         let amount = module.read(&lab.studio);
         (Control::Try(module), if lab.studio.on && amount.on { amount.amount } else { 0.0 })
@@ -800,7 +802,7 @@ fn list(study: &Study) -> Vec<Reading> {
             name: "Noise",
             says: format!(
                 "{kind} Your voice is {raw:.0} dB louder than the noise, and {clean:.0} dB with studio sound.{}",
-                if clean < raw - 0.5 { " Turn up Noise removal: the other steps lift the noise too." } else { "" }
+                if clean < raw - 0.5 { " Turn up De-noise: the other steps lift the noise too." } else { "" }
             ),
             marks: vec![(along(raw, 5.0, 75.0), before()), (along(clean, 5.0, 75.0), after())],
             range: None,

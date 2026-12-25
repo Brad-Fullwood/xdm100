@@ -1,6 +1,7 @@
 //! The Sound page: every step the voice passes, in its true order, with the light running through
 //! them. Under it the mic, the editor of the open step, and the saved sounds.
 use crate::{
+    bar::Scrolls,
     app::{Confirm, InputField, MicApp},
     controls::{Look, blocked, button, choices, format as shown, icon, note, on_rack, panel, tip, title, toggle},
     compare_view, editors,
@@ -353,7 +354,7 @@ pub fn row_height(app: &MicApp, window: &Window) -> f32 {
         (true, false) => BAR + 16.0,
         (true, true) => voice_height(window) + 16.0,
     };
-    (page_height(window) - under).max(500.0)
+    (page_height(window) - under).max(494.0)
 }
 
 /// Whether the live voice stands open under the open step.
@@ -794,7 +795,12 @@ pub fn briefly(step: Step, now: &str) -> (&'static str, String) {
         "None listens" => "None".into(),
         "Call on other mic" => "Other mic".into(),
         "Hear nothing" => "Silent".into(),
-        _ => now.trim_end_matches(" hears").replace(" and ", "/"),
+        // The colour and the lights say that it is a cut.
+        _ => match now.strip_prefix("Cuts ") {
+            Some("0 dB") => "0 dB".into(),
+            Some(cut) => format!("\u{2212}{cut}"),
+            None => now.trim_end_matches(" hears").replace(" and ", "/"),
+        },
     };
     (name, if step == Step::Equaliser { now.trim_end_matches(" dB").into() } else { now })
 }
@@ -866,7 +872,7 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
     let (base, changed) = app.sound_name();
     let tight = !small && header::tight(window);
     let list = div().id("sounds").flex().flex_col().gap(px(5.));
-    let mut list = if small { list } else { list.flex_shrink_1().max_h_full().min_h(px(130.)).overflow_y_scroll() };
+    let mut list = if small { list } else { list.flex_shrink_1().max_h_full().min_h(px(130.)) };
     let names = app.sound_names();
     // Where nothing stands under the list, its rows take some of the room.
     let left = row_height(app, window) - 100.0 - 58.0 * names.len() as f32;
@@ -928,7 +934,7 @@ fn sounds(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) 
                     })),
             )
         })
-        .child(list)
+        .child(if small { list } else { list.scrolls("sounds") })
         // On a laptop the tiles over it say the same, and the list needs the height.
         .when(xdm && if small { f32::from(window.viewport_size().height) > 1380.0 } else { !header::low(window) }, |s| s.child(inside(app, &base, cx)))
         .when(xdm && !small && left > 520.0 && app.step != Step::Out, |s| s.child(does(app)))
@@ -945,7 +951,7 @@ fn does(app: &MicApp) -> Div {
         .pt(px(8.))
         .border_t_1()
         .border_color(theme::line())
-        .child(title("What it did, last 8 seconds", 18.))
+        .child(title("What the steps did, last 8 s", 18.))
         .children(editors::outcome(app).map(|(name, numbers, words)| {
             div()
                 .child(div().flex().items_center().justify_between().gap_2().child(title(name, 16.)).child(div().text_size(px(14.)).whitespace_nowrap().child(numbers)))
