@@ -493,9 +493,20 @@ pub fn dial_beside(control: Control, value: Option<f64>, diameter: f32, skin: Sk
         .into_any_element()
 }
 
+fn dial_text(control: Control, value: Option<f64>) -> String {
+    let spec = control.spec();
+    match (value, control) {
+        (Some(v), _) => format(&spec, v),
+        // A failed PipeWire read tells us nothing about whether the mic is live.
+        (None, Control::Gain) => "Unknown".into(),
+        // An effect that is off starts from here.
+        (None, Control::Voice(_) | Control::PadVoice(_)) => format(&spec, spec.default),
+        _ => "off".into(),
+    }
+}
+
 /// The number of a dial. A click on it lets one be typed.
 fn value_of(control: Control, value: Option<f64>, skin: Skin, cx: &mut Context<MicApp>) -> Stateful<Div> {
-    let spec = control.spec();
     div()
         .id("value")
         .debug_selector(move || format!("{control:?}-value"))
@@ -514,12 +525,7 @@ fn value_of(control: Control, value: Option<f64>, skin: Skin, cx: &mut Context<M
                     app.type_value(control, value, event.position(), window, cx);
                 }))
         })
-        .child(match (value, control) {
-            (Some(v), _) => format(&spec, v),
-            // An effect that is off starts from here.
-            (None, Control::Voice(_) | Control::PadVoice(_)) => format(&spec, spec.default),
-            _ => "off".into(),
-        })
+        .child(dial_text(control, value))
 }
 
 const CAP: f32 = 26.0;
@@ -1306,6 +1312,13 @@ mod tests {
         for spec in [&hertz, &level] {
             assert!((read(spec, &format(spec, spec.default)).unwrap() - spec.default).abs() < 0.06);
         }
+    }
+
+    #[test]
+    fn unreadable_mic_gain_is_not_off() {
+        assert_eq!(dial_text(Control::Gain, None), "Unknown");
+        assert_eq!(dial_text(Control::Gain, Some(36.)), "36.0 dB");
+        assert_eq!(dial_text(Control::MonitorLevel, None), "off");
     }
 
     #[test]

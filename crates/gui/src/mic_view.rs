@@ -56,7 +56,8 @@ pub fn input(app: &MicApp, xdm: bool, small: bool, low: bool, tall: bool, cx: &m
         _ => verdict(app),
     };
     let able = match (&app.assist, app.gain) {
-        _ if app.gain.is_none() || app.state.mic.is_none() => on_paint(blocked("assist", "Set gain", "Connect the mic first")),
+        _ if app.state.mic.is_none() => on_paint(blocked("assist", "Set gain", "Connect the mic first")),
+        (_, None) => on_paint(blocked("assist", "Set gain", "Waiting for PipeWire to report the mic gain")),
         _ if app.muted() => on_paint(blocked("assist", "Set gain", "Unmute the mic first")),
         (Assist::Listening, _) => on_paint(blocked("assist", "Listening", "Keep talking")),
         _ => button("assist", Some("wand"), "Set gain", Look::InkChosen, cx, |app, _, cx| {

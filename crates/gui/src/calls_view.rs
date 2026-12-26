@@ -147,8 +147,8 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .tooltip(tip("Close call settings")),
         ))
     });
-    let list = history(app, small, window, cx);
-    let list = if small || app.past_calls.is_empty() { list.flex_none() } else { filled(list) };
+    // The column owns scrolling. Keep the card at the height of the visible results.
+    let list = history(app, small, window, cx).flex_none();
     let mut main = page::stack().when(!small, |s| s.gap(px(16.)));
     // A low window has this in one line above the list instead.
     if app.call.is_none() && !empty && (small || !header::low(window)) {
@@ -1004,7 +1004,7 @@ fn history(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>)
                     })),
             )
     });
-    let page = panel().children(now).children(none);
+    let page = panel().debug_selector(|| "past-calls-panel".into()).children(now).children(none);
     if let Some(why) = &app.history_error {
         return page.child(title("Couldn’t load past calls", 18.)).child(note(why.clone())).child(retry(cx));
     }

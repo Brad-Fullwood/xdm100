@@ -323,6 +323,56 @@ fn find_has_room_for_its_hint_until_typing_starts(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn short_history_panels_end_after_the_last_item(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Calls);
+    cx.simulate_resize(size(px(2196.), px(1648.)));
+    let call = |started_unix| PastCall {
+        app: "Teams".into(),
+        name: format!("Review {started_unix}"),
+        started_unix,
+        secs: 75.,
+        talk: talk(),
+        ..PastCall::default()
+    };
+    tell(&app, cx, Event::PastCalls(vec![call(1)]));
+    check_short_panel(cx, "past-calls-panel", "call-0");
+    tell(&app, cx, Event::PastCalls((1..=48).map(call).collect()));
+    app.update(cx, |app, cx| {
+        app.all_calls = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert!(app.finding.call_history.max_offset().y > px(0.)));
+    click(cx, "call-search");
+    cx.simulate_input("Review 48");
+    cx.run_until_parked();
+    check_short_panel(cx, "past-calls-panel", "call-47");
+}
+
+#[gpui::test]
+fn short_recording_panels_end_after_the_last_item(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Recordings);
+    cx.simulate_resize(size(px(3052.), px(1648.)));
+    tell(&app, cx, Event::Recordings(vec![recording("One", 1)]));
+    check_short_panel(cx, "recordings-panel", "recording-0");
+    let recordings = (1..=48).map(|n| recording(&format!("Recording {n}"), n)).collect();
+    tell(&app, cx, Event::Recordings(recordings));
+    assert!(cx.debug_bounds("recordings-panel").unwrap().bottom() > px(1648.));
+    click(cx, "library-search");
+    // Two characters filter titles without adding transcript results after the last row.
+    cx.simulate_input("48");
+    cx.run_until_parked();
+    check_short_panel(cx, "recordings-panel", "recording-47");
+}
+
+fn check_short_panel(cx: &mut VisualTestContext, panel: &'static str, row: &'static str) {
+    let card = cx.debug_bounds(panel).unwrap();
+    let last = cx.debug_bounds(row).unwrap();
+    let gap = card.bottom() - last.bottom();
+    assert!(gap >= px(0.) && gap <= px(32.), "{panel} has {gap:?} after {row}");
+}
+
+#[gpui::test]
 fn the_voice_fills_a_tall_call_without_history(cx: &mut TestAppContext) {
     let (app, _, cx) = open(cx, OLD, Page::Calls);
     for width in [2196., 3052.] {

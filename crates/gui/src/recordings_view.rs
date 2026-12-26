@@ -123,7 +123,7 @@ fn wave_height(app: &MicApp, width: Width, window: &Window) -> f32 {
 pub fn library_column(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Stateful<Div> {
     page::column("library-list", Some(340.))
         .child(recorder(app, false, cx).flex_none())
-        .child(shelf(app, false, window, cx).map(|s| if page::tall(window) { filled(s) } else { s.flex_none() }))
+        .child(shelf(app, false, window, cx).flex_none())
         .scrolls("library-list")
 }
 
@@ -929,6 +929,7 @@ fn shelf(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -
     let some = app.recordings.len() > 1;
     let said = said_view::render(app, !found.is_empty(), cx);
     panel()
+        .debug_selector(|| "recordings-panel".into())
         .when(some, |s| {
             s.child(
                 div()
