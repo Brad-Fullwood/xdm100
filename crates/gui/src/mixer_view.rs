@@ -309,7 +309,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
 
 fn pads(app: &MicApp, high: f32, across: u8, cx: &mut Context<MicApp>) -> Div {
     let head = div().flex().items_center().gap_3().child(title("Pads", 22.)).child(note("Keys 1 to 8").max_w_full().flex_1()).child(pads_view::stop(app, false, cx));
-    panel().flex_none().child(head).child(pads_view::grid(app, high, across, false, cx))
+    panel().flex_none().child(head).child(pads_view::grid(app, high, across, false, false, cx))
 }
 
 /// Between these widths eight channels are too narrow to read, so one that nothing plays into folds away. In any other
@@ -780,7 +780,7 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
     let link = if !included && echoes(&source, mix) {
         Some(
             div().id(format!("no-echo-{index}")).debug_selector(move || format!("no-echo-{index}")).w_full().h(px(LINK_LINE - 8.)).flex().items_center().justify_center()
-                .text_size(px(12.5)).text_color(theme::dim()).whitespace_nowrap().child("Would echo")
+                .text_size(px(12.5)).text_color(theme::dim()).whitespace_nowrap().child("Locked")
                 .tooltip(tip("Callers would hear their own voices, so this channel stays out of what they get.")),
         )
     } else if !included {
@@ -912,7 +912,9 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
         .child(numbers)
         .child(keys.w_full())
         .children(link_row)
-        .child(div().text_size(px(13.)).line_height(px(15.)).text_color(theme::dim()).child(if echoes(&channel.source, Mix::Chat) { "A call would echo" } else { "Goes to" }))
+        .child(div().text_size(px(13.)).line_height(px(15.)).text_color(theme::dim())
+            .when(echoes(&channel.source, Mix::Chat), |s| s.debug_selector(move || format!("echo-reason-{index}")))
+            .child(if echoes(&channel.source, Mix::Chat) { "A call would echo" } else { "Goes to" }))
         .child(goes_to(app, index, fit, cx).when(idle, |s| s.opacity(0.6)))
         .when(fit.lane > 0., |s| s.child(lane(app, index, fit.lane)));
     div()

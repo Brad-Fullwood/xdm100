@@ -191,7 +191,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
     if !low {
         top.push(banks(app, small, false, cx));
     }
-    let pads = grid(app, high, PADS_PER_BANK / 2, true, cx);
+    let pads = grid(app, high, PADS_PER_BANK / 2, true, small, cx);
     let edit = editor(app, picture, width, cards, window, cx);
     let page = || page::column("pads-page", None).when(low, |s| s.gap(px(10.)));
     match width {
@@ -215,7 +215,7 @@ pub fn render(app: &MicApp, window: &mut Window, cx: &mut Context<MicApp>) -> Di
                     .scrolls_with("pads-page", &app.pads_fit.scroll),
             )
             .child(
-                page::column("pads-side", Some(if header::huge(window) { 620. } else if big { 460. } else { 380. }))
+                page::column("pads-side", Some(if header::huge(window) { 620. } else if big { 580. } else { 380. }))
                     .child(heard(app, false, cx).flex_none())
                     .child(ready_cards(app, if big { Cards::High } else { Cards::Rows }, cx).flex_none())
                     .children(aside)
@@ -244,7 +244,7 @@ fn others(app: &MicApp, across: u16, cx: &mut Context<MicApp>) -> Div {
             .child(div().flex_1())
             .child(open);
         div().flex().flex_col().gap(px(10.)).child(head)
-            .child(div().grid().grid_cols(across).gap(px(8.)).children(all.map(|id| div().flex().min_w_0().child(pad(app, id, SMALL_PAD, None, false, cx)))))
+            .child(div().grid().grid_cols(across).gap(px(8.)).children(all.map(|id| div().flex().min_w_0().child(pad(app, id, SMALL_PAD, None, false, true, cx)))))
     }))
 }
 
@@ -610,13 +610,13 @@ fn banks(app: &MicApp, small: bool, brief: bool, cx: &mut Context<MicApp>) -> Di
 }
 
 /// Each pad has the number of its key. With `edits` it can be chosen and changed too.
-pub fn grid(app: &MicApp, high: f32, across: u8, edits: bool, cx: &mut Context<MicApp>) -> Div {
+pub fn grid(app: &MicApp, high: f32, across: u8, edits: bool, narrow: bool, cx: &mut Context<MicApp>) -> Div {
     let mut rows = div().flex().flex_col().gap(px(10.)).p(px(12.)).rounded_xl().bg(theme::well());
     for row in 0..PADS_PER_BANK / across {
         let mut line = div().flex().gap(px(10.));
         for column in 0..across {
             let place = row * across + column;
-            line = line.child(pad(app, app.bank * PADS_PER_BANK + place, high, Some(place + 1), edits, cx));
+            line = line.child(pad(app, app.bank * PADS_PER_BANK + place, high, Some(place + 1), edits, narrow, cx));
         }
         rows = rows.child(line);
     }
@@ -646,7 +646,7 @@ fn part_of(sound: &PadSound, from: f64, to: f64) -> Vec<f32> {
 
 /// A rubber pad. It fills with its own colour while its sound plays, and glows while an effect is on. Without a `key`
 /// it is of a bank that is not open, and pressing it leaves the open one where it is.
-fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, cx: &mut Context<MicApp>) -> impl IntoElement + use<> {
+fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, narrow: bool, cx: &mut Context<MicApp>) -> impl IntoElement + use<> {
     let slot = app.pads.get(&id);
     let status = app.state.pad_status.get(&id).copied().unwrap_or_default();
     let selected = edits && app.selected_pad == id;
@@ -701,7 +701,8 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, cx: &mut C
     };
     // Keep the waveform or effect emblem even at laptop height by moving the name up beside the key.
     let low = high < 128.0;
-    let picture = (high >= 128. || (high >= 84. && (span.is_some() || (slot.is_some() && sample.is_none())))).then(|| {
+    let compact = low && narrow;
+    let picture = (!compact && (high >= 128. || (high >= 84. && (span.is_some() || (slot.is_some() && sample.is_none()))))).then(|| {
         let area = div().flex_1().min_h_0().w_full().flex().items_center();
         match (slot, sound.zip(span)) {
             (_, Some((sound, (from, to)))) => {
@@ -714,7 +715,9 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, cx: &mut C
             _ => area,
         }
     });
-    let name = |size: f32| title(slot.map_or("Free".to_owned(), |p| p.name.clone()), size).truncate();
+    let name = |size: f32| title(slot.map_or("Free".to_owned(), |p| p.name.clone()), size)
+        .debug_selector(move || format!("pad-name-{id}"))
+        .map(|s| if compact { s.line_clamp(2) } else { s.truncate() });
     let selector = format!("pad-{id}");
     let corner = key.map(|key| {
         div()
@@ -795,18 +798,18 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, cx: &mut C
                 .children(corner)
                 // An effect has its picture large in the middle, and once is enough. On a low pad the name needs the
                 // room, and its wave shows that it is a sound.
-                .when(broken || slot.is_none() || (sample.is_some() && !low) || picture.is_none(), |s| s.child(icon(
+                .when(!compact && (broken || slot.is_none() || (sample.is_some() && !low) || picture.is_none()), |s| s.child(icon(
                     if broken { "triangle-alert" } else { slot.map_or("plus", |p| action_glyph(&p.action)) },
                     20.,
                     if broken { theme::amber() } else if slot.is_none() { text } else { accent },
                 )))
                 // A low pad has its name on the first line.
-                .child(div().flex_1().min_w_0().when(low, |s| s.child(name(if key.is_some() && edits { 17. } else { 19. }))))
+                .child(div().flex_1().min_w_0().when(low && !compact, |s| s.child(name(if key.is_some() && edits { 17. } else { 19. }))))
                 .when(on && !low, |s| {
                     s.child(title(if status.preview { "Preview" } else if playing { "Playing" } else { "On" }, 17.).min_w_0().truncate())
                 })
                 // A voice or mixer pad stays on until the next press, so its light is there while it is off too.
-                .when(slot.is_some() && sample.is_none(), |s| s.child(lamp(on, accent, 11.)))
+                .when(key.is_some() && slot.is_some() && sample.is_none(), |s| s.child(lamp(on, accent, 11.)))
                 .when(on && !status.preview && sample.is_some(), |s| {
                     s.child(
                         div()
@@ -860,16 +863,19 @@ fn pad(app: &MicApp, id: u8, high: f32, key: Option<u8>, edits: bool, cx: &mut C
                     )
                 }),
         )
+        .when(compact, |s| s.child(name(16.).flex_none()))
         .children(picture)
         .child(
             div()
                 .flex_none()
                 .when(!low, |s| s.child(name(if high < 180.0 { 19. } else { 23. })))
-                .child(if playing && !low {
+                .child(div().flex().items_center().gap_1()
+                    .when(key.is_none() && slot.is_some() && sample.is_none(), |s| s.child(lamp(on, accent, 9.)))
+                    .child(if playing && !low {
                     title(story, 22.).truncate()
                 } else {
-                    div().text_size(px(13.5)).map(|s| if edits { s.truncate() } else { s.line_clamp(2) }).when(broken, |s| s.text_color(theme::amber())).child(story)
-                }),
+                    div().text_size(px(13.5)).map(|s| if edits || compact { s.truncate() } else { s.line_clamp(2) }).when(broken, |s| s.text_color(theme::amber())).child(story)
+                })),
         )
         .when(on && sample.is_some(), |s| {
             s.child(

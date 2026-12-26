@@ -182,7 +182,7 @@ fn before(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         let list = list.gap_4()
             .child(sayings(!small))
             .child(example(roomy, if page::tall(window) { 1.0 } else if roomy { 0.85 } else { 0.75 }).flex_none());
-        return panel.child(title("Say it while you dictate", 22.)).child(scrolls(list));
+        return panel.max_w(px(1040.)).child(title("Say it while you dictate", 22.)).child(scrolls(list));
     }
     let query = query(app);
     let count = others(words).count();
@@ -566,13 +566,11 @@ fn sheet(app: &MicApp, empty: bool, window: &Window, cx: &mut Context<MicApp>) -
         })
         .tooltip(tip("Forget these passages. Text already typed or pasted elsewhere stays."))
     });
-    // First, so that it stays where it is while the other is gone.
-    let tools = div().flex().flex_wrap().items_center().gap_2()
-        .child(
+    let head = head.children(clear);
+    let tools = div().flex().child(
             copy_button(app, "copy-passages", "Copy all", Look::Ink, cx, |app| joined(&app.state.words))
                 .tooltip(tip("Copy all the passages in the order you spoke them.")),
-        )
-        .children(clear);
+        );
     let size = match width {
         Width::Large if header::huge(window) => 40.,
         Width::Large if page::tall(window) => 32.,
@@ -930,6 +928,7 @@ fn example(roomy: bool, scale: f32) -> Div {
     div()
         .flex()
         .flex_wrap()
+        .max_w(px(1000.))
         .debug_selector(|| "dictate-example".into())
         .gap(px(24.))
         .child(side("You say").child(said))

@@ -178,3 +178,21 @@ fn the_pads_and_the_mixer_give_up_height_until_nothing_is_cut(cx: &mut TestAppCo
     }
     assert!(cut.is_empty(), "{cut:?}");
 }
+
+#[gpui::test]
+fn a_short_pad_uses_its_whole_width_for_the_name(cx: &mut TestAppContext) {
+    let (app, _, cx) = with_sound(cx);
+    app.update(cx, |app, cx| {
+        let pad = app.pads.get_mut(&0).unwrap();
+        pad.name = "Opening song".into();
+        let other = pad.clone();
+        app.pads.insert(8, other);
+        cx.notify();
+    });
+    for (w, h, slot, label) in [(2196., 1648., "pad-8", "pad-name-8"), (760., 540., "pad-0", "pad-name-0")] {
+        cx.simulate_resize(size(px(w), px(h)));
+        cx.run_until_parked();
+        let (pad, name) = (cx.debug_bounds(slot).unwrap(), cx.debug_bounds(label).unwrap());
+        assert!(name.size.width >= pad.size.width - px(20.) && name.bottom() <= pad.bottom(), "{name:?} in {pad:?}");
+    }
+}

@@ -65,3 +65,18 @@ fn the_settings_keep_their_controls_at_every_size(cx: &mut TestAppContext) {
         assert_eq!(on_screen(cx, "show-keys"), height < 920. || width < 1000., "folded keys at {width}");
     }
 }
+
+#[gpui::test]
+fn the_example_stays_together_and_clear_stands_away_from_copy(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Dictation);
+    words_state(&app, cx, |w| w.model = Model::Ready);
+    for width in [2196., 3052.] {
+        cx.simulate_resize(size(px(width), px(1648.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("dictate-example").unwrap().size.width <= px(1000.));
+    }
+    said(&app, cx);
+    let clear = cx.debug_bounds("clear-words").unwrap();
+    let copy = cx.debug_bounds("copy-passages").unwrap();
+    assert!(clear.left() > copy.right() + px(500.) && clear.bottom() <= copy.top());
+}
