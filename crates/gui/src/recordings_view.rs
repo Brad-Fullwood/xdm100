@@ -424,8 +424,8 @@ pub fn head(app: &MicApp, entry: Option<&RecordingEntry>, between: Vec<Div>, win
             .flex()
             .items_center()
             .gap_2()
-            .child("Delete it for good?")
-            .child(button("delete-yes", None, "Delete", Look::Lit(theme::red()), cx, move |app, _, cx| {
+            .child("Move it to the Trash?")
+            .child(button("delete-yes", None, "Move it", Look::Lit(theme::red()), cx, move |app, _, cx| {
                 app.confirm = None;
                 app.send(Request::DeleteRecording(doomed.clone()));
                 cx.notify();
@@ -457,7 +457,7 @@ pub fn head(app: &MicApp, entry: Option<&RecordingEntry>, between: Vec<Div>, win
                     app.confirm = Some(Confirm::DeleteRecording(doomed.clone()));
                     cx.notify();
                 })
-                .tooltip(tip("Delete this recording")),
+                .tooltip(tip("Move this recording to the Trash")),
             )
     };
     let others = (crate::header::narrow(window) && app.page == Page::Recordings && app.recordings.len() > 1).then(|| {

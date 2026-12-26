@@ -846,8 +846,9 @@ impl Service {
                     // It ends first, or it would go on without its files. The list goes out when that is done.
                     audio.record_discard();
                 } else {
-                    if let Err(e) = recording::delete_recording(&dir) {
-                        self.request_error = Some(format!("{e:#}"));
+                    match recording::trash_recording(&dir) {
+                        Ok(()) => println!("Recording moved to the Trash: {}", dir.display()),
+                        Err(e) => self.request_error = Some(format!("{e:#}")),
                     }
                     self.send_recordings();
                 }

@@ -78,6 +78,8 @@ fn open(
             ..State::default()
         };
         app.receive(Update::Service(Event::State(state)), cx);
+        app.receive(Update::Service(Event::Call(None)), cx);
+        app.receive(Update::Service(Event::PastCalls(Vec::new())), cx);
         app.receive(Update::Gain(Some(30.0)), cx);
         app.open_page(page, cx);
     });
@@ -1312,6 +1314,42 @@ fn what_happens_in_a_call_is_chosen(cx: &mut TestAppContext) {
     assert_eq!(last_calls(&sent).preset, None);
     // What the service says does not take the change back.
     app.read_with(cx, |app, _| assert!(app.calls.pause_music));
+}
+
+#[gpui::test]
+fn calls_says_nothing_before_the_service_answers(cx: &mut TestAppContext) {
+    let (app, _sent, cx) = open(cx, OLD, Page::Calls);
+    app.update(cx, |app, cx| app.receive(Update::Connected(false), cx));
+    for (width, height) in [(3052., 1648.), (1280., 800.), (760., 540.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        assert!(on_screen(cx, "calls-waiting") && !on_screen(cx, "call-music"), "at {width}");
+    }
+    app.update(cx, |app, cx| app.receive(Update::Connected(true), cx));
+    cx.simulate_resize(size(px(3052.), px(1648.)));
+    cx.run_until_parked();
+    assert!(on_screen(cx, "calls-waiting"), "writing ListCalls is not an answer");
+    tell(&app, cx, Event::Call(None));
+    assert!(on_screen(cx, "calls-waiting"), "still waiting for history");
+    tell(&app, cx, Event::PastCalls(vec![]));
+    assert!(!on_screen(cx, "calls-waiting"));
+    // The choice stands near its name, however wide the window is.
+    let [music, sound] = ["call-music", "call-sound"].map(|id| cx.debug_bounds(id).expect(id));
+    assert!(sound.right() - music.left() < px(800.), "{sound:?} from {music:?}");
+}
+
+#[gpui::test]
+fn calls_drops_stale_live_controls_on_disconnect(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Calls);
+    tell(&app, cx, Event::Call(Some(Call { app: "Teams".into(), notes: true, ..Call::default() })));
+    assert!(!on_screen(cx, "calls-waiting"));
+    app.update(cx, |app, cx| app.receive(Update::Connected(false), cx));
+    cx.run_until_parked();
+    assert!(on_screen(cx, "calls-waiting"));
+    app.read_with(cx, |app, _| assert!(app.call.is_none()));
+    app.update(cx, |app, cx| app.receive(Update::Connected(true), cx));
+    tell(&app, cx, Event::Call(Some(Call { app: "Zoom".into(), ..Call::default() })));
+    assert!(!on_screen(cx, "calls-waiting"), "a real call takes priority over loading history");
 }
 
 #[gpui::test]

@@ -247,6 +247,7 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
     let muted = app.muted();
     let words = |text: &str| div().text_size(px(11.5)).line_height(px(14.)).whitespace_nowrap().text_color(theme::dim()).child(text.to_owned());
     // An empty half looks like silence, so it says how much there is yet.
+    let levels_count = levels.len();
     let filling = (there && levels.len() < history::HALVES).then(|| format!("Last {} s", levels.len() / 2));
     div()
         .id("minute")
@@ -291,7 +292,7 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
                 }))
             })
             .when_some(state.filter(|_| wide <= 400.0), |s, (colour, name)| s.child(words(name).text_color(colour))),
-        ).when(wide > 400.0, |s| s.child(words("30 seconds ago"))).child(words("Now")))
+        ).when(wide > 400.0, |s| s.child(words("30 seconds ago").when(there && levels_count < history::HALVES / 2, |s| s.invisible()))).child(words("Now")))
 }
 
 /// Its page, picture and name, and whether it is open. What goes on there now stands in the strip.

@@ -542,6 +542,11 @@ fn line(app: &MicApp, found: &Finding, small: bool) -> Div {
         [step] if !matches!(grade, "Needs you" | "Could be better") => became(app, *step).map_or(grade.into(), Into::into),
         _ => grade.into(),
     };
+    // A long one beside the words would press them into a narrow column.
+    let under = grade.chars().count() > 28;
+    let change = div().text_size(px(13.5)).line_height(px(21.)).text_color(colour).child(grade.clone());
+    let edge = px(if small { 85. } else { 97. });
+    let (beside, below) = if under { (None, Some(change.pl(edge))) } else { (Some(change.flex_none()), None) };
     let id = format!("found-{}", found.what.to_lowercase().replace(' ', "-"));
     let selector = id.clone();
     div()
@@ -560,10 +565,11 @@ fn line(app: &MicApp, found: &Finding, small: bool) -> Div {
                 .child(div().flex_none().pt(px(5.)).child(lamp(true, colour, 11.)))
                 .child(title(SharedString::from(found.what.clone()), 17.).line_height(px(21.)).flex_none().w(px(if small { 66. } else { 78. })))
                 .child(div().flex_1().min_w_0().text_size(px(14.)).line_height(px(21.)).child(found.heard.clone()))
-                .child(div().flex_none().text_size(px(13.5)).line_height(px(21.)).text_color(colour).child(grade.clone())),
+                .children(beside),
         )
+        .children(below)
         .when(matches!(grade.as_ref(), "Needs you" | "Could be better"), |s| {
-            s.child(div().pl(px(if small { 85. } else { 97. })).pb_1().text_size(px(14.)).line_height(px(18.)).text_color(theme::dim()).child(found.advice.clone()))
+            s.child(div().pl(edge).pb_1().text_size(px(14.)).line_height(px(18.)).text_color(theme::dim()).child(found.advice.clone()))
         })
         .when(found.what == "Tone" && app.in_use().studio.eq.on, |s| s.child(old_and_new(app, 32.)))
 }

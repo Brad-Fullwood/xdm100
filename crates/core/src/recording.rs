@@ -226,9 +226,21 @@ pub fn checked_recording_dir(dir: &Path) -> Result<PathBuf> {
     Ok(canon_dir)
 }
 
+/// Deletes a recording for good. For one that is thrown away while it is being made.
 pub fn delete_recording(dir: &Path) -> Result<()> {
     let canon_dir = checked_recording_dir(dir)?;
     fs::remove_dir_all(&canon_dir)?;
+    Ok(())
+}
+
+/// Moves a recording to the desktop's Trash, where it can be put back.
+/// `gio` comes with glib on every desktop and follows the Trash standard, so nothing of our own is needed.
+/// A recording that cannot go there stays where it is.
+pub fn trash_recording(dir: &Path) -> Result<()> {
+    let canon_dir = checked_recording_dir(dir)?;
+    let done = std::process::Command::new("gio").arg("trash").arg(&canon_dir).output().context("run gio")?;
+    let why = String::from_utf8_lossy(&done.stderr);
+    anyhow::ensure!(done.status.success(), "The recording is still here, the Trash did not take it: {}", why.trim());
     Ok(())
 }
 

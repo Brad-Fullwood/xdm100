@@ -52,6 +52,11 @@ enum Shown<'a> {
     Nothing,
 }
 
+/// The service has not answered yet, so nobody knows whether there is a call or was one.
+fn unknown(app: &MicApp) -> bool {
+    !app.connected && app.call.is_none() && app.past_calls.is_empty()
+}
+
 /// The past call that was picked, or else the call going on now, or else the last one.
 fn shown(app: &MicApp) -> Shown<'_> {
     let picked = app.past_calls.iter().find(|c| Some(c.started_unix) == app.selected_call);
@@ -119,6 +124,9 @@ impl MicApp {
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let width = Width::of(window);
     let (small, tall) = (width == Width::Small, page::tall(window));
+    if unknown(app) {
+        return page::stack().child(waiting());
+    }
     let current = shown(app);
     let empty = matches!(current, Shown::Nothing);
     let setup = (empty || app.call_settings_open).then(|| {
@@ -130,7 +138,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             panel().gap_5().child(options).child(line.h(px(1.))).child(programs).children(clearing(app, cx))
         }
     });
-    let setup = setup.map(|s| {
+    let mut setup = setup.map(|s| {
         if empty { return s }
         // The button that opened them can be at the other end of the window.
         div().relative().child(s).child(div().absolute().top(px(12.)).right(px(12.)).child(
@@ -200,6 +208,11 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                     None => below,
                 });
             }
+        }
+        // A line of settings that goes across a large window has its button far from its name.
+        Shown::Nothing if width == Width::Large => {
+            let half = |part: Div| part.flex_1().min_w_0().max_w(px(800.));
+            main = main.child(div().flex().items_start().gap(px(16.)).child(half(idle(app))).children(setup.take().map(half)));
         }
         Shown::Nothing => main = main.child(idle(app)),
     }
@@ -310,6 +323,12 @@ fn clearing(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
             cx.notify();
         }))
     })
+}
+
+fn waiting() -> Div {
+    panel().debug_selector(|| "calls-waiting".into()).flex_none().flex_row().items_center().gap_3().w_full().max_w(px(520.))
+        .child(icon("phone", 26., theme::dim()))
+        .child(div().flex_1().min_w_0().child(title("Waiting for the service", 22.)).child(note("Your calls show here when it answers.")))
 }
 
 fn idle(app: &MicApp) -> Div {
