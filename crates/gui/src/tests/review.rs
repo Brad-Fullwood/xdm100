@@ -230,3 +230,114 @@ fn a_passage_wraps_at_a_whole_word_under_the_landscape() {
     assert_eq!(wrap_at(&[30., 45.], 4., 79.), Some(2));
     assert_eq!(wrap_at(&[30., 45., 40.], 4., 50.), None);
 }
+
+#[gpui::test]
+fn a_known_call_counts_until_the_routes_arrive(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Dictation);
+    cx.simulate_resize(size(px(760.), px(1500.)));
+    cx.run_until_parked();
+    words_state(&app, cx, |w| w.model = Model::Ready);
+    let mut state = app.read_with(cx, |app, _| app.state.clone());
+    let call = Call { app: "Teams".into(), ..Call::default() };
+    tell(&app, cx, Event::Call(Some(call.clone())));
+    assert!(on_screen(cx, "call-hears"));
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.hearing(), ["Teams"]);
+        assert_eq!(crate::sound_view::output_label(app, true), "Teams:");
+        assert_eq!(crate::pads_view::who_hears(app), ("Checking who hears them".into(), crate::theme::dim()));
+    });
+    state.aside = Some(xdm100_core::ipc::Aside::On);
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(!on_screen(cx, "call-hears"));
+    app.read_with(cx, |app, _| assert_eq!(app.listening(), ["Teams"]));
+    state.aside = None;
+    state.listeners.push(Listener { id: 7, name: "Teams".into(), hears: Hears::Other("Laptop".into()), plain: false });
+    tell(&app, cx, Event::State(state.clone()));
+    app.read_with(cx, |app, _| {
+        assert!(app.hearing().is_empty());
+        assert_eq!(crate::sound_view::output_label(app, true), "Output");
+        assert_ne!(crate::pads_view::who_hears(app).0, "Checking who hears them");
+    });
+    tell(&app, cx, Event::Call(Some(Call { other_mic: Some("Laptop".into()), ..call })));
+    state.listeners.clear();
+    tell(&app, cx, Event::State(state));
+    assert!(!on_screen(cx, "call-hears"));
+}
+
+#[gpui::test]
+fn the_quietest_room_waits_for_the_last_result(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Mic);
+    app.update(cx, |app, cx| app.edit_sound(cx, |s| s.toggle(Effect::Gate)));
+    cx.run_until_parked();
+    click(cx, "compare-sounds");
+    let mut take = a_take("RØDE factory");
+    take.ready.get_mut("Clean").unwrap().room = -75.;
+    let last = take.ready.remove("No typing noise").unwrap();
+    with_compare(&app, cx, take.clone());
+    assert!(on_screen(cx, "Cuts words") && !on_screen(cx, "Quietest room"));
+    take.ready.insert("No typing noise".into(), last);
+    with_compare(&app, cx, take);
+    assert!(on_screen(cx, "Quietest room"));
+}
+
+#[gpui::test]
+fn find_has_room_for_its_hint_until_typing_starts(cx: &mut TestAppContext) {
+    let (_app, _, cx) = open(cx, OLD, Page::Mic);
+    cx.simulate_resize(size(px(760.), px(540.)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-k");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("find-hint").unwrap().size.width >= px(440.));
+    cx.simulate_input("mute");
+    cx.run_until_parked();
+    assert!(!on_screen(cx, "find-hint"));
+}
+
+#[gpui::test]
+fn the_voice_fills_a_tall_call_without_history(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Calls);
+    for width in [2196., 3052.] {
+        cx.simulate_resize(size(px(width), px(1648.)));
+        cx.run_until_parked();
+        for notes in [false, true] {
+            tell(&app, cx, Event::Call(Some(Call { app: "Teams".into(), notes, secs: 60., ..Call::default() })));
+            let voice = cx.debug_bounds("live-voice").unwrap();
+            assert!(voice.size.height > px(800.) && voice.bottom() > px(1600.) && voice.bottom() <= px(1648.), "{voice:?}");
+        }
+    }
+}
+
+#[test]
+fn silent_meters_describe_the_last_words() {
+    use crate::calls_view::loudness;
+    assert_eq!(loudness("Say something".into(), false), "Quiet now");
+    for verdict in ["Nearly too loud", "Too loud", "A little quiet", "Very quiet", "Loud enough", "Loud"] {
+        assert_eq!(loudness(verdict.into(), true), verdict);
+        assert_eq!(loudness(verdict.into(), false), format!("Last: {}", verdict.to_lowercase()));
+    }
+}
+
+#[gpui::test]
+fn the_setup_description_takes_one_line_in_the_six_sound_list(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Mic);
+    cx.simulate_resize(size(px(1896.), px(1000.)));
+    cx.run_until_parked();
+    app.update(cx, |app, cx| {
+        for name in ["Late night", "Meetings", "Podcast"] {
+            app.presets.insert(name.into(), Preset::default());
+        }
+        app.base = Some("Meetings".into());
+        crate::tune_view::begin(app);
+        app.state.tune = Some(Tune::Done(TuneReport { findings: vec![], can_undo: true }));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    for old in [false, true] {
+        app.update(cx, |app, cx| {
+            app.kept = old.then(|| app.whole());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("chosen-description").unwrap().size.height, px(18.));
+    }
+}

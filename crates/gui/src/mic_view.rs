@@ -500,7 +500,9 @@ pub fn hearers(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             });
         list = list.child(row);
     }
-    if programs.is_empty() {
+    if programs.is_empty() && let Some(call) = &app.call {
+        note(format!("Checking which microphone {} uses.", call.app))
+    } else if programs.is_empty() {
         note("None now. Start a call or a recording, and what it hears is chosen here.")
     } else {
         list

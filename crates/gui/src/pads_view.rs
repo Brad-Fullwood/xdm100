@@ -408,9 +408,11 @@ fn head(app: &MicApp, width: Width, banks: Option<Div>, cards: bool, cx: &mut Co
 }
 
 /// Who hears a pad that is pressed now, in a few words beside the button that stops them.
-fn audience(app: &MicApp) -> Div {
+pub(crate) fn who_hears(app: &MicApp) -> (String, gpui::Hsla) {
     let channel = app.mixer.enabled && app.mixer.channels.iter().any(|c| c.source == Source::Pads);
-    let (words, colour) = if let Some(name) = mixer_view::not_on_call_mix(app) {
+    if app.call.is_some() && app.state.listeners.is_empty() {
+        ("Checking who hears them".into(), theme::dim())
+    } else if let Some(name) = mixer_view::not_on_call_mix(app) {
         (format!("Not heard in {name}"), theme::amber())
     } else if let Some(name) = mixer_view::hear_it(app, Mix::Chat).into_iter().next().filter(|_| channel) {
         if plays_in(app, Mix::Chat) { (format!("Heard in {name}"), theme::live()) } else { (format!("Not heard in {name}"), theme::amber()) }
@@ -420,7 +422,11 @@ fn audience(app: &MicApp) -> Div {
         ("Only you hear them now".into(), theme::dim())
     } else {
         ("Nobody hears them now".into(), theme::amber())
-    };
+    }
+}
+
+fn audience(app: &MicApp) -> Div {
+    let (words, colour) = who_hears(app);
     div().debug_selector(|| "pads-audience".into()).flex().flex_none().items_center().gap_2()
         .child(lamp(colour != theme::dim(), colour, 10.))
         .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_color(colour).child(words))

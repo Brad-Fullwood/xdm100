@@ -683,7 +683,9 @@ pub fn fits(app: &MicApp, window: &Window) -> bool {
 
 /// The size of the letters, the height of a line and the width of 85 letters: larger on a large monitor.
 fn letters(app: &MicApp, window: &Window) -> [f32; 3] {
-    if header::huge(window) {
+    if header::huge(window) && app.page == Page::Calls {
+        [17., 24., 770.]
+    } else if header::huge(window) {
         [20., 30., 770.]
     } else if app.page == Page::Recordings && crate::page::grand(window) {
         [18., 27., 695.]
@@ -977,7 +979,7 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
     let line = div()
         .flex()
         .w_full()
-        .pb(px(12.))
+        .pb(px(if header::huge(window) && app.page == Page::Calls { 7. } else { 12. }))
         .gap_3()
         .child(div().flex_none().w(px(58.)).text_size(px(13.)).text_color(theme::dim()).child(at))
         .children(who.map(|(name, colour, _)| {

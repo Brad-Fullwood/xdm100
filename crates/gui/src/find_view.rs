@@ -625,8 +625,8 @@ pub fn layer(app: &mut MicApp, window: &mut Window, cx: &mut Context<MicApp>) ->
                 .child(div().flex_1().min_w_0().child(field))
                 // The field shows its own only while it does not have the keyboard.
                 .when(empty, |s| {
-                    let words = "A sound, a page, a recording, or words that were said";
-                    s.child(div().absolute().left(px(58.)).right(px(18.)).truncate().text_size(px(17.)).text_color(theme::dim()).child(words))
+                    let words = "Find a sound, page, recording, words said or an action";
+                    s.child(div().debug_selector(|| "find-hint".into()).absolute().left(px(58.)).right(px(18.)).truncate().text_size(px(17.)).text_color(theme::dim()).child(words))
                 }),
         )
         .child(list)
@@ -778,7 +778,7 @@ pub fn entry(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Option<
             .focus_visible(|s| s.border_2().border_color(theme::amber()))
             // Not over the panel, while the mouse is still here.
             .when(app.find.is_none(), |s| {
-                s.tooltip(tip("Find or do anything: a sound, a page, a recording, words that were said. Ctrl+K"))
+                s.tooltip(tip("Find a sound, page, recording, words said or an action. Ctrl+K"))
             })
             // Pressed with the mouse, it does not keep the keyboard afterwards.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())

@@ -10,6 +10,9 @@ use xdm100_core::ipc::{Aside, Hears, Request};
 impl MicApp {
     /// Programs that would hear the mic, also while they are kept away from it.
     pub(crate) fn listening(&self) -> Vec<&str> {
+        if self.state.listeners.is_empty() && !self.call_elsewhere() && let Some(call) = &self.call {
+            return vec![call.app.as_str()];
+        }
         let ours = self.state.listeners.iter().filter(|l| !matches!(l.hears, Hears::Other(_)));
         let mut names: Vec<&str> = ours.map(|l| l.name.as_str()).collect();
         names.sort_unstable();

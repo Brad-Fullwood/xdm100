@@ -158,7 +158,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 let heard = call.other_mic.is_none() && app.state.mic.is_some();
                 let marks = call.notes && !call.mark_secs.is_empty();
                 if heard || marks {
-                    main = main.child(div().flex().flex_none().h(px(400.)).gap(px(16.))
+                    main = main.child(filled(div().flex()).debug_selector(|| "live-voice".into()).min_h(px(400.)).gap(px(16.))
                         .when(heard, |s| s.child(editors::voice(app).flex_1().min_w_0()))
                         // Before the first mark the button in the band says it all.
                         .when(marks, |s| s.child(marked(app, call).map(|m| if heard { m.w(px(400.)).flex_none() } else { m.flex_1() }))));
@@ -166,13 +166,13 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 let left = followup_view::recent(app, cx);
                 let trends = app.past_calls.len() > 1 && followup_view::short(app, width == Width::Large);
                 if trends && page::grand(window) && !app.back_hidden && let Some(left) = left {
-                    main = main.child(filled(div().flex().gap_4())
-                        .child(left.flex_1().min_w_0().self_start())
-                        .child(trend(app, None, true, cx).w(relative(0.35)).min_h(px(TREND)).max_h(px(420.))));
+                    main = main.child(div().flex().flex_none().gap_4()
+                        .child(left.flex_1().min_w_0())
+                        .child(trend(app, None, true, cx).w(relative(0.35)).min_h(px(360.))));
                 } else {
                     main = main.children(left.map(|left| left.flex_none()));
                     if trends {
-                        main = main.child(filled(trend(app, None, false, cx)).min_h(px(TREND)));
+                        main = main.child(trend(app, None, false, cx).flex_none().h(px(TREND)));
                     }
                 }
             } else if !small {
@@ -195,7 +195,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                     .and_then(|entry| followup_view::card(app, entry, window, cx));
                 main = main.child(match after {
                     // A few sentences leave most of the column empty: the calls before it stand there.
-                    Some((card, true)) if tall => page::beside(below, followup_view::beside_width(window), [card, filled(trend(app, Some(call.started_unix), !header::huge(window), cx)).min_h(px(TREND)).max_h(px(340.))]),
+                    Some((card, true)) if tall => page::beside(below, followup_view::beside_width(window), [card, filled(trend(app, Some(call.started_unix), !header::huge(window), cx)).min_h(px(TREND)).when(!header::huge(window), |s| s.max_h(px(340.)))]),
                     Some((card, _)) => page::beside(below, followup_view::beside_width(window), [card]),
                     None => below,
                 });
@@ -360,6 +360,16 @@ pub(crate) fn speaking(call: &Call, muted: bool, there: bool) -> (&'static str, 
     }
 }
 
+pub(crate) fn loudness(words: String, talking: bool) -> String {
+    if words == "Say something" {
+        "Quiet now".into()
+    } else if talking {
+        words
+    } else {
+        format!("Last: {}", words.to_lowercase())
+    }
+}
+
 fn live(app: &MicApp, call: &Call, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let small = header::narrow(window);
     let low = header::low(window) || small;
@@ -376,8 +386,10 @@ fn live(app: &MicApp, call: &Call, window: &Window, cx: &mut Context<MicApp>) ->
         .child(side(if app.private() { "You, private" } else if muted { "You, muted" } else { "You" }, call.you_talking && !muted && there, you(), if muted || !there { 0.0 } else { call.you_level })
             // From the last seconds, so that it does not jump with every word.
             .when(!muted && there && call.other_mic.is_none(), |s| {
-                let words = match mic_view::verdict(app).0 { say if say == "Say something" => "Quiet now".to_owned(), words => words };
-                s.child(div().debug_selector(|| "call-loudness".into()).flex_none().w(px(118.)).font_weight(FontWeight::SEMIBOLD).child(words))
+                let words = loudness(mic_view::verdict(app).0, call.you_talking);
+                s.child(div().debug_selector(|| "call-loudness".into()).flex_none().w(px(166.)).whitespace_nowrap()
+                    .when(!call.you_talking, |s| s.text_color(theme::ink().opacity(0.68)))
+                    .font_weight(FontWeight::SEMIBOLD).child(words))
             }))
         .child(side("Them", call.them_talking, them(), call.them_level));
     plate(if muted { theme::red() } else { theme::live() })
@@ -1328,7 +1340,8 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
                     .tooltip(tip("A turn includes short pauses. It ends after 3 seconds without your voice or 1.5 seconds of the other side speaking alone."))),
         );
     let notes = match entry {
-        Some(entry) if app.selected_recording.as_ref() == Some(&entry.dir) => panel()
+        Some(entry) if app.selected_recording.as_ref() == Some(&entry.dir) => {
+            let player = panel().debug_selector(|| "call-player".into())
             .when(said.is_none() || recording.is_some(), |s| s.child(div().flex().items_center().gap_2()
                 .when(said.is_none(), |s| s
                 .child(icon("file-text", 17., theme::live()))
@@ -1340,8 +1353,14 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
                             .border_2().border_color(theme::red()).bg(theme::red().opacity(0.17)),
                     ))
                 }))))
-            .child(recordings_view::listen(app, entry, if header::low(window) { 60. } else { 84. }, false, cx))
-            .child(transcript_view::render(app, entry, window, cx)),
+            .child(recordings_view::listen(app, entry, if header::low(window) { 60. } else { 84. }, false, cx));
+            let text = transcript_view::render(app, entry, window, cx);
+            if header::huge(window) {
+                let top = page::stack().flex_none().gap_4().child(facts.flex_none()).child(player.flex_none());
+                return (top, Some(filled(panel().child(text))));
+            }
+            player.child(text)
+        }
         Some(_) => panel().child(note("Another recording is open.")).child(div().flex().child(button(
             "call-notes",
             Some("file-text"),

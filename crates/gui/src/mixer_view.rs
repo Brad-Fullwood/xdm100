@@ -780,7 +780,6 @@ fn strip(app: &MicApp, index: usize, fit: Fit, cx: &mut Context<MicApp>) -> Div 
     let link = if !included && echoes(&source, mix) {
         Some(
             div().id(format!("no-echo-{index}")).debug_selector(move || format!("no-echo-{index}")).w_full().h(px(LINK_LINE - 8.)).flex().items_center().justify_center()
-                .text_size(px(12.5)).text_color(theme::dim()).whitespace_nowrap().child("Locked")
                 .tooltip(tip("Callers would hear their own voices, so this channel stays out of what they get.")),
         )
     } else if !included {

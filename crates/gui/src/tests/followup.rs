@@ -356,7 +356,14 @@ fn the_chart_fits_beside_recent_tasks_and_below_past_ones(cx: &mut TestAppContex
         cx.simulate_resize(size(px(width), px(1648.)));
         cx.run_until_parked();
         let last = cx.debug_bounds("last-calls").unwrap();
-        assert!(last.size.height <= px(340.) && last.top() > centre(cx, "back-requested-0").y);
+        assert!(last.top() > centre(cx, "back-requested-0").y);
+        let wave = cx.debug_bounds("wave").unwrap();
+        if width > 2500. {
+            assert!(last.bottom() > px(1600.) && wave.right() > last.center().x);
+            assert!(wave.bottom() < centre(cx, "back-requested-0").y);
+        } else {
+            assert!(last.size.height <= px(340.) && wave.right() < last.left());
+        }
     }
     tell(&app, cx, Event::Call(Some(Call { app: "Teams".into(), secs: 60., ..Call::default() })));
     assert!(cx.debug_bounds("last-calls").unwrap().left() >= cx.debug_bounds("recent-calls").unwrap().right());

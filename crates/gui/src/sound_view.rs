@@ -696,18 +696,25 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
     .child(turn_back("redo", true, app.going_back(true), cx))
 }
 
+pub(crate) fn output_label(app: &MicApp, small: bool) -> String {
+    match app.hearing().as_slice() {
+        [] if app.private() => "Private:".into(),
+        [] if small => "Output".into(),
+        [] => "Going out:".into(),
+        [one] if small && one.len() <= 5 => format!("{one}:"),
+        [_] if small => "1 app:".into(),
+        more if small => format!("{} apps:", more.len()),
+        [one] if one.len() <= 18 => format!("{one} hears:"),
+        [_] => "1 app hears:".into(),
+        more => format!("{} apps hear:", more.len()),
+    }
+}
+
 /// Your sound against the plain mic. Saved sounds are compared on a page of their own, from one take.
 fn compare(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     let other = app.kept.is_some();
     // What is chosen here is what goes out, so it says to whom.
-    let to = match app.hearing().as_slice() {
-        [] if app.private() => "Private:".to_owned(),
-        [] => "Going out:".to_owned(),
-        [one] if small => format!("{one}:"),
-        more if small => format!("{} apps:", more.len()),
-        [one] => format!("{one} hears:"),
-        more => format!("{} apps hear:", more.len()),
-    };
+    let to = output_label(app, small);
     div()
         .flex()
         .flex_none()
@@ -1248,7 +1255,7 @@ fn sound_row(
     let changed = on && changed;
     let asks = changed && app.state.tune.is_none();
     let what = if on && two_sounds(app) {
-        if app.kept.is_some() { "The old one is on. The new one is not kept yet" } else { "The new one is on, and not kept yet" }.into()
+        if app.kept.is_some() { "Old one on, new one not kept" } else { "New one on, not kept yet" }.into()
     } else if changed {
         "Changed, and not saved yet".into()
     } else {
@@ -1348,7 +1355,8 @@ fn sound_row(
             }
         }))
         .child(head)
-        .child(div().flex().flex_none().child(div().flex_1().min_w_0().text_size(px(14.)).line_height(px(18.)).opacity(0.88).child(what)))
+        .child(div().flex().flex_none().child(div().flex_1().min_w_0().text_size(px(14.)).line_height(px(18.)).opacity(0.88)
+            .when(on, |s| s.debug_selector(|| "chosen-description".into())).child(what)))
         .when(asks && !sure && !typing, |s| {
             s.child(
                 div()

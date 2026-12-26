@@ -329,8 +329,10 @@ fn the_old_sound_is_still_there_after_the_set_up(cx: &mut TestAppContext) {
     let old = app.read_with(cx, |app, _| app.studio.clone());
     show(cx, Tune::Speak { heard: 0.3 });
     let fitted = Studio { on: true, ..old.clone() };
-    app.update(cx, |app, cx| app.edit_studio(cx, |s| *s = fitted.clone()));
-    show(cx, Tune::Done(TuneReport { findings: vec![], can_undo: true }));
+    // The service reports the fitted sound with the result, even after the local edit has expired.
+    let tune = Some(Tune::Done(TuneReport { findings: vec![], can_undo: true }));
+    let state = State { studio: fitted.clone(), tune, ..app.read_with(cx, |app, _| app.state.clone()) };
+    tell(&app, cx, Event::State(state));
     // It starts on the old sound, also when nobody listens, and the steps over it say whose they are.
     assert_eq!(last_try(&sent).unwrap().studio.unwrap().on, old.on);
     assert!(on_screen(cx, "which-steps"));

@@ -567,7 +567,7 @@ fn card(app: &MicApp, compare: &Comparison, place: usize, i: usize, small: bool,
         .gap_2()
         .child(number)
         .child(title(shown.clone(), if small { 18. } else { 21. }).flex_1().min_w_0().truncate())
-        .children(heard.filter(|_| !hidden).and_then(|h| badge(h, quietest(app) == Some(name.as_str()), small)))
+        .children(heard.filter(|_| !hidden).and_then(|h| badge(h, quietest(app, compare) == Some(name.as_str()), small)))
         .when(in_use && !there, |s| s.child(icon("check", 15., ink)).child("In use"))
         .when(!hidden && !small, |s| s.child(sound_view::steps_of(whole, ink)));
     let picture = div()
@@ -726,8 +726,14 @@ fn settings(whole: &Whole, window: &Window) -> Div {
 }
 
 /// The sound with the most between the voice and the room, when one is clearly ahead of the plain mic.
-fn quietest(app: &MicApp) -> Option<&str> {
-    let mut all: Vec<_> = app.state.compare.ready.iter().filter(|(_, h)| h.lost <= CUTS).map(|(name, h)| (h.lufs - h.room, name.as_str())).collect();
+fn quietest<'a>(app: &MicApp, compare: &'a Comparison) -> Option<&'a str> {
+    let mut all = Vec::new();
+    for (name, _) in &compare.sounds {
+        let h = app.state.compare.ready.get(name)?;
+        if h.lost <= CUTS {
+            all.push((h.lufs - h.room, name.as_str()));
+        }
+    }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let (best, last) = (all.first()?, all.last()?);
     (best.0 - last.0 > 3.0).then_some(best.1)
@@ -767,7 +773,7 @@ fn badge(heard: &Heard, best: bool, small: bool) -> Option<Stateful<Div>> {
     };
     Some(
         div()
-            .id("badge")
+            .id("badge").debug_selector(move || words.into())
             .flex()
             .flex_none()
             .items_center()

@@ -2052,6 +2052,8 @@ fn callers_strip_pulls_unrouted_call_program_and_puts_left_out_channels_back(cx:
     // Callers never get their own voices back, by neither way in.
     assert!(on_screen(cx, format!("no-echo-{callers}").leak()) && !on_screen(cx, format!("put-back-{callers}").leak()));
     assert!(on_screen(cx, format!("echo-reason-{callers}").leak()));
+    let gap = cx.debug_bounds(format!("no-echo-{callers}").leak()).unwrap();
+    assert_eq!(gap.center().y, centre(cx, "link-0").y);
     click(cx, &format!("send-{callers}-call"));
     assert!(requests(&sent).is_empty());
     let pads = Mixer::default().channels.iter().position(|c| c.source == Source::Pads).unwrap();
