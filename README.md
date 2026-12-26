@@ -23,7 +23,7 @@ Linux software for the RØDE XDM-100 USB microphone. It replaces RØDE UNIFY, wh
 - **Dictation.** Press a key, speak, and the words are typed into the focused window, or put on the clipboard on desktops that do not let apps type. Both use a speech model that you download once (672 MB) and that runs on your computer. Nothing you say is sent anywhere.
 - **Firmware.** Downloads the update from RØDE, tries it on a simulated microphone and installs it.
 
-![The Voice page, with a public domain reading from LibriVox](docs/images/voice.png)
+![Voice in the Library, with a public domain reading from LibriVox](docs/images/voice.png)
 
 ![The Calls page](docs/images/calls.png)
 
