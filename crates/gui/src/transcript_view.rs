@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 use xdm100_core::{
-    followup::{FollowUp, Sentence, answered, follow_up},
+    followup::{FollowUp, Sentence, answered},
     ipc::Request,
     recording::RecordingEntry,
     transcript::{clock, cut_at, is_cut, kept, leave_out},
@@ -67,7 +67,8 @@ impl Row {
     fn with_answered(mut self, transcript: &Transcript) -> Self {
         self.answers = answered(transcript, &self.from);
         if let Some(to) = &self.answers {
-            let before = format!("{}  answer: ", to.kept(transcript));
+            let who = if transcript.said[self.from.said].who == Some(Who::You) { "You" } else { "They" };
+            let before = format!("{}  {who} said: ", to.kept(transcript));
             for word in &mut self.words {
                 *word = word.start + before.len()..word.end + before.len();
             }
@@ -206,7 +207,7 @@ impl Reading {
         let whole = || transcript.said.iter().enumerate().map(|(said, s)| Sentence { said, words: 0..s.words.len() }).collect();
         let parts = shown.sentences(&self.follow_up).map_or_else(whole, <[_]>::to_vec);
         self.rows = parts.into_iter().map(|from| Row::new(transcript, from)).collect();
-        if matches!(shown, Shown::Promised | Shown::Offered) {
+        if matches!(shown, Shown::Promised | Shown::Requested | Shown::Offered) {
             self.rows = std::mem::take(&mut self.rows).into_iter().map(|row| row.with_answered(transcript)).collect();
         }
         self.shown = shown;
@@ -334,7 +335,7 @@ impl MicApp {
         let same = transcript.as_ref().map(|t| &t.said) == reading.transcript.as_ref().map(|t| &t.said);
         reading.transcript = transcript;
         if !same {
-            reading.follow_up = reading.transcript.as_ref().map(follow_up).unwrap_or_default();
+            reading.follow_up = reading.transcript.as_ref().map(crate::followup_view::follow_up).unwrap_or_default();
             reading.rows.clear();
             reading.undo.clear();
             reading.show(Shown::Everything);
@@ -960,7 +961,7 @@ fn row(app: &MicApp, index: usize, window: &Window, cx: &mut Context<MicApp>) ->
         (at < words[i].end + 0.25).then(|| (span(i, i), marked(theme::live(), Some(theme::ink()))))
     });
     let quiet = row.answers.is_some().then(|| {
-        let from = row.words.first().map_or(0, |w| w.start.saturating_sub("answer: ".len()));
+        let from = row.words.first().map_or(0, |w| w.start.saturating_sub("You said: ".len()));
         (from..row.text.len(), HighlightStyle { color: Some(theme::dim()), ..Default::default() })
     });
     let marks: Vec<_> = quiet.into_iter().chain(crossed).chain(chosen).chain(hits).chain(now).collect();

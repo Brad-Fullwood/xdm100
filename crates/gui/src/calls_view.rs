@@ -165,9 +165,15 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                 }
                 let left = followup_view::recent(app, cx);
                 let trends = app.past_calls.len() > 1 && followup_view::short(app, width == Width::Large);
-                main = main.children(left.map(|left| if trends { left.flex_none() } else { filled(left) }));
-                if trends {
-                    main = main.child(filled(trend(app, None, false, cx)).min_h(px(TREND)));
+                if trends && page::grand(window) && !app.back_hidden && let Some(left) = left {
+                    main = main.child(filled(div().flex().gap_4())
+                        .child(left.flex_1().min_w_0().self_start())
+                        .child(trend(app, None, true, cx).w(relative(0.35)).min_h(px(TREND)).max_h(px(420.))));
+                } else {
+                    main = main.children(left.map(|left| left.flex_none()));
+                    if trends {
+                        main = main.child(filled(trend(app, None, false, cx)).min_h(px(TREND)));
+                    }
                 }
             } else if !small {
                 if call.notes {
@@ -189,7 +195,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
                     .and_then(|entry| followup_view::card(app, entry, window, cx));
                 main = main.child(match after {
                     // A few sentences leave most of the column empty: the calls before it stand there.
-                    Some((card, true)) if tall => page::beside(below, followup_view::beside_width(window), [card, filled(trend(app, Some(call.started_unix), !header::huge(window), cx)).min_h(px(TREND)).max_h(px(700.))]),
+                    Some((card, true)) if tall => page::beside(below, followup_view::beside_width(window), [card, filled(trend(app, Some(call.started_unix), !header::huge(window), cx)).min_h(px(TREND)).max_h(px(340.))]),
                     Some((card, _)) => page::beside(below, followup_view::beside_width(window), [card]),
                     None => below,
                 });
@@ -1097,7 +1103,7 @@ fn row(i: usize, call: &PastCall, name: &str, words: Option<&String>, open: bool
 fn trend(app: &MicApp, open: Option<u64>, narrow: bool, cx: &mut Context<MicApp>) -> Div {
     // In a side column, as many as have room for their day and length.
     let most = if narrow { 6 } else { 24 };
-    panel()
+    panel().debug_selector(|| "last-calls".into())
         .child(
             div()
                 .flex()
@@ -1323,12 +1329,13 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
         );
     let notes = match entry {
         Some(entry) if app.selected_recording.as_ref() == Some(&entry.dir) => panel()
-            .when(said.is_none(), |s| s.child(div().flex().items_center().gap_2()
+            .when(said.is_none() || recording.is_some(), |s| s.child(div().flex().items_center().gap_2()
+                .when(said.is_none(), |s| s
                 .child(icon("file-text", 17., theme::live()))
                 .child(title(format!("{} of {} recorded", duration(entry.duration_secs), duration(call.secs)), 19.))
-                .when(recording.is_some(), |s| s.child(note(format!("From {}", when::clock(entry.created_unix)))))
+                .when(recording.is_some(), |s| s.child(note(format!("From {}", when::clock(entry.created_unix))))))
                 .children(recording.filter(|_| folded).map(|[from, to]| {
-                    div().flex_1().min_w_0().relative().child(lane(talk, 26.)).child(div().absolute().inset_0().child(
+                    div().debug_selector(|| "recorded-span".into()).flex_1().min_w_0().relative().child(lane(talk, 26.)).child(div().absolute().inset_0().child(
                         div().absolute().top_0().bottom_0().left(relative(from)).w(relative(to - from)).min_w(px(3.))
                             .border_2().border_color(theme::red()).bg(theme::red().opacity(0.17)),
                     ))

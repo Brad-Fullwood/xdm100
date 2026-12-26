@@ -100,7 +100,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .children(share.zip(entry).map(|(share, entry)| {
                 // What a call left to do is worth more than its facts, which stand under the name then.
                 let beside = followup_view::card(app, entry, window, cx).map_or_else(|| about(entry, cx).flex_none(), |(card, _)| card);
-                page::column("library-share", Some(330.)).child(share.flex_none()).child(beside).scrolls("library-share")
+                page::column("library-share", Some(410.)).child(beside).child(share.flex_none()).scrolls("library-share")
             })),
     }
 }
@@ -749,7 +749,15 @@ fn share(app: &MicApp, entry: &RecordingEntry, strip: bool, cx: &mut Context<Mic
             .child(dial(Control::ExportLoudness, Some(loudness), 64., skin, cx))
             .child(dial(Control::ExportPeak, Some(peak), 64., skin, cx))
     });
-    let page = panel().gap_4().child(title("Save a copy to share", 22.));
+    let compact = !strip && followup_view::any(app);
+    let details = !compact || app.reading.export_open;
+    let page = panel().gap_4().when(compact, |s| s.gap_2().p_3()).child(
+        div().flex().justify_between().items_center().child(title("Save a copy to share", 22.))
+            .when(compact, |s| s.child(button("share-details", None, if details { "Less" } else { "Details" }, Look::Quiet, cx, |app, _, cx| {
+                app.reading.export_open = !app.reading.export_open;
+                cx.notify();
+            }))),
+    );
     let page = if strip {
         page.child(
             div()
@@ -762,18 +770,23 @@ fn share(app: &MicApp, entry: &RecordingEntry, strip: bool, cx: &mut Context<Mic
                 .child(kind.flex_1().min_w(px(210.)))
                 .child(long.flex_none().min_w(px(90.))),
         )
+    } else if !details {
+        page
     } else {
         page.child(goes).children(dials).child(kind).child(long)
     };
     page
-        .child(if app.exporting {
-            blocked("export", "Saving", "This takes a few seconds").into_any_element()
-        } else {
-            button("export", Some("upload"), "Save a copy", Look::Lit(theme::compressor()), cx, |app, _, cx| app.export(cx))
-                .min_h(px(38.))
-                .map(|s| if strip { s.self_end().px_5() } else { s.max_w(px(420.)) })
-                .into_any_element()
-        })
+        .child(div().flex().items_center().gap_2()
+            .when(!details, |s| s.child(div().flex_1().min_w_0().text_size(px(14.)).child(format!("{target}, {}", file_kind(app.export_format)))))
+            .when(strip, |s| s.justify_end())
+            .child(if app.exporting {
+                blocked("export", "Saving", "This takes a few seconds").into_any_element()
+            } else {
+                button("export", Some("upload"), "Save a copy", Look::Lit(theme::compressor()), cx, |app, _, cx| app.export(cx))
+                    .min_h(px(38.))
+                    .when(strip, |s| s.px_5())
+                    .into_any_element()
+            }))
         .children(app.export_result.as_ref().map(transcript_view::result_line))
 }
 

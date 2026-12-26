@@ -174,8 +174,11 @@ fn a_short_promise_shows_copies_and_plays_what_it_answers(cx: &mut TestAppContex
     let (app, sent, cx) = open_with(cx, asked);
     click(cx, "said-promised");
     click(cx, "said-copy-list");
-    assert_eq!(copied(cx)[1..], ["0:12 I will ring the baker today.", "0:24 Can you bring the cake? (answer: Will do)"]);
-    let at = first_word(cx, "said-1");
+    assert_eq!(copied(cx)[1..], ["0:12 I will ring the baker today."]);
+    click(cx, "said-requested");
+    click(cx, "said-copy-list");
+    assert_eq!(copied(cx)[1..], ["0:24 Can you bring the cake? (You said: Will do)"]);
+    let at = first_word(cx, "said-0");
     cx.simulate_click(at, Modifiers::default());
     cx.run_until_parked();
     app.update(cx, |app, cx| {
@@ -205,7 +208,7 @@ fn a_large_monitor_lists_both_kinds_beside_the_text(cx: &mut TestAppContext) {
     let lines = copied(cx);
     assert!(lines[0].starts_with("You promised, one, "), "{lines:?}");
     assert_eq!(lines[1], "0:12 I will ring the baker today.");
-    assert!(lines[3].starts_with("Requests, one, "), "{lines:?}");
+    assert!(lines[3].starts_with("Asked of you, one, "), "{lines:?}");
     assert_eq!(lines[4], "0:20 Can you bring the cake?");
     assert!(lines[6].starts_with("Questions, one, "), "{lines:?}");
     assert_eq!(lines[7..], ["0:01 Who tells the baker?"]);
@@ -240,6 +243,10 @@ fn a_call_in_the_library_shows_what_it_left_to_do(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let (card, share) = (cx.debug_bounds("back-promised-0").unwrap(), cx.debug_bounds("said-0").unwrap());
     assert!(card.left() > share.right(), "{card:?} beside {share:?}");
+    assert!(card.bottom() < cx.debug_bounds("share-details").unwrap().top());
+    assert!(!on_screen(cx, "export-for") && on_screen(cx, "export"));
+    click(cx, "share-details");
+    assert!(on_screen(cx, "export-for") && on_screen(cx, "export-as"));
 }
 
 #[gpui::test]
@@ -308,4 +315,49 @@ fn the_calls_stand_side_by_side_in_a_tall_window(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(1896.), px(1000.)));
     cx.run_until_parked();
     assert!(!on_screen(cx, "call-column-1"));
+}
+
+#[gpui::test]
+fn an_accepted_request_counts_once_in_the_same_order_everywhere(cx: &mut TestAppContext) {
+    use crate::followup_view::{Shown, open_ones};
+    let mut words = call();
+    words.said.push(said(Some(Who::You), 24., "Will do."));
+    words.said.push(said(Some(Who::Them), 30., "I will bring the candles tomorrow."));
+    let recent = open_ones(&words);
+    assert_eq!(recent.iter().map(|o| o.kind).collect::<Vec<_>>(), [Shown::Promised, Shown::Requested, Shown::Offered]);
+    assert_eq!(recent[1].answer.as_deref(), Some("Will do."));
+    let (_, _, cx) = open_with(cx, words);
+    let chips = ["said-promised", "said-requested", "said-offered", "said-asked"].map(|id| centre(cx, id));
+    assert!(chips.windows(2).all(|p| p[0].x < p[1].x || p[0].y < p[1].y));
+    cx.simulate_resize(size(px(2196.), px(1648.)));
+    cx.run_until_parked();
+    assert!(!on_screen(cx, "back-promised-1") && !on_screen(cx, "back-requested-1"));
+    click(cx, "back-copy");
+    let lines = copied(cx);
+    let heads: Vec<_> = lines.iter().filter_map(|line| line.split_once(", one, ").map(|p| p.0)).collect();
+    assert_eq!(heads, ["You promised", "Asked of you", "They promised", "Questions"]);
+    assert_eq!(lines.iter().filter(|line| line.contains("cake")).count(), 1);
+    assert!(lines[4].contains("You said: Will do"));
+}
+
+#[gpui::test]
+fn the_chart_fits_beside_recent_tasks_and_below_past_ones(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Calls);
+    let dir = std::env::temp_dir();
+    let entry = RecordingEntry { dir: dir.clone(), ..recording("call", 25) };
+    tell(&app, cx, Event::Recordings(vec![entry]));
+    let past = PastCall { app: "Teams".into(), started_unix: 5, secs: 100., recording: Some(dir.clone()), ..PastCall::default() };
+    tell(&app, cx, Event::PastCalls(vec![past, PastCall { started_unix: 1, ..PastCall::default() }]));
+    tell(&app, cx, Event::Transcript { dir, transcript: Some(call()) });
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("recorded-span").unwrap().size.width > px(200.));
+    for width in [2196., 3052.] {
+        cx.simulate_resize(size(px(width), px(1648.)));
+        cx.run_until_parked();
+        let last = cx.debug_bounds("last-calls").unwrap();
+        assert!(last.size.height <= px(340.) && last.top() > centre(cx, "back-requested-0").y);
+    }
+    tell(&app, cx, Event::Call(Some(Call { app: "Teams".into(), secs: 60., ..Call::default() })));
+    assert!(cx.debug_bounds("last-calls").unwrap().left() >= cx.debug_bounds("recent-calls").unwrap().right());
 }

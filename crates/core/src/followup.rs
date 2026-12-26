@@ -228,7 +228,10 @@ pub fn to_lines(transcript: &Transcript, sentences: &[Sentence], heading: &str) 
             }
             let line = match answered(transcript, sentence) {
                 // "Will do" says nothing on its own, so what is to be done comes first.
-                Some(to) => format!("{} (answer: {})", to.kept(transcript), text.trim_end_matches(['.', '!'])),
+                Some(to) => {
+                    let who = if transcript.said[sentence.said].who == Some(Who::You) { "You" } else { "They" };
+                    format!("{} ({who} said: {})", to.kept(transcript), text.trim_end_matches(['.', '!']))
+                }
                 None => text,
             };
             Some(format!("{} {line}\n", clock(sentence.of(transcript)[0].start)))
@@ -534,7 +537,7 @@ mod tests {
             cuts: vec![],
         };
         let found = follow_up(&transcript);
-        assert_eq!(to_lines(&transcript, &found.promised, "Garden").unwrap(), "Garden\n1:06 Can you paint it? (answer: Will do)\n");
+        assert_eq!(to_lines(&transcript, &found.promised, "Garden").unwrap(), "Garden\n1:06 Can you paint it? (You said: Will do)\n");
         assert_eq!(to_lines(&transcript, &found.asked, "Garden").unwrap(), "Garden\n1:00 Can you paint it?\n");
     }
 
