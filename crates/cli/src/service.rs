@@ -13,11 +13,7 @@ use std::{
     net::Shutdown,
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, Sender, channel},
-    },
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -97,10 +93,12 @@ struct Service {
     /// The same for `AudioHandle::pad_sounds`.
     pad_sounds: u64,
     /// Program lists read by other threads.
-    apps_tx: Sender<Result<Programs>>,
-    apps_rx: Receiver<Result<Programs>>,
+    apps_tx: Sender<(u64, Result<Programs>)>,
+    apps_rx: Receiver<(u64, Result<Programs>)>,
     /// Set while a client has meters on, so the refresh thread reads the list.
-    apps_wanted: Arc<AtomicBool>,
+    apps_wanted: Sender<Option<u64>>,
+    apps_session: Option<u64>,
+    apps_generation: u64,
     /// A client shows the spectrum.
     watching: bool,
     setup: tune::Setup,
@@ -141,6 +139,27 @@ fn studies() -> (Sender<StudyRequest>, Receiver<Studied>) {
     (tx, rx)
 }
 
+// A new window must not inherit a slow read from the window that closed.
+fn watch_apps(wanted: Receiver<Option<u64>>, send: Sender<(u64, Result<Programs>)>, read: impl Fn() -> Result<Programs>) {
+    let mut active = None;
+    loop {
+        active = match active {
+            None => match wanted.recv() {
+                Ok(next) => next,
+                Err(_) => break,
+            },
+            Some(_) => match wanted.recv_timeout(APPS_INTERVAL) {
+                Ok(next) => next,
+                Err(RecvTimeoutError::Timeout) => active,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
+        if let Some(session) = active && let Ok(list) = read() && send.send((session, Ok(list))).is_err() {
+            break;
+        }
+    }
+}
+
 pub fn run() -> Result<()> {
     let path = ipc::socket_path();
     if UnixStream::connect(&path).is_ok() {
@@ -165,22 +184,9 @@ pub fn run() -> Result<()> {
     let (export_tx, export_rx) = channel();
     let (apps_tx, apps_rx) = channel();
     let (tuned_tx, tuned_rx) = channel();
-    let apps_wanted = Arc::new(AtomicBool::new(false));
-    {
-        let wanted = Arc::clone(&apps_wanted);
-        let apps_tx = apps_tx.clone();
-        thread::spawn(move || {
-            loop {
-                thread::sleep(APPS_INTERVAL);
-                if wanted.load(Ordering::Relaxed)
-                    && let Ok(list) = read_apps()
-                    && apps_tx.send(Ok(list)).is_err()
-                {
-                    break;
-                }
-            }
-        });
-    }
+    let (apps_wanted, wanted) = channel();
+    let send = apps_tx.clone();
+    thread::spawn(move || watch_apps(wanted, send, read_apps));
 
     let (calls_thread, calls_error) = match calls::start(calls.clone()) {
         Ok(started) => (Some(started), None),
@@ -217,6 +223,8 @@ pub fn run() -> Result<()> {
         apps_tx,
         apps_rx,
         apps_wanted,
+        apps_session: None,
+        apps_generation: 0,
         watching: false,
         setup: tune::Setup::default(),
         compare: compare::Compare::default(),
@@ -242,7 +250,11 @@ pub fn run() -> Result<()> {
         service.drain_calls();
         service.sync_words();
         let metering = service.peers.iter().any(|p| p.meters);
-        service.apps_wanted.store(metering, Ordering::Relaxed);
+        if metering != service.apps_session.is_some() {
+            service.apps_generation += 1;
+            service.apps_session = metering.then_some(service.apps_generation);
+            let _ = service.apps_wanted.send(service.apps_session);
+        }
         if metering {
             service.read_meters();
         } else {
@@ -388,13 +400,15 @@ impl Service {
     }
 
     fn drain_apps(&mut self) {
-        while let Ok(list) = self.apps_rx.try_recv() {
+        while let Ok((session, list)) = self.apps_rx.try_recv() {
+            if self.apps_session != Some(session) {
+                continue;
+            }
             match list {
-                Ok(list) if self.apps_wanted.load(Ordering::Relaxed) => {
+                Ok(list) => {
                     self.follow_aside(&list);
                     self.set_apps(list);
                 }
-                Ok(_) => {}
                 Err(e) => self.request_error = Some(format!("{e:#}")),
             }
         }
@@ -1001,8 +1015,9 @@ impl Service {
             self.handle(Request::SetMixer(mixer));
         }
         let tx = self.apps_tx.clone();
+        let session = self.apps_generation;
         thread::spawn(move || {
-            let _ = tx.send(route_listener(id, to).and_then(|()| read_apps()));
+            let _ = tx.send((session, route_listener(id, to).and_then(|()| read_apps())));
         });
     }
 }
@@ -1124,6 +1139,20 @@ fn route_app(id: u32, to: Option<Virtual>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_and_reopening_wake_the_program_reader() {
+        let (wanted, changes) = channel();
+        let (send, lists) = channel();
+        let worker = thread::spawn(move || watch_apps(changes, send, || Ok(Programs::default())));
+        for session in [1, 3] {
+            wanted.send(Some(session)).unwrap();
+            assert_eq!(lists.recv_timeout(APPS_INTERVAL / 2).unwrap().0, session);
+            wanted.send(None).unwrap();
+        }
+        drop(wanted);
+        worker.join().unwrap();
+    }
 
     #[test]
     fn a_request_counts_when_the_client_leaves_at_once() {

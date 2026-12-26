@@ -29,10 +29,11 @@ impl Service {
         self.state.aside = on.then_some(Aside::Starting);
         if on {
             let tx = self.apps_tx.clone();
+            let session = self.apps_generation;
             thread::spawn(move || {
                 for wait in [100, 200, 300, 600, 1000] {
                     thread::sleep(Duration::from_millis(wait));
-                    if tx.send(read_apps()).is_err() {
+                    if tx.send((session, read_apps())).is_err() {
                         break;
                     }
                 }
