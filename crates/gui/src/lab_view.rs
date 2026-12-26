@@ -522,6 +522,26 @@ fn spread(words: &[(f32, f32)], gap: f32, room: [f32; 2]) -> Option<Vec<f32>> {
     places.first().is_some_and(|x| *x >= room[0] - 0.5).then_some(places)
 }
 
+/// Break at the last whole word that fits, keeping both rows inside this speaker's time.
+pub(crate) fn wrap_at(widths: &[f32], gap: f32, room: f32) -> Option<usize> {
+    let mut used = 0.;
+    let mut split = None;
+    for (i, width) in widths.iter().enumerate() {
+        if *width > room {
+            return None;
+        }
+        if used + width > room {
+            if split.is_some() {
+                return None;
+            }
+            split = Some(i);
+            used = 0.;
+        }
+        used += width + gap;
+    }
+    Some(split.unwrap_or(widths.len()))
+}
+
 /// Words along the front edge, and what the edges mean.
 fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], others: Option<&Others>, live: bool, [from, secs]: [f64; 2], window: &mut Window, cx: &mut App) {
     let Some(camera) = land.camera else { return };
@@ -604,7 +624,7 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], others: Option<&
     let front = |t: f32| on(t / secs as f32, 1.0, 0.0);
     let colour = |start, end| theme::mix(theme::dim(), gpui::white(), land.lit(start, end));
     // Each word stands under its own sound, or as near to it as its neighbours let it. A phrase without room for all
-    // its words stands where it starts and breaks off with dots.
+    // its words on one line wraps under the same section of the landscape.
     let phrases: Vec<_> = words.chunk_by(|a, b| b.1 - a.2 < PAUSE).collect();
     for (i, phrase) in phrases.iter().enumerate() {
         let [x, y] = front(phrase[0].1);
@@ -623,6 +643,18 @@ fn paint_words(land: &Land, words: &[(SharedString, f32, f32)], others: Option<&
         if let Some(places) = spread(&wide, gap, [x, end]) {
             for ((text, start, end), x) in phrase.iter().zip(places) {
                 paint_text(text.clone(), points, colour(*start, *end), [x, y + 4.0], window, cx);
+            }
+            continue;
+        }
+        let widths: Vec<_> = wide.iter().map(|(_, w)| *w).collect();
+        if let Some(split) = wrap_at(&widths, 4., end - x) {
+            let mut at = x;
+            for (j, ((word, start, stop), width)) in phrase.iter().zip(widths).enumerate() {
+                if j == split {
+                    at = x;
+                }
+                paint_text(word.clone(), points, colour(*start, *stop), [at, y + if j < split { 4. } else { 23. }], window, cx);
+                at += width + 4.;
             }
             continue;
         }

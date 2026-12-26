@@ -104,12 +104,19 @@ impl Facts {
             "disabled" => Some(false),
             _ => None,
         });
-        let lines = log().unwrap_or_default();
+        let mut facts = Self { kept, starts, ..Self::default() };
+        facts.refresh_log();
+        facts
+    }
+
+    pub fn refresh_log(&mut self) {
+        let Ok(lines) = log() else { return };
         let lines = String::from_utf8_lossy(&lines);
         let mic = spans(&lines);
         let lately = lines.lines().rev().filter_map(log_line).enumerate()
             .filter(|(i, (_, says))| *i < NEWEST || is_problem(says)).map(|(_, line)| line).take(4 * NEWEST).collect();
-        Self { kept, starts, lately, mic }
+        self.lately = lately;
+        self.mic = mic;
     }
 
     /// Only for the next login: what runs now goes on.

@@ -12,8 +12,8 @@ const DEEP: f32 = 1.25;
 const HIGH: f32 = 0.46;
 /// From the middle of the land to the eye, over the ground.
 const AWAY: f32 = 3.5;
-/// Room under the front edge, in pixels, for a line of words.
-const WORDS: f32 = 30.0;
+/// Room under the front edge, in pixels, for two lines of words.
+const WORDS: f32 = 46.0;
 /// Room over a strip for its title.
 const TITLE: f32 = 40.0;
 /// The pitch line floats over the back edge, clear of the loudest hill under it.

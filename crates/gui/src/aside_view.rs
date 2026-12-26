@@ -56,7 +56,9 @@ pub fn either(id: &'static str, small: bool, app: &MicApp, cx: &mut Context<MicA
     let wide = if small { 92.0 } else { 118.0 };
     if app.private() {
         return Some(
-            button(id, (!small).then_some("mic"), "Resume", Look::Lit(theme::cream()), cx, |app, _, _| app.send(Request::Aside(false)))
+            button(format!("{id}-resume"), (!small).then_some("mic"), "Resume", Look::Lit(theme::cream()), cx, |app, _, _| app.send(Request::Aside(false)))
+                // GPUI keeps the open tooltip by element id across frames.
+                .debug_selector(move || id.into())
                 .w(gpui::px(wide))
                 .tooltip(tip("You are private: no app hears you. Press to let them hear you again.")),
         );

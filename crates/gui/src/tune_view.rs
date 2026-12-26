@@ -71,9 +71,11 @@ pub fn render(app: &MicApp, tune: &Tune, small: bool, wide: bool, window: &gpui:
             .child(lights("Working out your sound", 1.0, "Nearly done".into()))
             .child(levels(app, "Your voice, live", false, small, false)),
         Tune::Done(report) if small => done(app, report, small, wide, window, cx),
-        // A low window has less room than the findings need.
+        // GPUI counts the plate's absolute grain layer plus its padding as overflow if the plate itself scrolls.
         Tune::Done(report) => div().flex().flex_col().child(
-            done(app, report, small, wide, window, cx).id("tune-done").flex_1().min_h_0().scrolls("tune-done"),
+            div().id("tune-done").flex().flex_col().flex_1().min_h_0()
+                .child(crate::page::filled(done(app, report, small, wide, window, cx)))
+                .scrolls("tune-done"),
         ),
         Tune::Failed(why) => sheet(0, small, wide, cx)
             .child(says("That did not work", why.clone(), small, window))
@@ -133,7 +135,8 @@ fn where_to_speak(zoned: bool, alone: bool, window: &Window) -> Div {
     let tight = !crate::header::narrow(window) && crate::header::tight(window);
     // The warning that an app listens takes some of the height too.
     let short = tight && !alone && crate::header::low(window);
-    let mic = if short { 80. } else if tight { 100. } else { 150. };
+    let compact = !zoned && !crate::page::tall(window);
+    let mic = if short { 80. } else if tight || compact { 100. } else { 150. };
     let zones = [(5.0, theme::amber()), (15.0, theme::live()), (30.0, theme::phones())];
     let picture = canvas(|_, _, _| (), move |area, (), window, _| {
         let scale = f32::from(area.size.width) / SHOWN;
@@ -189,14 +192,14 @@ fn where_to_speak(zoned: bool, alone: bool, window: &Window) -> Div {
     };
     let picture = div()
         .relative()
-        .h(px(if short { 100. } else if zoned || !crate::editors::wide(window) { 150. } else { 250. }))
+        .h(px(if short { 100. } else if compact || zoned || !crate::editors::wide(window) { 150. } else { 250. }))
         .rounded_md()
         .bg(theme::well())
         .overflow_hidden()
         // The front of the mic is a third down its picture, where the arcs begin.
         .child(hero::portrait(mic, Some(theme::live()), window).absolute().right(px(10.)).top(gpui::relative(0.5)).mt(px(-0.31 * mic * hero::TALL)))
         .child(div().absolute().top_0().bottom_0().left(px(12.)).right(px(mic + 6.)).child(picture.absolute().size_full()).child(mark(5., "5 cm").mt(px(if short { -40. } else { -52. })).mr(px(-30.))).child(mark(15., "15 cm").child(div().text_color(theme::live()).child("Best"))).child(mark(30., "30 cm")));
-    panel()
+    panel().debug_selector(|| "speak-guide".into()).when(compact, |s| s.gap_2().p_3())
         // The plate around it writes in black.
         .text_color(theme::text())
         .child(title("Where to speak", 22.))
@@ -436,7 +439,7 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
     let other = other_steps(app);
     // What to do next stands above the findings, so that no window cuts it off.
     sheet(2, small, wide, cx)
-        .when(low && !small, |s| s.gap(px(10.)))
+        .when(!small && !crate::page::tall(window), |s| s.gap_2().py_2())
         .child(div().flex().flex_none().items_center().gap_3().child(says(head, words, small, window).flex_1().min_w_0()).children(hear))
         .child(next)
         .map(|s| {
@@ -467,7 +470,7 @@ fn done(app: &MicApp, report: &TuneReport, small: bool, wide: bool, window: &gpu
                 let (tone, rest): (Vec<_>, Vec<_>) = report.findings.iter().partition(|f| f.what == "Tone");
                 let left = div().flex().flex_col().flex_1().min_w_0().min_h_0().gap_3()
                     .children(tone.into_iter().map(|f| card(app, f).flex_none()))
-                    .child(crate::editors::levels_plot(app, crate::sound_view::Step::Out, false, window, cx).flex_1().min_h(px(120.)));
+                    .child(crate::editors::levels_plot(app, crate::sound_view::Step::Out, false, window, cx).flex_1().min_h(px(84.)));
                 let right = div().flex().flex_col().justify_between().flex_1().min_w_0().px_4().py_3().rounded_md().bg(theme::well()).text_color(theme::text())
                     .children(rest.into_iter().map(|f| {
                         let (colour, grade) = judged(f, app.kept.is_some());

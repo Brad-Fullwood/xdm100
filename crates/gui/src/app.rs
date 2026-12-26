@@ -362,6 +362,8 @@ pub struct MicApp {
     /// The steps of a firmware update are shown although nothing is new.
     pub(crate) update_tool: bool,
     pub(crate) facts: firmware_view::Facts,
+    pub(crate) facts_generation: u64,
+    reading_facts: bool,
     /// Only show problems in the recent log on Settings.
     /// Whether the log is shown with more than its problems, once the user chose that.
     pub(crate) log_all: Option<bool>,
@@ -544,6 +546,8 @@ impl MicApp {
             list_open: false,
             update_tool: false,
             facts: Default::default(),
+            facts_generation: 0,
+            reading_facts: false,
             log_all: None,
             show_log: false,
             log_saved: None,
@@ -667,6 +671,10 @@ impl MicApp {
                     self.beside_take = false;
                 }
                 self.dictation.keep(&state.words);
+                let before = &self.state.keeping_up;
+                if self.page == Page::Firmware && (state.keeping_up.breaks > before.breaks || state.keeping_up.noisy > before.noisy) {
+                    self.read_facts(true, cx);
+                }
                 self.state = state;
                 if self.page == Page::Mixer && !self.mix_chosen && !self.mix_settled {
                     self.settle_mix();
@@ -1208,18 +1216,7 @@ impl MicApp {
                 self.send(Request::ListRecordings);
                 self.update_tool = false;
                 self.log_saved = None;
-                // The tests know nothing of this computer.
-                if !cfg!(test) {
-                    let facts = cx.background_executor().spawn(async { firmware_view::Facts::read() });
-                    cx.spawn(async move |this, cx| {
-                        let facts = facts.await;
-                        let _ = this.update(cx, |app, cx| {
-                            app.facts = facts;
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                }
+                self.read_facts(false, cx);
             }
             Page::Calls => {
                 self.send(Request::ListCalls);
@@ -1338,6 +1335,41 @@ impl MicApp {
             });
         })
         .detach();
+    }
+
+    fn read_facts(&mut self, after_event: bool, cx: &mut Context<Self>) {
+        self.facts_generation += 1;
+        if cfg!(test) || self.reading_facts {
+            return;
+        }
+        self.reading_facts = true;
+        let mut generation = self.facts_generation;
+        let mut previous = after_event.then(|| self.facts.clone());
+        cx.spawn(async move |this, cx| {
+            loop {
+                // Give the journal time to index the line and collect any other breaks in this burst.
+                if previous.is_some() {
+                    cx.background_executor().timer(Duration::from_millis(350)).await;
+                }
+                let facts = cx.background_executor().spawn(async move {
+                    if let Some(mut facts) = previous {
+                        facts.refresh_log();
+                        facts
+                    } else {
+                        firmware_view::Facts::read()
+                    }
+                }).await;
+                let Ok(next) = this.update(cx, |app, cx| {
+                    app.facts = facts;
+                    cx.notify();
+                    app.reading_facts = app.page == Page::Firmware && app.facts_generation != generation;
+                    app.reading_facts.then(|| (app.facts_generation, app.facts.clone()))
+                }) else { break };
+                let Some((newer, facts)) = next else { break };
+                generation = newer;
+                previous = Some(facts);
+            }
+        }).detach();
     }
 
     /// Ask where to save what the service wrote down, and save it.

@@ -254,7 +254,6 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
         .role(Role::Image)
         .aria_label("Your level over the last minute")
         .w_full()
-        .max_w(px(620.))
         .h(px(46.))
         .px(px(12.))
         .pt(px(5.))
@@ -432,7 +431,7 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .child(state(app, there, small, cx))
         .when(minutes(window), |s| {
             // The level and who hears it stand together and keep their widths through a call. The last minute takes
-            // what is left, up to where its stripes get too wide.
+            // what is left before the sound menu.
             let (long, card) = if huge(window) { (560., 640.) } else if f32::from(window.viewport_size().width) > 2100.0 { (440., 440.) } else { (360., 380.) };
             s.child(device(app, cx))
                 .child(meter(app, live, muted || lost).flex_none().w(px(long)))

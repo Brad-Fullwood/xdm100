@@ -162,3 +162,71 @@ fn a_narrow_library_has_the_way_to_another_recording_at_the_top(cx: &mut TestApp
     click(cx, "recording-1");
     assert!(!on_screen(cx, "library-search") && on_screen(cx, "show-list"));
 }
+
+#[gpui::test]
+fn the_room_and_result_fit_the_setup_sheet(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Mic);
+    for (width, height) in [(1896., 1000.), (1280., 800.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        let mut state = app.read_with(cx, |app, _| app.state.clone());
+        state.tune = Some(Tune::Quiet { left: 2. });
+        tell(&app, cx, Event::State(state.clone()));
+        assert!(cx.debug_bounds("speak-guide").unwrap().bottom() <= px(height), "at {width}");
+        let findings = ["Level", "Noise", "Echo", "Plosives", "Loudness", "Tone"].map(|what| Finding {
+            grade: Grade::Good, what: what.into(), heard: "Clear".into(), advice: "Keep it.".into(),
+        });
+        state.tune = Some(Tune::Done(TuneReport { findings: findings.into(), can_undo: true }));
+        tell(&app, cx, Event::State(state));
+        assert_eq!(crate::bar::handle("tune-done").max_offset().y, px(0.), "at {width}");
+    }
+}
+
+#[gpui::test]
+fn the_private_button_changes_direction_in_place(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    cx.simulate_resize(size(px(760.), px(540.)));
+    cx.run_until_parked();
+    let mut state = app.read_with(cx, |app, _| app.state.clone());
+    state.listeners = vec![Listener { id: 1, name: "Teams".into(), hears: Hears::Xdm100, plain: true }];
+    tell(&app, cx, Event::State(state.clone()));
+    let place = centre(cx, "private-on");
+    click(cx, "private-on");
+    assert_eq!(requests(&sent).last(), Some(&Request::Aside(true)));
+    state.aside = Some(xdm100_core::ipc::Aside::On);
+    tell(&app, cx, Event::State(state));
+    assert_eq!(place, centre(cx, "private-on"));
+    click(cx, "private-on");
+    assert_eq!(requests(&sent).last(), Some(&Request::Aside(false)));
+}
+
+#[gpui::test]
+fn the_minute_uses_the_space_before_the_menu(cx: &mut TestAppContext) {
+    let (_, _, cx) = open(cx, OLD, Page::Mic);
+    cx.simulate_resize(size(px(3052.), px(1648.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("minute").unwrap().size.width > px(620.));
+}
+
+#[gpui::test]
+fn a_new_dropout_reads_the_log_only_on_settings(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Firmware);
+    let mut state = app.read_with(cx, |app, _| app.state.clone());
+    let first = app.read_with(cx, |app, _| app.facts_generation);
+    state.keeping_up.breaks += 1;
+    tell(&app, cx, Event::State(state.clone()));
+    tell(&app, cx, Event::State(state.clone()));
+    assert_eq!(app.read_with(cx, |app, _| app.facts_generation), first + 1);
+    app.update(cx, |app, cx| app.open_page(Page::Mic, cx));
+    state.keeping_up.breaks += 1;
+    tell(&app, cx, Event::State(state));
+    assert_eq!(app.read_with(cx, |app, _| app.facts_generation), first + 1);
+}
+
+#[test]
+fn a_passage_wraps_at_a_whole_word_under_the_landscape() {
+    use crate::lab_view::wrap_at;
+    assert_eq!(wrap_at(&[30., 45., 15., 25.], 4., 80.), Some(2));
+    assert_eq!(wrap_at(&[30., 45.], 4., 79.), Some(2));
+    assert_eq!(wrap_at(&[30., 45., 40.], 4., 50.), None);
+}
