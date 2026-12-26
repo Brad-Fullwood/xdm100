@@ -81,23 +81,27 @@ impl Mic {
     pub fn ask(&mut self, command: &Command) -> Result<Vec<u8>> {
         while self.read_report(Duration::ZERO)?.is_some() {}
         // Now and then the mic takes nothing for the five seconds the kernel waits, and takes the next one at once.
-        // Asking or setting the same thing twice does no harm.
-        match self.file.write_all(command.bytes()) {
-            Err(e) if e.kind() == ErrorKind::TimedOut => self.file.write_all(command.bytes()),
-            done => done,
-        }
-        .context("write to the mic")?;
-        let end = Instant::now() + REPLY_TIMEOUT;
-        loop {
-            let left = end.saturating_duration_since(Instant::now());
-            if let Some(report) = self.read_report(left)?
-                && let Some(reply) = command.reply(&report)
-            {
-                return Ok(reply?.to_vec());
+        // A busy computer can also miss the time for an answer. One silence is no reason to call the mic unplugged,
+        // and asking or setting the same thing twice does no harm.
+        for _ in 0..2 {
+            match self.file.write_all(command.bytes()) {
+                Err(e) if e.kind() == ErrorKind::TimedOut => self.file.write_all(command.bytes()),
+                done => done,
             }
-            if left.is_zero() {
-                bail!("no reply from the mic");
+            .context("write to the mic")?;
+            let end = Instant::now() + REPLY_TIMEOUT;
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                if let Some(report) = self.read_report(left)?
+                    && let Some(reply) = command.reply(&report)
+                {
+                    return Ok(reply?.to_vec());
+                }
+                if left.is_zero() {
+                    break;
+                }
             }
         }
+        bail!("no reply from the mic")
     }
 }

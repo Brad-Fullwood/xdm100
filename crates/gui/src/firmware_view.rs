@@ -590,7 +590,11 @@ fn health(app: &MicApp, small: bool, with_log: bool, cx: &mut Context<MicApp>) -
         .flex_none()
         .tooltip(tip("Noise removal needs the most work of all steps. Turned off, a busy computer keeps up more easily."))
     });
-    let dropouts = row(state, if kept.breaks == 0 && kept.noisy > 0 { "Noise" } else { "Dropouts" }, told).children(lighter).debug_selector(move || format!("kept-{}", state.0));
+    let dropouts = row(state, if kept.breaks == 0 && kept.noisy > 0 { "Noise" } else { "Dropouts" }, told);
+    // Under the words and in line with them, because beside them it leaves too little room in a narrow column.
+    let dropouts = div().flex().flex_col().child(dropouts)
+        .children(lighter.map(|b| div().flex().pb(px(8.)).pl(px(if small { 32. } else { 162. })).child(b)))
+        .debug_selector(move || format!("kept-{}", state.0));
     let model = if app.state.words.model == Model::Ready {
         row(good, "Speech to text", "Ready. 25 languages, on this computer only.".into())
     } else {
