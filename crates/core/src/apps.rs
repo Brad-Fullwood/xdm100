@@ -8,8 +8,18 @@ use crate::{
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// The PipeWire tools can wait indefinitely for a stopped server. std::process has no
+/// deadline for output(), so let coreutils stop the whole helper, including its pipes.
+pub fn pipewire_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("timeout");
+    command.args(["--kill-after=1s", "6s", program]);
+    command
+}
+
 /// The studio sound that takes the place of the mic, see `docs/audio.md`.
 pub const STUDIO_NODE: &str = "unify_studio";
+/// This temporary source emits only zeros to start PulseAudio clients.
+pub const INTRO_NODE: &str = "unify_studio_start";
 
 /// The nodes and links of a `pw-dump` dump.
 struct Graph<'a> {
@@ -86,21 +96,29 @@ pub fn parse_programs(dump: &str) -> serde_json::Result<(Vec<AppStream>, Vec<Lis
     let mut listeners: Vec<Listener> = graph
         .streams("Stream/Input/Audio")
         .filter_map(|(id, props)| {
-            let sources = || graph.links.iter().filter(|(_, to)| *to == id).filter_map(|(from, _)| graph.nodes.get(from));
-            let from = sources().next()?;
-            // A program can be linked to the mic and to the studio sound for a moment, see `Introductions`.
-            let plain = sources().any(|from| node_name(from).starts_with(gain::NODE));
-            // Level meters and visualisers listen to a playback device.
-            if !from["media.class"].as_str()?.starts_with("Audio/Source") {
-                return None;
-            }
+            let sources = graph.links.iter().filter(|(_, to)| *to == id).filter_map(|(from, _)| graph.nodes.get(from));
+            // Privacy silences only our outputs. A direct link to the XDM-100 prevents
+            // confirmation. A second microphone still matters even if the studio is linked too.
+            let input = |p: &Value| p["media.class"].as_str().is_some_and(|c| c.starts_with("Audio/Source") || c == "Audio/Duplex");
+            let from = sources.max_by_key(|p| {
+                let source = node_name(p);
+                if source.starts_with(gain::NODE) { 4 }
+                else if source == INTRO_NODE { 0 }
+                else if source == STUDIO_NODE { 2 }
+                else if Mix::ALL.into_iter().any(|m| m.pipewire_name() == Some(source)) { 1 }
+                else if input(p) { 3 }
+                else { 0 }
+            })?;
             let source = node_name(from);
-            let hears = if source.starts_with(gain::NODE) || source == STUDIO_NODE {
+            let plain = source.starts_with(gain::NODE);
+            let hears = if plain || source == STUDIO_NODE {
                 Hears::Xdm100
             } else if let Some(mix) = Mix::ALL.into_iter().find(|m| m.pipewire_name() == Some(source)) {
                 Hears::Mix(mix)
-            } else {
+            } else if source != INTRO_NODE && input(from) {
                 Hears::Other(from["node.description"].as_str().unwrap_or(source).to_owned())
+            } else {
+                return None;
             };
             Some(Listener { id: id as u32, name: program_name(props).to_owned(), hears, plain })
         })
@@ -184,6 +202,8 @@ mod tests {
             node(2, "Audio/Source", "unify_chat_mic", "XDM-100"),
             node(3, "Audio/Source", "webcam", ""),
             node(5, "Audio/Source/Internal", STUDIO_NODE, "XDM-100"),
+            node(6, "Audio/Source/Virtual", INTRO_NODE, "XDM-100"),
+            node(7, "Audio/Duplex", "headset", ""),
             node(4, "Audio/Sink", "speakers", ""),
             node(10, input, "Brave input", "Brave input"),
             node(11, input, "teams", "Teams"),
@@ -202,5 +222,23 @@ mod tests {
             listener(11, "Teams", Hears::Mix(Mix::Chat)),
             listener(16, "Zoom", Hears::Xdm100),
         ]);
+        for links in [[4, 3, 5, 1], [1, 5, 3, 4]] {
+            let mut multiple = dump.clone();
+            multiple.as_array_mut().unwrap().extend(links.map(|from| link(from, 15)));
+            let (_, list) = parse_programs(&multiple.to_string()).unwrap();
+            let client = list.iter().find(|l| l.id == 15).unwrap();
+            assert!(client.plain && client.hears == Hears::Xdm100);
+        }
+        for (links, heard) in [
+            ([5, 4, 6, 3], Hears::Other("About webcam".into())),
+            ([7, 6, 2, 5], Hears::Other("About headset".into())),
+            ([6, 5, 4, 6], Hears::Xdm100),
+        ] {
+            let mut multiple = dump.clone();
+            multiple.as_array_mut().unwrap().extend(links.map(|from| link(from, 15)));
+            let (_, list) = parse_programs(&multiple.to_string()).unwrap();
+            let client = list.iter().find(|l| l.id == 15).unwrap();
+            assert!(!client.plain && client.hears == heard);
+        }
     }
 }

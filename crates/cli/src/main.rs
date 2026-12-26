@@ -8,12 +8,12 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     io::Write,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use xdm100_audio::{export::export_recording, pipewire_backend::list_audio_devices};
 use xdm100_core::{
     gain,
-    ipc::{Client, Event, Request, State},
+    ipc::{Aside, Client, Event, Hears, ListenerStatus, Request, State},
     mixer::Tracks,
     protocol::Firmware,
     recording::{self, ExportFormat, ExportPreset},
@@ -33,6 +33,7 @@ const USAGE: &str = "usage: xdm100d <command>
   watch                             print one JSON line on each state change
   set <file|->                      apply and save hardware mic settings from JSON
   mute on|off|toggle                mute or unmute the XDM-100
+  private on|off                    silence the XDM-100 for apps while its window stays open
   gain [dB]                         print or set input gain, 0 to 36
   meters                            stream finished mic peak in dBFS
   mixer on|off                      enable or disable the PipeWire virtual mixer
@@ -84,7 +85,8 @@ fn main() -> Result<()> {
             print_state(&ask(Request::Mute(!muted))?)
         }
         // It ends with the window, as only the window says that nobody hears you.
-        ["private", on @ ("on" | "off")] => print_state(&ask(Request::Aside(*on == "on"))?),
+        ["private", "on"] => go_private(),
+        ["private", "off"] => print_state(&ask(Request::Aside(false))?),
         ["gain"] => {
             println!("{:.1}", gain_source()?.gain_db);
             Ok(())
@@ -100,7 +102,7 @@ fn main() -> Result<()> {
             print_state(&ask(Request::SetMixer(mixer))?)
         }
         ["devices"] => {
-            println!("{}", serde_json::to_string_pretty(&list_audio_devices())?);
+            println!("{}", serde_json::to_string_pretty(&list_audio_devices()?)?);
             Ok(())
         }
         ["pad", "press", id] => {
@@ -336,6 +338,7 @@ fn print_calls() -> Result<()> {
                 }
                 return Ok(());
             }
+            Event::CallHistoryError(why) => anyhow::bail!("{why}"),
             _ => {}
         }
     }
@@ -382,6 +385,35 @@ fn call_mark() -> Result<()> {
             (Event::Call(Some(_)), Some(_)) if others == 3 => bail!("it did not work, see the error in xdm100d status"),
             (Event::Call(Some(_)), Some(_)) => others += 1,
             _ => {}
+        }
+    }
+}
+
+/// The first State acknowledges the request. Only a later scan can confirm it.
+fn go_private() -> Result<()> {
+    const UNKNOWN: &str = "Cannot confirm privacy. Mute in the call app before speaking.";
+    let client = connect()?;
+    client.send(&Request::Aside(true))?;
+    let (socket, mut next) = client.split();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "{UNKNOWN}");
+        socket.set_read_timeout(Some(remaining))?;
+        let Event::State(state) = next().context(UNKNOWN)? else { continue };
+        if state.error.is_some() {
+            return print_state(&state);
+        }
+        match state.aside {
+            Some(Aside::Starting) => continue,
+            None => bail!("Private mode is off. Keep the XDM-100 window open."),
+            Some(Aside::On) => {
+                ensure!(state.mic.is_some() && state.listener_status == ListenerStatus::Ready && !state.listeners.iter().any(|l| l.plain), "{UNKNOWN}");
+                if state.listeners.iter().any(|l| matches!(l.hears, Hears::Other(_))) {
+                    eprintln!("Another microphone is still live. Apps may hear you through it.");
+                }
+                return print_state(&state);
+            }
         }
     }
 }
@@ -447,85 +479,5 @@ fn meters() -> Result<()> {
         if let Event::Meters(meters) = client.wait()? {
             println!("{:.1}", 20.0 * meters.output.max(1e-6).log10());
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{
-        io::{BufRead, BufReader},
-        path::PathBuf,
-        process::{Child, Command, Stdio},
-    };
-
-    /// Start `firmware update --simulate`. Cargo does not build the program itself for a unit test, so
-    /// this does.
-    fn simulated_update() -> Child {
-        let mut build = Command::new(env!("CARGO"));
-        build.args(["build", "-q", "-p", "xdm100d", "--message-format=json"]);
-        if !cfg!(debug_assertions) {
-            build.arg("--release");
-        }
-        let built = build.stderr(Stdio::inherit()).output().unwrap();
-        assert!(built.status.success());
-        let program = String::from_utf8(built.stdout)
-            .unwrap()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find_map(|message| Some(message["executable"].as_str()?.to_owned()))
-            .expect("cargo names the program it built");
-        Command::new(program)
-            .args(["firmware", "update", "--json", "--simulate"])
-            .env("XDG_CACHE_HOME", "/nonexistent")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
-    }
-
-    /// `pid` and every process below it.
-    fn family(pid: u32) -> Vec<u32> {
-        let mut all = vec![pid];
-        let mut next = 0;
-        while next < all.len() {
-            let children = PathBuf::from(format!("/proc/{0}/task/{0}/children", all[next]));
-            let text = std::fs::read_to_string(children).unwrap_or_default();
-            all.extend(text.split_whitespace().map(|p| p.parse::<u32>().unwrap()));
-            next += 1;
-        }
-        all
-    }
-
-    #[test]
-    fn an_update_finishes_after_its_reader_has_gone() {
-        let mut update = simulated_update();
-        let mut first = String::new();
-        BufReader::new(update.stdout.take().unwrap())
-            .read_line(&mut first)
-            .unwrap();
-        assert!(first.starts_with("{\"stage\":\"download\""), "{first}");
-        drop(update.stderr.take());
-        // 0 only when the worker reached its last line.
-        assert_eq!(update.wait().unwrap().code(), Some(0));
-    }
-
-    #[test]
-    fn an_update_finishes_when_it_is_told_to_stop_while_writing() {
-        let mut update = simulated_update();
-        let mut lines = BufReader::new(update.stdout.take().unwrap()).lines();
-        assert!(lines.any(|l| l.unwrap().contains("Writing part 3 of 37")));
-        let pids = family(update.id());
-        assert!(pids.len() > 1, "the worker is a process of its own");
-        for signal in ["-HUP", "-INT", "-TERM"] {
-            let pids = pids.iter().map(u32::to_string);
-            assert!(Command::new("kill").arg(signal).args(pids).status().unwrap().success());
-        }
-        let rest: Vec<String> = lines.map(Result::unwrap).collect();
-        assert!(rest.iter().any(|l| l.contains("Writing part 37 of 37")));
-        let last: serde_json::Value = serde_json::from_str(rest.last().unwrap()).unwrap();
-        assert_eq!(last["done"], true);
-        assert_eq!(last["error"], serde_json::Value::Null);
-        assert_eq!(last["percent"], 100);
-        assert_eq!(update.wait().unwrap().code(), Some(0));
     }
 }

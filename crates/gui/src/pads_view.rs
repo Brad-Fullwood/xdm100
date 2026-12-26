@@ -410,7 +410,7 @@ fn head(app: &MicApp, width: Width, banks: Option<Div>, cards: bool, cx: &mut Co
 /// Who hears a pad that is pressed now, in a few words beside the button that stops them.
 pub(crate) fn who_hears(app: &MicApp) -> (String, gpui::Hsla) {
     let channel = app.mixer.enabled && app.mixer.channels.iter().any(|c| c.source == Source::Pads);
-    if app.call.is_some() && app.state.listeners.is_empty() {
+    if app.listener_warning().is_some() || (app.call.is_some() && app.state.listeners.is_empty()) {
         ("Checking who hears them".into(), theme::dim())
     } else if let Some(name) = mixer_view::not_on_call_mix(app) {
         (format!("Not heard in {name}"), theme::amber())

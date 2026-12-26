@@ -3,6 +3,29 @@ use super::*;
 use crate::other_mic_view::Pressed;
 use std::time::{Duration, Instant};
 
+#[gpui::test]
+fn a_private_call_resumes_the_xdm100_without_changing_hardware_mute(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    let mut state = app.read_with(cx, |app, _| app.state.clone());
+    state.aside = Some(xdm100_core::ipc::Aside::On);
+    tell(&app, cx, Event::State(state.clone()));
+    tell(&app, cx, on(None));
+    assert!(on_screen(cx, "resume-call") && !on_screen(cx, "unmute-call"));
+    requests(&sent);
+    click(cx, "resume-call");
+    assert_eq!(requests(&sent), [Request::Aside(false)]);
+    tell(&app, cx, on(Some("Webcam")));
+    assert!(!on_screen(cx, "resume-call") && !on_screen(cx, "unmute-call"));
+    assert!(on_screen(cx, "who-elsewhere"));
+    state.mic.as_mut().unwrap().muted = true;
+    tell(&app, cx, Event::State(state));
+    tell(&app, cx, on(None));
+    assert!(!on_screen(cx, "resume-call") && on_screen(cx, "unmute-call"));
+    requests(&sent);
+    click(cx, "unmute-call");
+    assert_eq!(requests(&sent), [Request::Mute(false)]);
+}
+
 fn on(mic: Option<&str>) -> Event {
     let other_mic = mic.map(Into::into);
     Event::Call(Some(Call { app: "Teams".into(), listener: Some(155), started_unix: 5, secs: 100.0, talk: talk(), other_mic, ..Call::default() }))

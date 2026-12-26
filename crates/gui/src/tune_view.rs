@@ -218,7 +218,8 @@ fn step(step: TuneStep) -> impl Fn(&mut MicApp, &mut gpui::Window, &mut Context<
 
 /// Whoever is in a call hears the set-up, so with an app listening it asks first.
 pub fn start(app: &mut MicApp, _: &mut gpui::Window, cx: &mut Context<MicApp>) {
-    if app.hearing().is_empty() {
+    app.awaiting_private = None;
+    if app.safe_to_practise() {
         begin(app);
     } else {
         app.confirm = Some(Confirm::TuneInCall);

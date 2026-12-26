@@ -1,13 +1,13 @@
 //! Deterministic, pure-Rust multi-bus UNIFY mixing engine.
 use crate::{
     check::MicCheck,
-    tune::Listener,
+    compare::{Player, TakeRecorder},
     dsp::{ChannelDsp, SAMPLE_RATE, db_to_lin},
     pads::PadEngine,
     recorder::Recorder,
     studio::StudioChain,
-    compare::{Player, TakeRecorder},
     taste::Taster,
+    tune::Listener,
     voice_fx::VoiceFxProcessor,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -22,6 +22,19 @@ use xdm100_core::{
 pub struct MixOutputs {
     pub mixes: BTreeMap<Mix, Vec<[f32; 2]>>,
     pub meters: Meters,
+}
+
+/// A pedal can retain a whole second of input, even while that pedal is switched off.
+/// Local-only audio must never go through a processor that feeds programs later.
+struct Microphone {
+    dsp: ChannelDsp,
+    pedals: Box<VoiceFxProcessor>,
+}
+
+impl Default for Microphone {
+    fn default() -> Self {
+        Self { dsp: ChannelDsp::new(SAMPLE_RATE), pedals: Box::default() }
+    }
 }
 
 pub struct MixEngine {
@@ -44,8 +57,9 @@ pub struct MixEngine {
     pub tune: Option<Listener>,
     /// Programs hear nothing from the mixes.
     pub silent: bool,
-    dsp: HashMap<Source, ChannelDsp>,
-    voice_fx: HashMap<Source, VoiceFxProcessor>,
+    private_chain: StudioChain,
+    microphones: HashMap<Source, [Microphone; 2]>,
+    was_silent: bool,
 }
 
 impl Default for MixEngine {
@@ -56,7 +70,7 @@ impl Default for MixEngine {
 
 impl MixEngine {
     pub fn new(mixer: Mixer) -> Self {
-        Self {
+        let mut engine = Self {
             mixer,
             xdm_sound: Sound::default(),
             xdm_firmware: None,
@@ -70,13 +84,56 @@ impl MixEngine {
             player: None,
             tune: None,
             silent: false,
-            dsp: HashMap::new(),
-            voice_fx: HashMap::new(),
-        }
+            private_chain: StudioChain::live(),
+            microphones: HashMap::new(),
+            was_silent: false,
+        };
+        engine.prepare_microphones();
+        engine
     }
 
     pub fn set_mixer(&mut self, mixer: Mixer) {
         self.mixer = mixer.complete();
+        self.prepare_microphones();
+    }
+
+    fn prepare_microphones(&mut self) {
+        self.microphones.retain(|source, _| self.mixer.channel(source).is_some());
+        for ch in &self.mixer.channels {
+            if ch.source.is_mic() {
+                self.microphones.entry(ch.source.clone()).or_default();
+            }
+        }
+    }
+
+    /// Run from the settings/command handler, never from a process callback.
+    pub(crate) fn prepare_studio(&mut self) {
+        if self.studio.on && self.studio.clean.on && self.studio.clean.amount > 0.0 {
+            self.chain.prepare_cleaning();
+            if self.silent {
+                self.private_chain.prepare_cleaning();
+            }
+        }
+    }
+
+    /// Switch even when the mixer is idle throughout a private interval.
+    pub(crate) fn set_silent(&mut self, silent: bool) {
+        self.silent = silent;
+        self.select_microphones();
+    }
+
+    fn select_microphones(&mut self) {
+        if self.was_silent == self.silent {
+            return;
+        }
+        self.was_silent = self.silent;
+        let chain = if self.silent { &mut self.private_chain } else { &mut self.chain };
+        chain.discard_audio();
+        for mic in self.microphones.values_mut() {
+            let mic = &mut mic[usize::from(self.silent)];
+            mic.dsp = ChannelDsp::new(SAMPLE_RATE);
+            mic.pedals.discard_audio();
+        }
     }
 
     pub fn set_xdm_hardware(&mut self, firmware: Option<Firmware>, sound: Sound) {
@@ -124,6 +181,13 @@ impl MixEngine {
         let backchannel = self.pads.backchannel_sources();
         let effective_voice = self.voice();
 
+        // Share the normal processing with local outputs up to the privacy boundary.
+        // During privacy run only the local bank, including its own noise remover.
+        self.select_microphones();
+        self.private_chain.watched = self.chain.watched;
+        let chain = if self.silent { &mut self.private_chain } else { &mut self.chain };
+        let bank = usize::from(self.silent);
+
         // 3. Process each channel buffer: gain, software DSP, Voice FX, track recording, channel meter.
         let mut processed: Vec<(usize, Vec<[f32; 2]>)> =
             Vec::with_capacity(self.mixer.channels.len());
@@ -152,22 +216,13 @@ impl MixEngine {
 
             // Channel DSP: extra mics run full software APHEX strip; XDM-100 on fw 1.0.0 runs
             // optional software gate fallback if gate is switched on.
-            match &ch.source {
-                Source::Mic(_) => {
-                    let dsp = self
-                        .dsp
-                        .entry(ch.source.clone())
-                        .or_insert_with(|| ChannelDsp::new(SAMPLE_RATE));
-                    dsp.process(&mut buf, &ch.sound, false);
+            let mut mic = self.microphones.get_mut(&ch.source).map(|m| &mut m[bank]);
+            if let Some(mic) = &mut mic {
+                match &ch.source {
+                    Source::Mic(_) => mic.dsp.process(&mut buf, &ch.sound, false),
+                    Source::Xdm100 if xdm_needs_sw_gate => mic.dsp.process(&mut buf, &self.xdm_sound, true),
+                    _ => {}
                 }
-                Source::Xdm100 if xdm_needs_sw_gate => {
-                    let dsp = self
-                        .dsp
-                        .entry(Source::Xdm100)
-                        .or_insert_with(|| ChannelDsp::new(SAMPLE_RATE));
-                    dsp.process(&mut buf, &self.xdm_sound, true);
-                }
-                _ => {}
             }
 
             if ch.source == Source::Xdm100 {
@@ -179,20 +234,16 @@ impl MixEngine {
                 if let Some(take) = &mut self.take {
                     take.hear(&mono);
                 }
-                self.chain.process(&mut mono, &self.studio);
+                chain.process(&mut mono, &self.studio);
                 for (to, s) in buf.iter_mut().zip(mono) {
                     *to = [s; 2];
                 }
-                meters.studio = self.chain.meters();
+                meters.studio = chain.meters();
             }
 
             // Voice FX on microphone channels
-            if ch.source.is_mic() && effective_voice.is_active() {
-                let vfx = self
-                    .voice_fx
-                    .entry(ch.source.clone())
-                    .or_insert_with(|| VoiceFxProcessor::new(SAMPLE_RATE));
-                vfx.process(&mut buf, &effective_voice);
+            if let Some(mic) = mic && effective_voice.is_active() {
+                mic.pedals.process(&mut buf, &effective_voice);
             }
 
             // Channel peak meter (post-processing, pre-fader)

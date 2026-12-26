@@ -206,7 +206,7 @@ pub fn mic_check(app: &MicApp, small: bool, tight: bool, cx: &mut Context<MicApp
         .border_1()
         .border_color(colour);
     Some(if muted {
-        bar.child(row.child(muted_warning("Your mic is muted, so nothing is heard.", cx)))
+        bar.child(row.child(muted_warning("The XDM-100 is muted.", cx)))
     } else if small {
         bar.child(row).child(more)
     } else {

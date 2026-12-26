@@ -13,7 +13,7 @@ use crate::{
     said_view::Finding,
     sound_view::{self, Step},
     studio_view, theme,
-    transcript_view::Reading,
+    transcript_view::{Edits, Reading},
     voice::Pedal,
     workers::{
         self, FirmwareCheck, FirmwareRequest, FirmwareTask, GainRequest, Progress, Update, Workers,
@@ -299,6 +299,9 @@ pub struct MicApp {
     pub(crate) calls: CallSettings,
     calls_edited: Option<Instant>,
     pub(crate) call: Option<Call>,
+    pub(crate) call_known: bool,
+    pub(crate) history_loaded: bool,
+    pub(crate) history_error: Option<String>,
     pub(crate) past_calls: Vec<PastCall>,
     /// The past call that is open, by when it started.
     pub(crate) selected_call: Option<u64>,
@@ -326,6 +329,8 @@ pub struct MicApp {
     /// What the pads' files hold, by file.
     pub(crate) pad_sounds: BTreeMap<PathBuf, PadSound>,
     pub(crate) recordings: Vec<RecordingEntry>,
+    pub(crate) recordings_loaded: bool,
+    pub(crate) recordings_error: Option<String>,
     pub(crate) selected_recording: Option<PathBuf>,
     /// Another recording was opened while one is being made, so the Library shows that and not the one being made.
     pub(crate) beside_take: bool,
@@ -339,11 +344,11 @@ pub struct MicApp {
     pub(crate) tracks: Tracks,
     pub(crate) export_preset: ExportPreset,
     pub(crate) export_format: ExportFormat,
-    pub(crate) exporting: bool,
-    pub(crate) export_result: Option<Result<PathBuf, String>>,
+    pub(crate) copies: crate::copies::Copies,
     marker_label: String,
     pub(crate) renaming: Option<String>,
     pub(crate) reading: Reading,
+    pub(crate) edits: Edits,
     /// A name or term being typed for the vocabulary.
     term: String,
     /// The dictated passage in which words are being put right.
@@ -426,6 +431,8 @@ pub struct MicApp {
     pub(crate) wheel: Option<Control>,
     pub(crate) menu: Option<SharedString>,
     pub(crate) confirm: Option<Confirm>,
+    /// Only this window's explicit "Start in private" may start a take or setup on acknowledgement.
+    pub(crate) awaiting_private: Option<Confirm>,
 }
 
 fn recent(at: Option<Instant>) -> bool {
@@ -502,6 +509,9 @@ impl MicApp {
             calls: CallSettings::default(),
             calls_edited: None,
             call: None,
+            call_known: false,
+            history_loaded: false,
+            history_error: None,
             past_calls: Vec::new(),
             selected_call: None,
             call_settings_open: false,
@@ -520,6 +530,8 @@ impl MicApp {
             key_pads: BTreeSet::new(),
             pad_sounds: BTreeMap::new(),
             recordings: Vec::new(),
+            recordings_loaded: false,
+            recordings_error: None,
             selected_recording: None,
             beside_take: false,
             library_search: String::new(),
@@ -530,11 +542,11 @@ impl MicApp {
             tracks: Tracks::Stereo,
             export_preset: ExportPreset::Spotify,
             export_format: ExportFormat::Mp3 { kbps: 320 },
-            exporting: false,
-            export_result: None,
+            copies: Default::default(),
             marker_label: String::new(),
             renaming: None,
             reading: Reading::new(),
+            edits: Edits::new(),
             term: String::new(),
             mending: None,
             dictation: Default::default(),
@@ -590,6 +602,7 @@ impl MicApp {
             wheel: None,
             menu: None,
             confirm: None,
+            awaiting_private: None,
         }
     }
 
@@ -637,6 +650,23 @@ impl MicApp {
                     self.watch_sound();
                 } else {
                     self.state.mic = None;
+                    self.state.recorder = Default::default();
+                    self.awaiting_private = None;
+                    self.state.listener_status = xdm100_core::ipc::ListenerStatus::Checking;
+                    self.state.listeners.clear();
+                    self.state.apps.clear();
+                    self.state.aside = None;
+                    self.state.library_version = 0;
+                    self.state.moving_to_trash = None;
+                    self.recordings_loaded = false;
+                    self.edits.disconnected();
+                    self.copies.disconnected();
+                    self.call = None;
+                    self.call_known = false;
+                    self.history_loaded = false;
+                    self.history_error = None;
+                    self.confirm = None;
+                    self.history.borrow_mut().clear();
                 }
             }
             Update::Service(Event::State(state)) => {
@@ -674,6 +704,14 @@ impl MicApp {
                 let before = &self.state.keeping_up;
                 if self.page == Page::Firmware && (state.keeping_up.breaks > before.breaks || state.keeping_up.noisy > before.noisy) {
                     self.read_facts(true, cx);
+                }
+                if self.state.aside.is_some() && state.aside.is_none() {
+                    self.awaiting_private = None;
+                }
+                if state.library_version < xdm100_core::ipc::LIBRARY_VERSION || state.moving_to_trash.is_some()
+                    || matches!(&self.confirm, Some(Confirm::DeleteRecording(dir)) if state.recorder.dir.as_ref() == Some(dir))
+                {
+                    self.confirm.take_if(|c| matches!(c, Confirm::DeleteRecording(_)));
                 }
                 self.state = state;
                 if self.page == Page::Mixer && !self.mix_chosen && !self.mix_settled {
@@ -740,36 +778,43 @@ impl MicApp {
             }
             Update::Service(Event::Recordings(list)) => {
                 let list: Vec<RecordingEntry> = list.into_iter().map(sane).collect();
+                let first = !self.recordings_loaded;
+                self.recordings_loaded = true;
+                self.recordings_error = None;
+                let present: BTreeSet<_> = list.iter().map(|r| &r.dir).collect();
+                self.openings.retain(|dir, _| present.contains(dir));
+                self.to_do.retain(|dir, _| present.contains(dir));
+                self.edits.retain(|dir| present.contains(dir));
+                self.copies.retain(|dir| present.contains(dir));
                 let newest = |list: &[RecordingEntry]| list.first().map(|r| r.dir.clone());
                 let chosen = self.selected_recording.as_ref();
                 // A recording that just finished is the one to look at.
-                if (!self.recordings.is_empty() && newest(&list) != newest(&self.recordings))
+                if list.first().is_some_and(|entry| !self.recordings.iter().any(|r| r.dir == entry.dir))
                     || !list.iter().any(|r| Some(&r.dir) == chosen)
                 {
                     self.select_recording(newest(&list), cx);
                     // Nobody chose that one.
                     self.beside_take = false;
+                } else if first {
+                    self.open_transcript();
                 }
                 self.recordings = list;
                 self.read_openings(cx);
                 self.look_at_voice();
                 self.follow_call(cx);
                 self.ask_said();
+                self.find_library_changed();
             }
-            Update::Service(Event::ExportResult { output, error }) => {
-                let text = self.reading.saving.take_if(|path| !self.exporting || Some(&*path) == output.as_ref());
-                let result = match (output, error) {
-                    (Some(path), None) => Ok(path),
-                    (_, error) => Err(error.unwrap_or_else(|| "no file was written".into())),
-                };
-                if text.is_some() {
-                    self.reading.saved = Some(result);
-                } else {
-                    self.exporting = false;
-                    self.export_result = Some(result);
+            Update::Service(Event::RecordingsError(error)) => self.recordings_error = Some(error),
+            Update::Service(Event::CutsSaved { dir, edit, error }) => self.edits.answer(&dir, edit, error),
+            Update::Service(Event::TranscriptError { dir, error }) => self.transcript_error(dir, error),
+            Update::Service(Event::ExportResult { id, output, error }) => {
+                if let Some(id) = id {
+                    self.copies.answer(id, output, error);
                 }
             }
             Update::Service(Event::Call(call)) => {
+                self.call_known = true;
                 if call.is_none() && self.confirm == Some(Confirm::DropNotes) {
                     self.confirm = None;
                 }
@@ -780,6 +825,8 @@ impl MicApp {
                 self.call = call;
             }
             Update::Service(Event::PastCalls(calls)) => {
+                self.history_loaded = true;
+                self.history_error = None;
                 let newest = |calls: &[PastCall]| calls.first().map(|c| c.started_unix);
                 // A call that just ended is the one to look at.
                 if newest(&calls) != newest(&self.past_calls) {
@@ -788,11 +835,20 @@ impl MicApp {
                 self.past_calls = calls;
                 self.follow_call(cx);
             }
+            Update::Service(Event::CallHistoryError(error)) => {
+                self.history_error = Some(error);
+            }
             Update::Service(Event::Transcript { dir, transcript }) => {
+                if self.recordings_loaded && !self.recordings.iter().any(|r| r.dir == dir) {
+                    return;
+                }
                 if let Some(transcript) = &transcript {
                     self.openings.extend(recordings_view::opening(transcript).map(|words| (dir.clone(), words)));
                     self.to_do.insert(dir.clone(), crate::followup_view::open_ones(transcript));
                     self.text_is_there(&dir);
+                } else {
+                    self.openings.remove(&dir);
+                    self.to_do.remove(&dir);
                 }
                 self.receive_transcript(dir, transcript);
             }
@@ -1154,7 +1210,6 @@ impl MicApp {
         self.list_open = false;
         self.beside_take = dir.is_some() && self.state.recorder.recording;
         self.selected_recording = dir;
-        self.export_result = None;
         self.renaming = None;
         self.confirm = None;
         self.open_transcript();
@@ -1165,6 +1220,10 @@ impl MicApp {
     pub(crate) fn recording(&self) -> Option<&RecordingEntry> {
         let dir = self.selected_recording.as_ref()?;
         self.recordings.iter().find(|r| &r.dir == dir)
+    }
+
+    pub(crate) fn library_supported(&self) -> bool {
+        self.connected && self.state.library_version >= xdm100_core::ipc::LIBRARY_VERSION
     }
 
     pub(crate) fn send(&self, request: Request) {
@@ -1398,23 +1457,11 @@ impl MicApp {
     }
 
     pub(crate) fn export(&mut self, cx: &mut Context<Self>) {
-        let Some(source) = self.recording().map(|r| r.mix_file.clone()) else { return };
-        let cuts = self.reading.cuts().to_vec();
-        let preset = self.export_target();
-        self.ask_where(self.export_format.extension(), cx, move |app, answer| match answer {
-            Ok(output) => {
-                app.exporting = true;
-                app.export_result = None;
-                app.send(Request::ExportRecording {
-                    source,
-                    output,
-                    preset,
-                    format: app.export_format,
-                    cuts,
-                });
-            }
-            Err(why) => app.export_result = Some(Err(why)),
-        });
+        let Some(entry) = self.recording() else { return };
+        let source = xdm100_core::ipc::CopySource::Audio {
+            file: entry.mix_file.clone(), preset: self.export_target(), format: self.export_format,
+        };
+        self.save_copy(source, cx);
     }
 
     pub(crate) fn edit_sample(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Sample)) {

@@ -65,6 +65,8 @@ pub enum Do {
     /// Show a notification.
     Tell { title: String, text: String },
     List,
+    /// Kept notes can leave the Library or be restored from desktop Trash during a call.
+    LibraryChanged,
     Clear,
     /// The past call that started then.
     Forget(u64),
@@ -125,6 +127,7 @@ struct Saved {
 
 struct Live {
     saved: Saved,
+    kept_available: bool,
     found: Option<Found>,
     /// Since when it does not record, and what was heard since. That counts if it goes on.
     lost: Option<Instant>,
@@ -156,6 +159,7 @@ impl Live {
         let now = Instant::now();
         Self {
             echo: Echo::new(saved.usual[0]),
+            kept_available: Self::has_kept_notes(&saved),
             saved,
             found: None,
             lost: None,
@@ -176,6 +180,10 @@ impl Live {
             now: [SILENCE; 2],
             restarted: false,
         }
+    }
+
+    fn has_kept_notes(saved: &Saved) -> bool {
+        saved.kept.as_ref().is_some_and(|(dir, _)| dir.join("recording.json").is_file())
     }
 
     fn is_over(&self) -> bool {
@@ -207,7 +215,7 @@ impl Live {
             last_mark_unix,
             mark_secs,
             notes_from,
-            kept_secs: self.saved.kept.as_ref().map(|(_, secs)| *secs),
+            kept_secs: self.saved.kept.as_ref().filter(|_| self.kept_available).map(|(_, secs)| *secs),
             other_mic: self.other.name(),
         }))
     }
@@ -429,6 +437,16 @@ impl Calls {
                 self.tell_call();
                 self.tell_past();
             }
+            Do::LibraryChanged => {
+                if let Some(live) = &mut self.live {
+                    // Keep the saved path for history and restoration, without polling disk on every meter tick.
+                    let available = Live::has_kept_notes(&live.saved);
+                    if available != live.kept_available {
+                        live.kept_available = available;
+                        self.tell_call();
+                    }
+                }
+            }
             Do::Clear => {
                 if let Err(e) = clear() {
                     self.tell(News::Error(format!("{e:#}")));
@@ -612,6 +630,7 @@ impl Calls {
             // What was saved of them is still there.
             Err(_) => dir.filter(|dir| dir.join("recording.json").exists()).map(|dir| (dir, 0.0)),
         };
+        live.kept_available = Live::has_kept_notes(&live.saved);
         self.save();
         self.tell(News::Recording(None));
         stopped.map(drop)
@@ -690,10 +709,11 @@ impl Calls {
     }
 
     fn tell_past(&self) {
-        match past() {
-            Ok(past) => self.tell(News::Tell { event: Box::new(Event::PastCalls(past)), often: false }),
-            Err(e) => self.tell(News::Error(format!("{e:#}"))),
-        }
+        let event = match past() {
+            Ok(past) => Event::PastCalls(past),
+            Err(e) => Event::CallHistoryError(format!("{e:#}")),
+        };
+        self.tell(News::Tell { event: Box::new(event), often: false });
     }
 }
 
@@ -870,12 +890,30 @@ mod tests {
 
     #[test]
     fn kept_notes_are_not_recorded_on_after_a_restart() {
-        let saved = Saved { kept: Some(("/notes".into(), 60.0)), ..Saved::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let metadata = path.join("recording.json");
+        fs::write(&metadata, "{}").unwrap();
+        let saved = Saved { kept: Some((path.clone(), 60.0)), ..Saved::default() };
         let text = serde_json::to_string(&saved).unwrap();
         let back: Saved = serde_json::from_str(&text).unwrap();
-        assert_eq!((back.notes.clone(), back.kept.clone()), (None, Some(("/notes".into(), 60.0))));
+        assert_eq!((back.notes.clone(), back.kept.clone()), (None, Some((path.clone(), 60.0))));
         let Event::Call(Some(call)) = Live::new(back).event() else { panic!("a call") };
         assert_eq!((call.notes, call.kept_secs), (false, Some(60.0)));
+        let ((news, _), (desktop, _)) = (channel(), channel());
+        let mut calls = Calls::new(CallSettings::default(), news, desktop);
+        calls.live = Some(Live::new(saved));
+        let trash = path.join("in-trash");
+        fs::rename(&metadata, &trash).unwrap();
+        calls.handle(Do::LibraryChanged);
+        let live = calls.live.as_ref().unwrap();
+        assert_eq!(live.saved.kept.as_ref().unwrap().0, path);
+        assert!(matches!(live.event(), Event::Call(Some(call)) if call.kept_secs.is_none()));
+        let restarted = Live::new(serde_json::from_str(&text).unwrap());
+        assert!(matches!(restarted.event(), Event::Call(Some(call)) if call.kept_secs.is_none()));
+        fs::rename(&trash, &metadata).unwrap();
+        calls.handle(Do::LibraryChanged);
+        assert!(matches!(calls.live.unwrap().event(), Event::Call(Some(call)) if call.kept_secs == Some(60.0)));
         // From a service that knew nothing of kept notes.
         assert_eq!(serde_json::from_str::<Saved>(r#"{"app":"teams"}"#).unwrap().kept, None);
     }

@@ -66,6 +66,11 @@ impl StudioChain {
         Self { denoiser: Some(Denoiser::live()), ..Self::live() }
     }
 
+    /// The control loop can prepare a dormant mixer path before switching to it.
+    pub(crate) fn prepare_cleaning(&mut self) {
+        self.denoiser.get_or_insert_with(Denoiser::live);
+    }
+
     /// For sound that is heard at this moment.
     pub fn live() -> Self {
         Self {
@@ -98,6 +103,30 @@ impl StudioChain {
             meters.after = self.after.levels.clone();
         }
         meters
+    }
+
+    /// Drop partial frames, look-ahead and filter tails without constructing a new
+    /// network or allocating on the audio thread. Each privacy domain owns a separate
+    /// network. Its old answers age out while the new input is still completely dry.
+    pub(crate) fn discard_audio(&mut self) {
+        self.input.clear();
+        self.output.clear();
+        self.output.resize(BLOCK, 0.0);
+        self.past.fill(([0.0; BLOCK], 0.0));
+        self.oldest = 0;
+        self.warm = 0;
+        self.answered = false;
+        self.kept = 1.0;
+        self.dry_part = 1.0;
+        self.deesser = Deesser::default();
+        for (_, filter) in &mut self.bands {
+            filter.reset();
+        }
+        self.steady = Steady::default();
+        self.limiter.ahead.iter_mut().for_each(|s| *s = 0.0);
+        self.limiter.hold = 0;
+        self.limiter.gain = 1.0;
+        self.limiter.want = 1.0;
     }
 
     /// Mono sound at 48 kHz, changed in place.

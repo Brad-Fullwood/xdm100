@@ -25,6 +25,10 @@ pub mod voice_fx;
 mod wav;
 
 #[cfg(test)]
+#[path = "../tests/support/allocations.rs"]
+mod allocations;
+
+#[cfg(test)]
 mod tests {
     use crate::{
         dsp::{ChannelDsp, SAMPLE_RATE},
@@ -168,6 +172,120 @@ mod tests {
     /// The mic comes a little later than the rest, see `studio::DELAY`.
     fn settle(engine: &mut MixEngine, inputs: &HashMap<Source, Vec<[f32; 2]>>) -> crate::engine::MixOutputs {
         after(crate::studio::DELAY / 256 + 4, engine, inputs)
+    }
+
+    fn assert_private(out: &crate::engine::MixOutputs) {
+        for mix in [Mix::Chat, Mix::Stream] {
+            assert!(out.mixes[&mix].iter().all(|f| *f == [0.0; 2]), "sound on {mix:?}");
+            assert_eq!(out.meters.mixes[&mix], [0.0; 2]);
+        }
+    }
+
+    #[test]
+    fn privacy_keeps_local_mixes_but_neither_mic_nor_its_pedals_reach_resume() {
+        let extra = Source::Mic("second".into());
+        let mut mic = Channel::new(Source::Xdm100);
+        mic.sends.insert(Mix::Headphones1, Send::Linked(0.0));
+        let mut other = Channel::new(extra.clone());
+        other.sound.high_pass = HighPass::High;
+        let voice = Voice {
+            echo: Some(Echo { delay: 0.17, decay: 0.85, mix: 0.9, ..Echo::default() }),
+            reverb: Some(Reverb { room: Room::LargeHall, mix: 0.7, ..Reverb::default() }),
+            pitch: Some(4.0),
+            ..Voice::default()
+        };
+        let mut engine = MixEngine::new(Mixer {
+            channels: vec![mic, other],
+            voice: voice.clone(),
+            // A person listening to the call mix must still hear the local version of it.
+            hears: [(Mix::Monitor, Mix::Chat)].into(),
+            ..Mixer::default()
+        });
+        let sizes = [37, 997, 480, 113, 719, 256, 1];
+        engine.silent = true;
+        let mut heard = [false; 3];
+        for n in sizes.into_iter().cycle().take(40) {
+            let sources = HashMap::from([
+                (Source::Xdm100, sine(311.0, 0.25, n)),
+                (extra.clone(), sine(877.0, 0.15, n)),
+            ]);
+            let out = engine.process(n, &sources);
+            assert_private(&out);
+            for (i, mix) in [Mix::Monitor, Mix::Headphones1, Mix::Recording].into_iter().enumerate() {
+                heard[i] |= rms(&out.mixes[&mix]) > 0.01;
+            }
+        }
+        assert_eq!(heard, [true; 3]);
+        assert_eq!(engine.chain.meters().peaks, [0.0; 2], "the public processor heard the private mic");
+
+        // Bypassing a pedal suspends its delay line. Turn it back on after the studio delay.
+        engine.mixer.voice = Voice::default();
+        engine.silent = false;
+        for n in sizes.into_iter().cycle().take(12) {
+            assert_private(&engine.process(n, &HashMap::new()));
+        }
+        engine.mixer.voice = voice;
+        for n in sizes.into_iter().cycle().take(150) {
+            assert_private(&engine.process(n, &HashMap::new()));
+        }
+        let fresh = HashMap::from([(Source::Xdm100, sine(1237.0, 0.3, 256))]);
+        let out = after(32, &mut engine, &fresh);
+        for mix in [Mix::Chat, Mix::Stream] {
+            assert!(rms(&out.mixes[&mix]) > 0.01, "fresh sound missing from {mix:?}");
+        }
+        // Even a one-frame interval must retire partially processed public speech.
+        engine.silent = true;
+        assert_private(&engine.process(1, &fresh));
+        engine.silent = false;
+        for n in sizes.into_iter().cycle().take(50) {
+            assert_private(&engine.process(n, &HashMap::new()));
+        }
+        // When idle there is no mixing tick between the two commands.
+        let _ = after(32, &mut engine, &fresh);
+        engine.set_silent(true);
+        engine.set_silent(false);
+        for n in sizes.into_iter().cycle().take(50) {
+            assert_private(&engine.process(n, &HashMap::new()));
+        }
+    }
+
+    #[test]
+    fn privacy_keeps_the_mic_check_and_compare_take_local() {
+        use crate::{check::MicCheck, compare::{Player, Playing, TakeRecorder, Track}};
+        use xdm100_core::{ipc::CheckPhase, study::Through};
+        let mut engine = MixEngine::new(Mixer::default());
+        engine.silent = true;
+        engine.check = Some(MicCheck::default());
+        engine.take = Some(TakeRecorder::default());
+        let words = HashMap::from([(Source::Xdm100, sine(523.0, 0.18, 233))]);
+        for _ in 0..140 {
+            assert_private(&engine.process(233, &words));
+        }
+        assert_eq!(engine.check.as_ref().unwrap().state().phase, CheckPhase::Speaking);
+        let mut take = engine.take.take().unwrap();
+        take.end();
+        let raw = take.finished().unwrap();
+        assert!(raw.len() > 10_000 && raw.iter().any(|s| s.abs() > 0.15));
+        let mut heard_check = false;
+        for _ in 0..260 {
+            let out = engine.process(256, &HashMap::new());
+            assert_private(&out);
+            heard_check |= rms(&out.mixes[&Mix::Monitor]) > 0.01;
+        }
+        assert!(heard_check);
+        engine.check = None;
+        engine.player = Some(Player::new(Playing {
+            track: Track { heard: Default::default(), sound: raw.into() },
+            playing: true,
+            equal: false,
+            through: Through::Plain,
+        }));
+        for silent in [true, false] {
+            engine.silent = silent;
+            let out = engine.process(2048, &HashMap::new());
+            assert!(rms(&out.mixes[&Mix::Monitor]) > 0.01);
+            assert_private(&out);
+        }
     }
 
     #[test]

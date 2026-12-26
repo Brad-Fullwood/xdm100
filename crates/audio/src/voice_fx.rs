@@ -146,6 +146,37 @@ impl Default for VoiceFxProcessor {
 }
 
 impl VoiceFxProcessor {
+    /// Forget every pedal's delayed sound, including pedals currently bypassed.
+    /// Reconstructing the processor would allocate the delay lines on the audio thread.
+    pub(crate) fn discard_audio(&mut self) {
+        for comb in self.combs_l.iter_mut().chain(&mut self.combs_r) {
+            comb.buf.fill(0.0);
+            comb.filter_store = 0.0;
+            comb.idx = 0;
+        }
+        for pass in self.allpass_l.iter_mut().chain(&mut self.allpass_r) {
+            pass.buf.fill(0.0);
+            pass.idx = 0;
+        }
+        for filters in [
+            &mut self.rev_hp, &mut self.rev_lp, &mut self.echo_hp, &mut self.echo_lp,
+            &mut self.mega_bp, &mut self.disguise_bp,
+        ] {
+            for filter in filters {
+                filter.reset();
+            }
+        }
+        self.echo_buf.fill([0.0; 2]);
+        self.echo_idx = 0;
+        self.robot_comb.fill(0.0);
+        self.robot_comb_idx = 0;
+        self.robot_phase1 = 0.0;
+        self.robot_phase2 = 0.0;
+        self.pitch.buf.fill([0.0; 2]);
+        self.pitch.write = 0;
+        self.pitch.phase = 0.0;
+    }
+
     pub fn new(sr: f32) -> Self {
         let scale = sr / 44_100.0;
         let combs_l = COMB_TUNINGS

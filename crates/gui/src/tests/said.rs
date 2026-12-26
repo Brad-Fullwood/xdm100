@@ -52,6 +52,18 @@ fn search(app: &Entity<MicApp>, sent: &Sent, cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
+fn a_late_search_cannot_bring_a_trashed_sentence_back(cx: &mut TestAppContext) {
+    let (app, sent, cx) = library(cx);
+    search(&app, &sent, cx);
+    assert!(on_screen(cx, "found-0"));
+    tell(&app, cx, Event::Recordings(vec![recording("two", 2)]));
+    assert!(!on_screen(cx, "found-0"));
+    tell(&app, cx, answer(Query { words: "point".into(), within: dirs(&["three", "two", "one"]) }));
+    assert!(!on_screen(cx, "found-0"));
+    assert_eq!(asked(&sent).pop().unwrap().within, dirs(&["two"]));
+}
+
+#[gpui::test]
 fn it_asks_once_after_a_pause_and_not_for_two_letters(cx: &mut TestAppContext) {
     let (app, sent, cx) = library(cx);
     click(cx, "library-search");

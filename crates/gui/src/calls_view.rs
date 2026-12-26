@@ -52,11 +52,6 @@ enum Shown<'a> {
     Nothing,
 }
 
-/// The service has not answered yet, so nobody knows whether there is a call or was one.
-fn unknown(app: &MicApp) -> bool {
-    !app.connected && app.call.is_none() && app.past_calls.is_empty()
-}
-
 /// The past call that was picked, or else the call going on now, or else the last one.
 fn shown(app: &MicApp) -> Shown<'_> {
     let picked = app.past_calls.iter().find(|c| Some(c.started_unix) == app.selected_call);
@@ -124,8 +119,9 @@ impl MicApp {
 pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let width = Width::of(window);
     let (small, tall) = (width == Width::Small, page::tall(window));
-    if unknown(app) {
-        return page::stack().child(waiting());
+    // Connecting only queues the requests. The two answers can arrive on different frames.
+    if app.call.is_none() && (!app.call_known || !app.history_loaded) {
+        return page::stack().child(waiting(app, cx));
     }
     let current = shown(app);
     let empty = matches!(current, Shown::Nothing);
@@ -325,10 +321,27 @@ fn clearing(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
     })
 }
 
-fn waiting() -> Div {
+fn waiting(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    if let Some(why) = &app.history_error {
+        return panel().max_w(px(520.)).flex_none().child(title("Couldn’t load past calls", 20.))
+            .child(note(why.clone())).child(retry(cx));
+    }
+    let (head, detail) = if app.connected {
+        ("Loading calls", "Checking for a call and loading your history.")
+    } else {
+        ("Waiting for the service", "Your calls show here when it answers.")
+    };
     panel().debug_selector(|| "calls-waiting".into()).flex_none().flex_row().items_center().gap_3().w_full().max_w(px(520.))
         .child(icon("phone", 26., theme::dim()))
-        .child(div().flex_1().min_w_0().child(title("Waiting for the service", 22.)).child(note("Your calls show here when it answers.")))
+        .child(div().flex_1().min_w_0().child(title(head, 22.)).child(note(detail)))
+}
+
+fn retry(cx: &mut Context<MicApp>) -> Stateful<Div> {
+    button("retry-calls", None, "Try again", Look::Quiet, cx, |app, _, cx| {
+        app.history_error = None;
+        app.send(Request::ListCalls);
+        cx.notify();
+    })
 }
 
 fn idle(app: &MicApp) -> Div {
@@ -392,7 +405,8 @@ pub(crate) fn loudness(words: String, talking: bool) -> String {
 fn live(app: &MicApp, call: &Call, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let small = header::narrow(window);
     let low = header::low(window) || small;
-    let muted = (app.muted() || app.private()) && call.other_mic.is_none();
+    let private = call.other_mic.is_none() && !app.muted() && app.private();
+    let muted = private || (app.muted() && call.other_mic.is_none());
     let there = call.other_mic.is_some() || app.state.mic.is_some();
     let turn = capital(speaking(call, muted, there).0);
     let with = if call.other_mic.is_some() { "on another microphone".into() } else { format!("with the sound {}", app.sound_name().0) };
@@ -402,7 +416,7 @@ fn live(app: &MicApp, call: &Call, window: &Window, cx: &mut Context<MicApp>) ->
         .flex_wrap()
         .gap_x_6()
         .gap_y_3()
-        .child(side(if app.private() { "You, private" } else if muted { "You, muted" } else { "You" }, call.you_talking && !muted && there, you(), if muted || !there { 0.0 } else { call.you_level })
+        .child(side(if private { "You, private" } else if muted { "You, muted" } else { "You" }, call.you_talking && !muted && there, you(), if muted || !there { 0.0 } else { call.you_level })
             // From the last seconds, so that it does not jump with every word.
             .when(!muted && there && call.other_mic.is_none(), |s| {
                 let words = loudness(mic_view::verdict(app).0, call.you_talking);
@@ -411,7 +425,7 @@ fn live(app: &MicApp, call: &Call, window: &Window, cx: &mut Context<MicApp>) ->
                     .font_weight(FontWeight::SEMIBOLD).child(words))
             }))
         .child(side("Them", call.them_talking, them(), call.them_level));
-    plate(if muted { theme::red() } else { theme::live() })
+    plate(if private { theme::cream() } else if muted { theme::red() } else { theme::live() })
         .px_5()
         .py_4()
         .gap_3()
@@ -427,10 +441,15 @@ fn live(app: &MicApp, call: &Call, window: &Window, cx: &mut Context<MicApp>) ->
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(title(if muted { "You are muted".into() } else { format!("{} call", call.app) }, 30.).truncate())
+                        .child(title(if private { "XDM-100 private".into() } else if muted { "You are muted".into() } else { format!("{} call", call.app) }, 30.).truncate())
                         .child(div().child(format!("Since {}, {with}", when::clock(call.started_unix))).truncate()),
                 )
-                .when(muted, |s| {
+                .when(private, |s| {
+                    s.child(button("resume-call", Some("mic"), "Resume", Look::InkChosen, cx, |app, _, _| {
+                        app.send(Request::Aside(false))
+                    }))
+                })
+                .when(muted && !private, |s| {
                     s.child(button("unmute-call", Some("mic"), "Unmute", Look::InkChosen, cx, |app, _, _| {
                         app.send(Request::Mute(false))
                     }))
@@ -926,6 +945,9 @@ fn history(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>)
     let now = app.call.as_ref().filter(|_| !small || open.is_some()).map(|call| {
         // On another microphone the call hears you whatever the XDM-100's mute says.
         let muted = app.muted() && call.other_mic.is_none();
+        let private = !muted && app.private() && call.other_mic.is_none();
+        let colour = if muted { theme::red() } else if private { theme::cream() } else { theme::live() };
+        let label = if open.is_some() { "Back to the live call" } else if muted { "You are muted" } else if private { "XDM-100 private" } else { "Going on now" };
         div()
             .id("call-now")
             .debug_selector(|| "call-now".into())
@@ -939,19 +961,21 @@ fn history(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>)
             .py_2()
             .rounded_md()
             .border_2()
-            .border_color(if muted { theme::red() } else { theme::live() })
+            .border_color(colour)
             .when(open.is_none(), |s| s.bg(theme::raised()))
             .cursor_pointer()
             .hover(|s| s.bg(theme::raised()))
             .focus_visible(|s| s.border_color(theme::text()))
             .on_click(cx.listener(|app, _, _, cx| app.choose_call(None, cx)))
-            .child(lamp(true, if muted { theme::red() } else { theme::live() }, 14.))
+            .child(lamp(true, colour, 14.))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .child(title(format!("{} call", call.app), 18.))
-                    .child(div().text_size(px(13.)).text_color(theme::dim()).child(if open.is_some() { "Back to the live call" } else if muted { "You are muted" } else { "Going on now" }).when(muted, |s| s.debug_selector(|| "call-now-muted".into()))),
+                    .child(div().text_size(px(13.)).text_color(theme::dim()).child(label)
+                        .when(muted, |s| s.debug_selector(|| "call-now-muted".into()))
+                        .when(private, |s| s.debug_selector(|| "call-now-private".into()))),
             )
             .child(title(duration(call.secs), 21.))
     });
@@ -981,6 +1005,12 @@ fn history(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>)
             )
     });
     let page = panel().children(now).children(none);
+    if let Some(why) = &app.history_error {
+        return page.child(title("Couldn’t load past calls", 18.)).child(note(why.clone())).child(retry(cx));
+    }
+    if !app.history_loaded {
+        return page.child(note("Loading past calls…"));
+    }
     let head = div()
         .flex()
         .flex_col()
@@ -1021,9 +1051,7 @@ fn history(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>)
             );
             day = this;
         }
-        let name = name_of(app, call);
-        let words = call.recording.as_ref().filter(|_| !compact).and_then(|dir| app.openings.get(dir));
-        list = list.child(row(i, call, name, words, open == Some(call.started_unix), if compact || words.is_some() { None } else { Some(24.) }, cx));
+        list = list.child(row(app, i, call, open == Some(call.started_unix), compact, cx));
     }
     page.child(head)
         .children(find)
@@ -1084,7 +1112,11 @@ fn spoken(secs: f64) -> String {
     if parts.is_empty() { "less than a minute".into() } else { parts.join(" ") }
 }
 
-fn row(i: usize, call: &PastCall, name: &str, words: Option<&String>, open: bool, lane_height: Option<f32>, cx: &mut Context<MicApp>) -> Stateful<Div> {
+fn row(app: &MicApp, i: usize, call: &PastCall, open: bool, compact: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
+    let name = name_of(app, call);
+    let recording = call.recording.as_ref().filter(|dir| app.recordings.iter().any(|r| r.dir == **dir));
+    let words = recording.filter(|_| !compact).and_then(|dir| app.openings.get(dir));
+    let lane_height = (!compact && words.is_none()).then_some(24.);
     let id = call.started_unix;
     let share = call.talk.your_share().map(|s| format!("You {:.0}%", s * 100.0)).unwrap_or_default();
     let small = || div().text_size(px(13.)).text_color(if open { theme::ink() } else { theme::dim() });
@@ -1111,7 +1143,7 @@ fn row(i: usize, call: &PastCall, name: &str, words: Option<&String>, open: bool
                 .items_center()
                 .gap_2()
                 .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(name.to_owned()))
-                .when(call.recording.is_some(), |s| {
+                .when(recording.is_some(), |s| {
                     s.child(icon("file-text", 15., if open { theme::ink() } else { theme::dim() }))
                 })
                 .child(small().flex_none().child(match when::short_date(id) {
@@ -1245,9 +1277,9 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
         div().flex().flex_none().items_center().gap_2().child(div().text_size(px(14.)).child(name)).child(title(duration(value), 21.))
     };
     let (talk, id) = (&call.talk, call.started_unix);
-    let there = call.recording.clone().filter(|dir| dir.is_dir());
-    let gone = call.recording.is_some() && there.is_none();
-    let entry = there.as_ref().and_then(|dir| app.recordings.iter().find(|r| r.dir == *dir));
+    // The Library list is authoritative. A folder alone does not mean its notes are readable.
+    let entry = call.recording.as_ref().and_then(|dir| app.recordings.iter().find(|r| &r.dir == dir));
+    let there = entry.map(|r| r.dir.clone());
     let sure = app.confirm == Some(Confirm::ForgetCall(id));
     let actions = if sure {
         div()
@@ -1388,8 +1420,12 @@ fn opened(app: &MicApp, call: &PastCall, width: Width, window: &Window, cx: &mut
             cx,
             move |app, _, cx| app.choose_call(Some(id), cx),
         ))),
-        None if gone => panel().child(title("Notes", 21.)).child(note("The recording of this call was deleted.")),
-        None if there.is_some() => panel().child(title("Notes", 21.)).child(note("Looking for the recording")),
+        None if call.recording.is_some() && (app.recordings_loaded || app.recordings_error.is_some()) => {
+            panel().child(title("Notes unavailable", 21.))
+                .child(note("The recording is missing from the Library. If you restore it from the Trash, refresh to open it here."))
+                .child(div().flex().child(button("call-refresh-notes", Some("refresh-cw"), "Refresh", Look::Quiet, cx, |app, _, cx| app.refresh_library(cx))))
+        }
+        None if call.recording.is_some() => panel().child(title("Notes", 21.)).child(note("Looking for the recording")),
         None => panel().child(title("No notes of this call", 21.)).child(note(
             "Press Take notes while a call goes on. Afterwards you can play the call here and read what was said.",
         )),

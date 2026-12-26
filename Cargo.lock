@@ -8234,6 +8234,7 @@ dependencies = [
  "serde",
  "serde_json",
  "symphonia",
+ "tempfile",
  "xdm100-core",
 ]
 
@@ -8245,6 +8246,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

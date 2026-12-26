@@ -1,14 +1,18 @@
 //! ITU-R BS.1770-4 / EBU R128 integrated loudness normalization, true-peak limiting, and export.
+mod destination;
+mod streaming;
+
+use destination::Destination;
 use crate::{
     dsp::{Biquad, db_to_lin},
     wav::WavFrames,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use std::{
     fs,
+    io::{Seek, Write},
     path::{Path, PathBuf},
-    process::Command,
 };
 use xdm100_core::recording::{ExportFormat, ExportPreset};
 
@@ -153,6 +157,7 @@ impl Limiter {
 }
 
 /// Bring the loudness to the preset, with peaks under its ceiling.
+#[cfg(test)]
 fn normalize_for_preset(frames: &mut [[f32; 2]], sample_rate: u32, preset: ExportPreset) {
     let (target_lufs, true_peak_db) = preset.loudness();
     let gain_db = gain_towards(integrated_lufs(frames, sample_rate), target_lufs, (-24.0, 24.0));
@@ -175,13 +180,22 @@ pub fn write_wav_stereo(path: &Path, frames: &[[f32; 2]], sample_rate: u32, bits
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let spec = WavSpec {
+    let mut writer = WavWriter::create(path, stereo_spec(sample_rate, bits))?;
+    write_frames(&mut writer, frames, bits)?;
+    writer.finalize()?;
+    Ok(())
+}
+
+fn stereo_spec(sample_rate: u32, bits: u16) -> WavSpec {
+    WavSpec {
         channels: 2,
         sample_rate,
         bits_per_sample: bits,
         sample_format: SampleFormat::Int,
-    };
-    let mut writer = WavWriter::create(path, spec)?;
+    }
+}
+
+fn write_frames<W: Write + Seek>(writer: &mut WavWriter<W>, frames: &[[f32; 2]], bits: u16) -> Result<()> {
     match bits {
         16 => {
             for &[l, r] in frames {
@@ -196,8 +210,17 @@ pub fn write_wav_stereo(path: &Path, frames: &[[f32; 2]], sample_rate: u32, bits
             }
         }
     }
-    writer.finalize()?;
     Ok(())
+}
+
+fn overlap(out: &mut [[f32; 2]], kept: &[[f32; 2]], fade: usize) -> usize {
+    let over = fade.min(out.len()).min(kept.len());
+    let start = out.len() - over;
+    for (i, (old, new)) in out[start..].iter_mut().zip(kept).enumerate() {
+        let new_part = (i + 1) as f32 / (over + 1) as f32;
+        *old = std::array::from_fn(|c| old[c] * (1.0 - new_part) + new[c] * new_part);
+    }
+    over
 }
 
 /// Take parts out, given in seconds, in order and not touching. The sound on both sides of a cut
@@ -210,12 +233,7 @@ pub fn cut(frames: &[[f32; 2]], sample_rate: u32, cuts: &[[f64; 2]]) -> Vec<[f32
     for part in cuts.iter().map(Some).chain([None]) {
         let to = part.map_or(frames.len(), |p| at(p[0])).max(from);
         let kept = &frames[from..to];
-        let over = fade.min(out.len()).min(kept.len());
-        let start = out.len() - over;
-        for (i, (old, new)) in out[start..].iter_mut().zip(kept).enumerate() {
-            let new_part = (i + 1) as f32 / (over + 1) as f32;
-            *old = std::array::from_fn(|c| old[c] * (1.0 - new_part) + new[c] * new_part);
-        }
+        let over = overlap(&mut out, kept, fade);
         out.extend(&kept[over..]);
         from = part.map_or(frames.len(), |p| at(p[1])).max(to);
     }
@@ -230,55 +248,18 @@ pub fn export_recording(
     format: ExportFormat,
     cuts: &[[f64; 2]],
 ) -> Result<PathBuf> {
-    let (mut frames, sample_rate) = read_wav_stereo(source)?;
-    if !cuts.is_empty() {
-        frames = cut(&frames, sample_rate, cuts);
-    }
-    normalize_for_preset(&mut frames, sample_rate, preset);
+    let mut destination = Destination::new(source, output)?;
+    let mut wav = WavFrames::open(source)?;
+    streaming::encode(&mut wav, &mut destination.file, preset, format, cuts)?;
+    destination.publish()?;
+    Ok(output.to_owned())
+}
 
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    match format {
-        ExportFormat::Wav24 => {
-            write_wav_stereo(output, &frames, sample_rate, 24)?;
-            Ok(output.to_path_buf())
-        }
-        ExportFormat::Wav16 => {
-            write_wav_stereo(output, &frames, sample_rate, 16)?;
-            Ok(output.to_path_buf())
-        }
-        ExportFormat::Flac => {
-            let tmp = output.with_extension("export-tmp.wav");
-            write_wav_stereo(&tmp, &frames, sample_rate, 24)?;
-            let status = Command::new("ffmpeg")
-                .args(["-y", "-loglevel", "error", "-i"])
-                .arg(&tmp)
-                .args(["-c:a", "flac"])
-                .arg(output)
-                .status()
-                .context("run ffmpeg for FLAC export")?;
-            let _ = fs::remove_file(&tmp);
-            ensure!(status.success(), "ffmpeg FLAC export failed");
-            Ok(output.to_path_buf())
-        }
-        ExportFormat::Mp3 { kbps } => {
-            let tmp = output.with_extension("export-tmp.wav");
-            write_wav_stereo(&tmp, &frames, sample_rate, 24)?;
-            let bitrate = format!("{}k", kbps.clamp(128, 320));
-            let status = Command::new("ffmpeg")
-                .args(["-y", "-loglevel", "error", "-i"])
-                .arg(&tmp)
-                .args(["-c:a", "libmp3lame", "-b:a", &bitrate])
-                .arg(output)
-                .status()
-                .context("run ffmpeg for MP3 export")?;
-            let _ = fs::remove_file(&tmp);
-            ensure!(status.success(), "ffmpeg MP3 export failed");
-            Ok(output.to_path_buf())
-        }
-    }
+/// The same destination checks apply to transcripts, subtitles and audio.
+pub fn export_text(source: &Path, output: &Path, text: &str) -> Result<()> {
+    let mut destination = Destination::new(source, output)?;
+    destination.file.write_all(text.as_bytes()).with_context(|| format!("write {}", output.display()))?;
+    destination.publish()
 }
 
 #[cfg(test)]

@@ -530,7 +530,7 @@ fn health(app: &MicApp, small: bool, with_log: bool, cx: &mut Context<MicApp>) -
     let (good, bad, quiet) = (("check", theme::live()), ("triangle-alert", theme::amber()), ("info", theme::dim()));
     let mic = match &app.state.mic {
         None => row(bad, "The mic", "Not connected. Try the other end of its cable, or another USB port.".into()),
-        Some(m) if m.muted => row(quiet, "The mic", "Connected, and muted. Nobody hears you.".into()),
+        Some(m) if m.muted => row(quiet, "The mic", "The XDM-100 is connected and muted.".into()),
         Some(_) => match came_off(&app.facts.lately) {
             // Unplugging it by hand looks the same from here, so this informs and does not warn.
             Some(story) => row(quiet, "The mic", story).debug_selector(|| "mic-came-off".into()),
@@ -538,13 +538,22 @@ fn health(app: &MicApp, small: bool, with_log: bool, cx: &mut Context<MicApp>) -
         },
     };
     let mut other: Vec<&str> = app.state.listeners.iter().filter(|l| matches!(l.hears, Hears::Other(_))).map(|l| l.name.as_str()).collect();
+    other.sort_unstable();
     other.dedup();
-    let ours = app.hearing();
+    let ours = app.listening();
     let hear = |names: &[&str]| format!("{} {}", names.join(" and "), if names.len() == 1 { "hears" } else { "hear" });
-    let apps = match (ours.as_slice(), other.as_slice()) {
-        ([], []) => row(quiet, "Your apps", "None is listening now.".into()),
-        (ours, []) => row(good, "Your apps", format!("{} this mic.", hear(ours))),
-        (_, other) => row(bad, "Your apps", format!("{} another mic. Choose the XDM-100 in its settings.", hear(other))),
+    let apps = if !other.is_empty() {
+        row(bad, "Your apps", format!("{} another mic. Choose the XDM-100 in the app.", hear(&other)))
+    } else if app.call_elsewhere() {
+        row(bad, "Your apps", "The call is using another microphone.".into())
+    } else if let Some(warning) = app.listener_warning() {
+        row(bad, "Your apps", format!("{warning}."))
+    } else if ours.is_empty() {
+        row(quiet, "Your apps", "None is listening now.".into())
+    } else if app.private() || app.muted() {
+        row(quiet, "Your apps", format!("{} no voice from the XDM-100.", hear(&ours)))
+    } else {
+        row(good, "Your apps", format!("{} this mic.", hear(&ours)))
     };
     let kept = &app.state.keeping_up;
     let time = match kept.minutes {

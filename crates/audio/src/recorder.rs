@@ -12,7 +12,7 @@ use std::{
     fs::File,
     io::BufWriter,
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel},
+    sync::{Arc, mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel}},
     thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use xdm100_core::{
     mixer::{Source, Tracks},
     recording::{
-        Marker, PEAKS, RecorderState, RecordingEntry, delete_recording, recordings_dir, save_recording_meta,
+        Marker, PEAKS, RecorderState, RecordingEntry, delete_recording, lock_recording, recordings_dir, save_recording_meta,
     },
 };
 
@@ -41,6 +41,8 @@ enum RecMsg {
 
 struct ActiveSession {
     entry: RecordingEntry,
+    /// Both normal recordings and call notes own their directory until finalisation.
+    _directory: File,
     tx: SyncSender<RecMsg>,
     /// Ends with the first thing that could not be written, such as a full disk.
     worker: JoinHandle<Option<String>>,
@@ -52,7 +54,7 @@ struct ActiveSession {
 type Wav = WavWriter<BufWriter<File>>;
 
 impl ActiveSession {
-    fn new(entry: RecordingEntry, mut mix: Wav, mut tracks: BTreeMap<String, Wav>, most: u64) -> Self {
+    fn new(entry: RecordingEntry, directory: File, mut mix: Wav, mut tracks: BTreeMap<String, Wav>, most: u64) -> Self {
         let frames_written = u64::from(mix.duration());
         let frame = |w: &Wav| u64::from(w.spec().channels) * u64::from(w.spec().bits_per_sample / 8);
         let room = most / tracks.values().chain([&mix]).map(frame).max().unwrap_or(1);
@@ -101,7 +103,7 @@ impl ActiveSession {
             }
             failed
         });
-        Self { entry, tx, worker, frames_written, room }
+        Self { entry, _directory: directory, tx, worker, frames_written, room }
     }
 
     /// Finalises the files. See [`Recorder::stop`].
@@ -154,6 +156,8 @@ pub struct Recorder {
     /// Everything recorded is a voice: one channel, and tracks of 16 bits.
     pub voices: bool,
     pub audition: Option<AuditionPlayer>,
+    /// Identity of the latest background open, including when the same file is requested twice.
+    opening: Option<Arc<PathBuf>>,
     /// How fast recordings play: 1 as they were spoken.
     speed: f64,
     /// The bytes of sound one file may hold.
@@ -176,6 +180,7 @@ impl Recorder {
             active: None,
             voices: false,
             audition: None,
+            opening: None,
             speed: 1.0,
             most: MOST,
         }
@@ -218,6 +223,7 @@ impl Recorder {
             .context("name the recording")?;
         let dir = parent.join(&id);
         std::fs::create_dir(&dir)?;
+        let directory = lock_recording(&dir)?;
 
         let mix_file = dir.join("mix.wav");
         let spec = |channels, bits_per_sample| WavSpec {
@@ -260,7 +266,7 @@ impl Recorder {
             peaks: vec![],
         };
         save_recording_meta(&entry)?;
-        self.active = Some(ActiveSession::new(entry, mix_writer, track_writers, self.most));
+        self.active = Some(ActiveSession::new(entry, directory, mix_writer, track_writers, self.most));
         Ok(())
     }
 
@@ -294,6 +300,7 @@ impl Recorder {
 
     /// Go on with a recording that was cut off, for example by a restart.
     pub fn resume(&mut self, dir: &Path) -> Result<()> {
+        let directory = lock_recording(dir)?;
         let entry = load(dir)?;
         let mix_writer = WavWriter::append(&entry.mix_file)?;
         let mut track_writers = BTreeMap::new();
@@ -301,7 +308,7 @@ impl Recorder {
             let key = path.file_stem().context("name of a track")?.to_string_lossy().into_owned();
             track_writers.insert(key, WavWriter::append(path)?);
         }
-        self.active = Some(ActiveSession::new(entry, mix_writer, track_writers, self.most));
+        self.active = Some(ActiveSession::new(entry, directory, mix_writer, track_writers, self.most));
         Ok(())
     }
 
@@ -399,9 +406,37 @@ impl Recorder {
 
     /// Plays this one, or nothing.
     pub fn play(&mut self, player: Option<AuditionPlayer>) {
+        self.opening = None;
         self.audition = player;
         if self.speed != 1.0 {
             self.play_at(self.speed);
+        }
+    }
+
+    pub(crate) fn opening(&mut self, request: Arc<PathBuf>) {
+        self.opening = Some(request);
+    }
+
+    pub(crate) fn opened(&mut self, request: &Arc<PathBuf>, result: Result<AuditionPlayer, String>) -> Option<String> {
+        if !self.opening.as_ref().is_some_and(|latest| Arc::ptr_eq(latest, request)) {
+            return None;
+        }
+        self.opening = None;
+        match result {
+            Ok(player) => {
+                self.play(Some(player));
+                None
+            }
+            Err(error) => Some(error),
+        }
+    }
+
+    /// The move may have taken seconds. Check both the current file and any pending
+    /// open here on the playback thread. The directory no longer exists on disk.
+    pub(crate) fn stop_playback_in(&mut self, dir: &Path) {
+        if !dir.as_os_str().is_empty() {
+            self.opening.take_if(|path| path.starts_with(dir));
+            self.audition.take_if(|player| player.path.starts_with(dir));
         }
     }
 
@@ -702,6 +737,48 @@ mod tests {
     use super::*;
     use crate::export::{read_wav_stereo, write_wav_stereo};
     use std::time::Duration;
+
+    #[test]
+    fn stop_playback_in_matches_the_current_and_pending_file_independently() {
+        // No files or workers are needed: these are completions delivered to the playback loop.
+        let player = |path: &Path| AuditionPlayer {
+            path: path.to_owned(),
+            sample_rate: 48_000,
+            len: 1024,
+            pos: 0,
+            speed: 1.0,
+            seeks: channel().0,
+            pieces: channel().1,
+            piece: Piece::default(),
+            heard: 0,
+            seek: 0,
+        };
+        let trash = Path::new("recordings/rec-1");
+        let old = Arc::new(trash.join("you.wav"));
+        let new = Arc::new(PathBuf::from("recordings/rec-11/mix.wav"));
+        let mut recorder = Recorder::new();
+        recorder.play(Some(player(&old)));
+        recorder.opening(new.clone());
+        recorder.stop_playback_in(trash);
+        assert!(!recorder.is_auditioning());
+        assert_eq!(recorder.opened(&new, Ok(player(&new))), None);
+        assert!(recorder.is_auditioning());
+        recorder.opening(old.clone());
+        recorder.stop_playback_in(trash);
+        assert_eq!(recorder.opened(&old, Ok(player(&old))), None);
+        assert_eq!(recorder.audition.as_ref().unwrap().path, *new);
+        // A late error or success for a cancelled request must not override a later
+        // request, even when a restored recording has exactly the same filename.
+        let restored = Arc::new((*old).clone());
+        recorder.opening(restored.clone());
+        assert_eq!(recorder.opened(&old, Err("old read failed".into())), None);
+        assert_eq!(recorder.opened(&restored, Ok(player(&restored))), None);
+        assert_eq!(recorder.audition.as_ref().unwrap().path, *old);
+        recorder.opening(new.clone());
+        recorder.play(None);
+        assert_eq!(recorder.opened(&new, Ok(player(&new))), None);
+        assert!(!recorder.is_auditioning());
+    }
 
     /// A WAV file that goes away with the test.
     struct Temp(PathBuf);

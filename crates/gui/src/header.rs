@@ -64,7 +64,9 @@ fn status(app: &MicApp) -> Status {
         None => status(theme::amber(), false, "No mic", "Plug it into USB"),
         // The call does not use this mic, so its mute does not make you silent there.
         Some(mic) if mic.muted && app.call_elsewhere() => status(theme::red(), true, "Muted", "Not the mic of the call"),
+        Some(mic) if mic.muted && app.other_mic_in_use() => status(theme::amber(), true, "Muted", "Other mic still live"),
         Some(mic) if mic.muted => status(theme::red(), true, "Muted", "Click to be heard"),
+        Some(_) if app.private() && app.other_mic_in_use() => status(theme::amber(), true, "Private", "Other mic still live"),
         Some(_) if app.private() => status(theme::cream(), true, "Private", "Click to be heard"),
         Some(_) => status(theme::live(), true, "Live", "Click to mute"),
     }
@@ -202,7 +204,7 @@ fn meter(app: &MicApp, live: bool, silent: bool) -> Stateful<Div> {
                     .px(px(12.))
                     .rounded_md()
                     .bg(theme::well().opacity(0.8))
-                    .child(title(if app.call_elsewhere() { "The call hears another microphone" } else if app.state.mic.is_none() { "No sound from the XDM-100" } else { "Nobody can hear you" }, 22.).truncate()),
+                    .child(title(if app.call_elsewhere() { "The call hears another microphone" } else if app.state.mic.is_none() { "No sound from the XDM-100" } else { "The XDM-100 is muted" }, 22.).truncate()),
             )
         })
 }
@@ -247,7 +249,7 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
     let muted = app.muted();
     let words = |text: &str| div().text_size(px(11.5)).line_height(px(14.)).whitespace_nowrap().text_color(theme::dim()).child(text.to_owned());
     // An empty half looks like silence, so it says how much there is yet.
-    let levels_count = levels.len();
+    let half_minute = there && levels.len() >= history::HALVES / 2;
     let filling = (there && levels.len() < history::HALVES).then(|| format!("Last {} s", levels.len() / 2));
     div()
         .id("minute")
@@ -292,7 +294,7 @@ fn minute(app: &MicApp, there: bool, wide: f32) -> Stateful<Div> {
                 }))
             })
             .when_some(state.filter(|_| wide <= 400.0), |s, (colour, name)| s.child(words(name).text_color(colour))),
-        ).when(wide > 400.0, |s| s.child(words("30 seconds ago").when(there && levels_count < history::HALVES / 2, |s| s.invisible()))).child(words("Now")))
+        ).when(wide > 400.0, |s| s.child(words("30 seconds ago").when(!half_minute, |s| s.invisible()))).child(words("Now")))
 }
 
 /// Its page, picture and name, and whether it is open. What goes on there now stands in the strip.
@@ -410,7 +412,7 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     // Someone in a call hears nothing, and that must be seen from any page.
     let lost = app.connected && !there && !app.hearing().is_empty();
     // A call on another microphone still hears you, so the strip must not say in red that nobody does.
-    let elsewhere = app.call_elsewhere();
+    let elsewhere = app.other_mic_in_use();
     let private = there && !muted && app.private();
     let alarm = match () {
         () if muted && !elsewhere => Some(theme::red()),
@@ -486,9 +488,7 @@ fn state(app: &MicApp, there: bool, small: bool, cx: &mut Context<MicApp>) -> St
                 .focus_visible(|s| s.border_2().border_color(theme::text()))
                 // Right after a click it would lie over the way back, which the words on the button say already.
                 .when(private, |s| {
-                    let names = app.listening().join(" and ");
-                    let who = if names.is_empty() { "No app hears you".to_owned() } else { format!("{names} cannot hear you") };
-                    s.tooltip(tip(format!("{who}, only this app does. Click to be heard again. Ctrl+M mutes.")))
+                    s.tooltip(tip("The XDM-100 is private. Other microphones are unaffected. Click to resume. Ctrl+M mutes."))
                 })
                 .when(!muted && !private, |s| s.tooltip(tip("Mutes the mic for every app. Ctrl+M")))
                 .on_click(cx.listener(move |app, _, _, _| app.send(if private { Request::Aside(false) } else { Request::Mute(!muted) })))
@@ -628,7 +628,12 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
                 if small { (time, short.to_owned()) } else { (format!("{} call", call.app), format!("{time}, {long}")) };
             (if muted { "mic-off" } else { "phone" }, head, detail, Some(if !there { theme::amber() } else if muted { theme::text() } else if private { theme::cream() } else { theme::live() }))
         }
-        (None, []) if app.private() => ("unlink", "Private".to_owned(), "No app hears you".to_owned(), Some(theme::cream())),
+        (None, []) if app.other_mic_in_use() => ("mic", "Other mic in use".to_owned(), "Apps can still hear it".to_owned(), Some(theme::amber())),
+        (None, []) if app.private() => ("unlink", "Private".to_owned(), "Apps hear no XDM-100 audio".to_owned(), Some(theme::cream())),
+        (None, []) if app.listener_warning().is_some() => {
+            let head = if small { "Checking apps" } else { app.listener_warning().unwrap_or_default() };
+            ("users", head.to_owned(), "Apps may hear you".to_owned(), Some(theme::amber()))
+        }
         (None, []) => ("users", "No app listens".to_owned(), "It shows here when one does".to_owned(), None),
         (None, more) => {
             let head = if let [one] = more { (*one).to_owned() } else { format!("{} apps", more.len()) };

@@ -205,6 +205,21 @@ impl MicApp {
         }
     }
 
+    /// Do not keep a removed recording's sentences or action selected while a new search runs.
+    pub(crate) fn find_library_changed(&mut self) {
+        let Some(find) = &mut self.find else { return };
+        let changed = find.asked.as_ref().is_none_or(|asked| {
+            asked.within.iter().ne(self.recordings.iter().map(|r| &r.dir))
+        });
+        if changed {
+            (find.asked, find.found, find.chosen) = (None, None, None);
+            if said_view::enough(&find.typed) {
+                find.pause = None;
+                self.find_said();
+            }
+        }
+    }
+
     fn find_said(&mut self) {
         let within: Vec<_> = self.recordings.iter().map(|entry| entry.dir.clone()).collect();
         let Some(find) = self.find.as_mut().filter(|_| !within.is_empty()) else { return };
@@ -333,9 +348,9 @@ fn deeds(app: &MicApp) -> [Vec<Row>; 2] {
     let heard = there && !app.muted();
     if there {
         let row = if app.muted() {
-            Row::new(Act::Mute(false), "mic", "Unmute", "Mic", "mute microphone live talk").detail("Everyone can hear you again")
+            Row::new(Act::Mute(false), "mic", "Unmute", "Mic", "mute microphone live talk").detail("Unmute the XDM-100")
         } else {
-            Row::new(Act::Mute(true), "mic-off", "Mute", "Mic", "microphone silent quiet").detail("Every app goes silent")
+            Row::new(Act::Mute(true), "mic-off", "Mute", "Mic", "microphone silent quiet").detail("Mute the XDM-100 only")
         };
         first.push(Row { key: "Ctrl+M".into(), ..row });
     }

@@ -78,6 +78,11 @@ pub fn taken([before, after]: [f32; 2]) -> f32 {
 }
 
 impl History {
+    pub fn clear(&mut self) {
+        self.readings.clear();
+        self.minute.0.clear();
+    }
+
     /// Takes the meters that came at `now`.
     pub fn hear(&mut self, meters: &Meters, now: Instant) {
         // Readings are 50 ms apart, but a busy computer hands over several at once.

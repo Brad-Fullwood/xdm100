@@ -17,14 +17,16 @@ use gpui::{
 };
 use std::{
     cell::Cell,
+    collections::BTreeMap,
     ops::Range,
     path::PathBuf,
     rc::Rc,
+    sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 use xdm100_core::{
     followup::{FollowUp, Sentence, answered},
-    ipc::Request,
+    ipc::{RequestId, Request},
     recording::RecordingEntry,
     transcript::{clock, cut_at, is_cut, kept, leave_out},
     words::{Model, TextFormat, Transcript, Who, Word},
@@ -91,10 +93,64 @@ fn lowered(text: &str) -> (String, Vec<Range<usize>>) {
     (lower, places)
 }
 
+struct Pending {
+    edit: RequestId,
+    cuts: Vec<[f64; 2]>,
+    error: Option<String>,
+}
+
+/// Keep unconfirmed edits across navigation, refreshes and service reconnects.
+pub(crate) struct Edits {
+    next: RequestId,
+    pending: BTreeMap<PathBuf, Pending>,
+}
+
+impl Edits {
+    pub(crate) fn new() -> Self {
+        static WINDOW: AtomicU32 = AtomicU32::new(0);
+        let window = (u64::from(std::process::id()) << 32) | u64::from(WINDOW.fetch_add(1, Ordering::Relaxed));
+        Self { next: RequestId { window, revision: 0 }, pending: BTreeMap::new() }
+    }
+
+    pub(crate) fn next_id(&mut self) -> RequestId {
+        self.next.revision += 1;
+        self.next
+    }
+
+    fn begin(&mut self, dir: PathBuf, cuts: Vec<[f64; 2]>, error: Option<String>) -> RequestId {
+        self.next_id();
+        self.pending.insert(dir, Pending { edit: self.next, cuts, error });
+        self.next
+    }
+
+    pub(crate) fn answer(&mut self, dir: &PathBuf, edit: RequestId, error: Option<String>) {
+        let Some(current) = self.pending.get_mut(dir) else { return };
+        if current.edit != edit || current.error.is_some() {
+            return;
+        }
+        if error.is_none() {
+            self.pending.remove(dir);
+        } else {
+            current.error = error;
+        }
+    }
+
+    pub(crate) fn disconnected(&mut self) {
+        for pending in self.pending.values_mut() {
+            pending.error.get_or_insert_with(|| "The service disconnected before confirming the save.".into());
+        }
+    }
+
+    pub(crate) fn retain(&mut self, keep: impl Fn(&PathBuf) -> bool) {
+        self.pending.retain(|dir, _| keep(dir));
+    }
+}
+
 pub struct Reading {
     dir: Option<PathBuf>,
     /// Whether the service has said if there is a transcript.
     known: bool,
+    load_error: Option<String>,
     pub transcript: Option<Transcript>,
     pub follow_up: FollowUp,
     pub shown: Shown,
@@ -133,8 +189,6 @@ pub struct Reading {
     row_now: Option<usize>,
     /// The first and the last moment of a sentence to show, once the text is there.
     wanted: Option<[f64; 2]>,
-    pub saving: Option<PathBuf>,
-    pub saved: Option<Result<PathBuf, String>>,
 }
 
 impl Reading {
@@ -151,6 +205,7 @@ impl Reading {
         Self {
             dir: None,
             known: false,
+            load_error: None,
             transcript: None,
             follow_up: FollowUp::default(),
             shown: Shown::Everything,
@@ -179,8 +234,6 @@ impl Reading {
             ticking: false,
             row_now: None,
             wanted: None,
-            saving: None,
-            saved: None,
         }
     }
 
@@ -322,16 +375,37 @@ impl MicApp {
             self.reading = Reading { dir: dir.clone(), as_edited, ticking: self.reading.ticking, ..Reading::new() };
         }
         if let Some(dir) = dir {
+            self.reading.known = false;
             self.send(Request::GetTranscript(dir));
         }
     }
 
-    pub(crate) fn receive_transcript(&mut self, dir: PathBuf, transcript: Option<Transcript>) {
+    pub(crate) fn transcript_error(&mut self, dir: PathBuf, error: String) {
+        if self.reading.dir.as_ref() == Some(&dir) {
+            self.reading.load_error = Some(error);
+        }
+    }
+
+    /// A missing answer is different from a confirmed recording with no edits.
+    pub(crate) fn copy_ready(&self) -> bool {
+        self.library_supported() && self.recordings_loaded && self.reading.known && self.reading.load_error.is_none()
+            && self.reading.dir == self.selected_recording
+    }
+
+    pub(crate) fn receive_transcript(&mut self, dir: PathBuf, mut transcript: Option<Transcript>) {
         let reading = &mut self.reading;
         if reading.dir.as_ref() != Some(&dir) {
             return;
         }
+        if let Some(edit) = self.edits.pending.get(&dir) {
+            let Some(text) = &mut transcript else {
+                reading.load_error = Some("The transcript with your unsaved edits is missing.".into());
+                return;
+            };
+            text.cuts.clone_from(&edit.cuts);
+        }
         reading.known = true;
+        reading.load_error = None;
         let same = transcript.as_ref().map(|t| &t.said) == reading.transcript.as_ref().map(|t| &t.said);
         reading.transcript = transcript;
         if !same {
@@ -355,9 +429,14 @@ impl MicApp {
     fn apply_cuts(&mut self, cuts: Vec<[f64; 2]>, cx: &mut Context<Self>) {
         if let (Some(dir), Some(transcript)) = (&self.reading.dir, &mut self.reading.transcript) {
             transcript.cuts = cuts.clone();
-            let request = Request::SetCuts { dir: dir.clone(), cuts };
+            let dir = dir.clone();
             self.reading.count_edits();
-            self.send(request);
+            let available = self.library_supported();
+            let error = (!available).then(|| "Reconnect to the updated service to save your edits.".to_owned());
+            let edit = self.edits.begin(dir.clone(), cuts.clone(), error);
+            if available {
+                self.send(Request::SetCuts { dir, cuts, edit: Some(edit) });
+            }
         }
         cx.notify();
     }
@@ -528,20 +607,8 @@ impl MicApp {
     }
 
     fn save_transcript(&mut self, format: TextFormat, cx: &mut Context<Self>) {
-        let extension = match format {
-            TextFormat::Markdown => "md",
-            TextFormat::Srt => "srt",
-            TextFormat::Plain => "txt",
-        };
         let Some(dir) = self.reading.dir.clone() else { return };
-        self.ask_where(extension, cx, move |app, answer| match answer {
-            Ok(output) => {
-                app.reading.saving = Some(output.clone());
-                app.reading.saved = None;
-                app.send(Request::SaveTranscript { dir, output, format });
-            }
-            Err(why) => app.reading.saved = Some(Err(why)),
-        });
+        self.save_copy(xdm100_core::ipc::CopySource::Text { dir, format }, cx);
     }
 }
 
@@ -626,11 +693,28 @@ pub fn render(app: &MicApp, entry: &RecordingEntry, window: &Window, cx: &mut Co
             .child(format!("No transcript was made. {why}"))
     });
     let reading = &app.reading;
+    let section = section.when_some(reading.load_error.as_ref(), |s, error| {
+        s.child(div().flex().flex_wrap().items_center().gap_2()
+            .child(note(format!("Could not read the transcript. {error}")))
+            .child(button("retry-transcript", None, "Try again", Look::Quiet, cx, |app, _, _| app.open_transcript())))
+    });
+    let edit_error = app.edits.pending.get(&dir).and_then(|pending| pending.error.as_ref());
+    let section = section.when_some(edit_error, |s, error| {
+        s.child(div().flex().flex_wrap().items_center().gap_2()
+            .child(icon("triangle-alert", 18., theme::amber()))
+            .child(note(format!("Edits not saved. {error}")))
+            .when(app.library_supported() && reading.transcript.is_some(), |s| s.child(
+                button("retry-cuts", None, "Try again", Look::Lit(theme::amber()), cx, |app, _, cx| {
+                    app.apply_cuts(app.reading.cuts().to_vec(), cx);
+                }),
+            )))
+    });
     match &reading.transcript {
         Some(transcript) if !reading.rows.is_empty() => {
             let shown = pane(app, entry, transcript, window, cx);
             section.map(filled).children(failed).child(filled(shown))
         }
+        _ if reading.load_error.is_some() => section,
         _ if !reading.known => section.child(title("What was said", 21.)).child(note("Looking for a transcript")),
         empty => {
             let ready = words.model == Model::Ready;
@@ -739,10 +823,14 @@ fn pane(
                 .child(copy_button(app, "copy-transcript", "Copy all", Look::Quiet, cx, move |app| {
                     app.reading.transcript.as_ref().map(|t| t.to_text(&name, TextFormat::Plain)).unwrap_or_default()
                 }))
-                .child(menu(app, "save-transcript", "Save the text as", formats.map(|f| (f.into(), false)).to_vec(), cx, |app, i, cx| {
+                .map(|s| if app.copies.text.get(&entry.dir).is_some_and(|job| job.saving()) {
+                    s.child(note("Saving text…"))
+                } else {
+                    s.child(menu(app, "save-transcript", "Save the text as", formats.map(|f| (f.into(), false)).to_vec(), cx, |app, i, cx| {
                     let format = [TextFormat::Markdown, TextFormat::Srt, TextFormat::Plain][i];
                     app.save_transcript(format, cx);
-                })),
+                    }))
+                }),
         );
     let limit = reading.list.max_offset_for_scrollbar().y;
     let scrolls = limit > px(0.);
@@ -775,7 +863,7 @@ fn pane(
     tools(app, entry, transcript, length, cx)
         .into_iter()
         .fold(div().flex().flex_col().gap_3().child(top).children(followup_view::row(app, window, cx)).child(text), |s, row| s.child(row))
-        .children(reading.saved.as_ref().map(result_line))
+        .children(app.copies.text.get(&entry.dir).and_then(|job| job.result()).map(result_line))
 }
 
 /// What can be done with the chosen words. It stands under the last of them and covers nothing.
@@ -856,7 +944,13 @@ fn tools(app: &MicApp, entry: &RecordingEntry, transcript: &Transcript, length: 
     if reading.shown != Shown::Everything {
         return vec![line().children(followup_view::copy_list(app, entry, cx)).child(note("Click a sentence to hear it. To choose words, go back to Everything."))];
     }
-    let selection = line().child(note("Click a word to play from there. Drag over words, or double click one, to leave them out of copies."));
+    // Keep the words under the pointer while the service acknowledges an edit.
+    let saving = app.edits.pending.get(&entry.dir).is_some_and(|job| job.error.is_none());
+    let selection = line().child(note(if saving {
+        "Saving edits…"
+    } else {
+        "Click a word to play from there. Drag over words, or double click one, to leave them out of copies."
+    }));
     // With words chosen it stands beside them.
     let undo = if reading.chosen.is_none() { undo(reading, cx) } else { None };
     let seconds = |parts: &[[f64; 2]]| parts.iter().map(|[a, b]| b - a).sum::<f64>();

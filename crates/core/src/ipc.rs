@@ -20,6 +20,24 @@ use std::{
     path::PathBuf,
 };
 
+/// Version 1 adds reversible Trash, acknowledged transcript edits and versioned copy requests.
+/// A missing field on an older service must never enable destructive fallback requests.
+pub const LIBRARY_VERSION: u8 = 1;
+
+/// Replies are broadcast. Two windows can both be saving their first edit to the same recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestId {
+    pub window: u64,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopySource {
+    Audio { file: PathBuf, preset: ExportPreset, format: ExportFormat },
+    Text { dir: PathBuf, format: TextFormat },
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,8 +118,12 @@ pub enum Request {
         dir: PathBuf,
         name: String,
     },
-    /// Delete a saved recording directory.
+    /// Older clients used this for saved recordings. Treat it as Trash, never as live discard.
     DeleteRecording(PathBuf),
+    /// A distinct request so an old service cannot mistake this for permanent deletion.
+    TrashRecording(PathBuf),
+    /// A new client must never ask a legacy service to write directly over an original file.
+    SaveCopy { id: RequestId, source: CopySource, output: PathBuf, cuts: Vec<[f64; 2]> },
     /// Export a recording with loudness normalization and format conversion.
     ExportRecording {
         source: PathBuf,
@@ -155,9 +177,16 @@ pub enum Request {
     /// Answered with an [`Event::Transcript`].
     GetTranscript(PathBuf),
     /// Change which parts of a recording its copies leave out.
-    SetCuts { dir: PathBuf, cuts: Vec<[f64; 2]> },
+    SetCuts { dir: PathBuf, cuts: Vec<[f64; 2]>, #[serde(default)] edit: Option<RequestId> },
     /// Write a transcript to a file. Answered with an [`Event::ExportResult`].
-    SaveTranscript { dir: PathBuf, output: PathBuf, format: TextFormat },
+    SaveTranscript {
+        dir: PathBuf,
+        output: PathBuf,
+        format: TextFormat,
+        /// The exact cuts shown when saving. Only legacy clients omit this.
+        #[serde(default)]
+        cuts: Option<Vec<[f64; 2]>>,
+    },
     /// Look for words in the transcripts of recordings. Answered with an [`Event::FoundSaid`].
     FindSaid(Query),
 }
@@ -169,7 +198,11 @@ pub enum Event {
     State(State),
     Meters(Meters),
     Recordings(Vec<RecordingEntry>),
+    RecordingsError(String),
+    CutsSaved { dir: PathBuf, edit: RequestId, error: Option<String> },
     ExportResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<RequestId>,
         output: Option<PathBuf>,
         error: Option<String>,
     },
@@ -178,8 +211,11 @@ pub enum Event {
     Call(Option<Call>),
     /// The last 200, newest first.
     PastCalls(Vec<PastCall>),
+    /// History could not be read. The live call is independent of this list.
+    CallHistoryError(String),
     /// `None` when there is no transcript.
     Transcript { dir: PathBuf, transcript: Option<Transcript> },
+    TranscriptError { dir: PathBuf, error: String },
     /// Goes to every client, so compare [`Found::query`] with what was asked.
     FoundSaid(Found),
     /// Only to clients that have asked for one.
@@ -294,6 +330,16 @@ pub struct AppStream {
     pub to: Option<Virtual>,
 }
 
+/// An empty list only means nobody is listening after PipeWire has answered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenerStatus {
+    #[default]
+    Checking,
+    Ready,
+    Unavailable,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -306,9 +352,13 @@ pub struct State {
     pub pad_status: BTreeMap<u8, PadStatus>,
     pub actions: ActiveActions,
     pub recorder: RecorderState,
+    pub library_version: u8,
+    /// A move to desktop Trash may take time, especially on a separate volume.
+    pub moving_to_trash: Option<PathBuf>,
     pub devices: AudioDevices,
     pub apps: Vec<AppStream>,
     pub keeping_up: KeepingUp,
+    pub listener_status: ListenerStatus,
     pub listeners: Vec<Listener>,
     /// `None` while the mic check is off.
     pub check: Option<CheckState>,

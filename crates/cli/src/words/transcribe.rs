@@ -72,7 +72,11 @@ fn transcribe(shared: &Shared, dir: &Path) -> Result<()> {
     said.sort_by(|a, b| a.start().total_cmp(&b.start()));
     {
         let _held = shared.files.lock();
-        let cuts = read(dir).ok().flatten().map(|old| old.cuts).unwrap_or_default();
+        if !shared.state().working.as_ref().is_some_and(|(working, _)| working == dir) {
+            return Ok(());
+        }
+        // Failure to load an existing transcript must not silently clear its edits.
+        let cuts = read(dir)?.map(|old| old.cuts).unwrap_or_default();
         write(dir, &Transcript { said, cuts })?;
     }
     let transcript = super::load(shared, dir)?;

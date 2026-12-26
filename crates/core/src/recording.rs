@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -182,30 +183,40 @@ pub fn data_dir() -> Result<PathBuf> {
 }
 
 pub fn list_recordings() -> Result<Vec<RecordingEntry>> {
+    Ok(library()?.0)
+}
+
+/// Return readable entries even when one damaged folder needs attention.
+pub fn library() -> Result<(Vec<RecordingEntry>, usize)> {
     let root = recordings_dir()?;
-    if !root.exists() {
-        return Ok(vec![]);
+    if !root.try_exists()? {
+        return Ok((vec![], 0));
     }
     let mut entries = vec![];
+    let mut unreadable = 0;
     for item in fs::read_dir(&root).with_context(|| format!("read {}", root.display()))? {
-        let Ok(item) = item else { continue };
+        let item = item?;
         let path = item.path();
-        if !path.is_dir() {
+        if !item.file_type()?.is_dir() {
             continue;
         }
         let meta = path.join("recording.json");
-        if let Ok(text) = fs::read_to_string(&meta)
-            && let Ok(entry) = serde_json::from_str::<RecordingEntry>(&text)
-        {
-            entries.push(entry);
+        match fs::read(&meta) {
+            Ok(bytes) => match serde_json::from_slice::<RecordingEntry>(&bytes) {
+                Ok(entry) if entry.dir == path => entries.push(entry),
+                _ => unreadable += 1,
+            },
+            // A new recording may still be opening its files, or just have been moved.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => unreadable += 1,
         }
     }
     entries.sort_by_key(|a| std::cmp::Reverse(a.created_unix));
-    Ok(entries)
+    Ok((entries, unreadable))
 }
 
 pub fn save_recording_meta(entry: &RecordingEntry) -> Result<()> {
-    fs::create_dir_all(&entry.dir)?;
+    // Only the recorder creates the folder. Late analysis must never recreate a trashed take.
     let path = entry.dir.join("recording.json");
     let part = path.with_extension("part");
     fs::write(&part, serde_json::to_string_pretty(entry)? + "\n")?;
@@ -233,15 +244,53 @@ pub fn delete_recording(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Moves a recording to the desktop's Trash, where it can be put back.
-/// `gio` comes with glib on every desktop and follows the Trash standard, so nothing of our own is needed.
-/// A recording that cannot go there stays where it is.
-pub fn trash_recording(dir: &Path) -> Result<()> {
-    let canon_dir = checked_recording_dir(dir)?;
-    let done = std::process::Command::new("gio").arg("trash").arg(&canon_dir).output().context("run gio")?;
-    let why = String::from_utf8_lossy(&done.stderr);
-    anyhow::ensure!(done.status.success(), "The recording is still here, the Trash did not take it: {}", why.trim());
-    Ok(())
+/// Keep an exclusive lock from before a take is listed until its last writer is finished.
+/// A PipeWire snapshot alone can be one buffer behind a new take or a resumed call.
+pub fn lock_recording(dir: &Path) -> Result<fs::File> {
+    let file = fs::File::open(dir)?;
+    file.try_lock().context("This recording is still in use. Stop it before moving it to the Trash.")?;
+    Ok(file)
+}
+
+/// Hold the actual directory across the handoff to the worker. A replacement with the same name
+/// must not be moved merely because it happens to occupy that path now.
+pub struct TrashTarget {
+    dir: PathBuf,
+    held: fs::File,
+}
+
+impl TrashTarget {
+    pub fn prepare(dir: &Path) -> Result<Self> {
+        Self::in_library(dir, &recordings_dir()?)
+    }
+
+    fn in_library(dir: &Path, root: &Path) -> Result<Self> {
+        anyhow::ensure!(dir.parent() == Some(root) && fs::symlink_metadata(dir)?.is_dir(), "Choose a recording in the Library.");
+        let held = lock_recording(dir)?;
+        Ok(Self { dir: dir.to_owned(), held })
+    }
+
+    pub fn move_to_trash(self) -> Result<()> {
+        self.move_with(std::process::Command::new("gio"))
+    }
+
+    fn move_with(self, mut gio: std::process::Command) -> Result<()> {
+        let metadata = self.dir.join("recording.json");
+        anyhow::ensure!(fs::symlink_metadata(&metadata)?.is_file(), "This is not a recording.");
+        let entry: RecordingEntry = serde_json::from_slice(&fs::read(metadata)?)?;
+        let held = self.held.metadata()?;
+        let now = fs::symlink_metadata(&self.dir)?;
+        anyhow::ensure!(
+            now.is_dir() && (now.dev(), now.ino()) == (held.dev(), held.ino()) && entry.dir == self.dir,
+            "This recording changed. Refresh the Library before trying again."
+        );
+        // The desktop already implements the Trash standard, including restoration. Never unlink
+        // files as a fallback when the volume has no Trash or the helper is unavailable.
+        let done = gio.args(["trash", "--"]).arg(&self.dir).output().context("Could not start gio to move the recording to the Trash")?;
+        anyhow::ensure!(done.status.success(), "Could not move the recording to the Trash. {}", String::from_utf8_lossy(&done.stderr).trim());
+        anyhow::ensure!(!self.dir.try_exists()?, "The recording is still in the Library. Refresh to check it.");
+        Ok(())
+    }
 }
 
 /// Trims a recording name. Returns `None` when nothing is left, and cuts it to 80 characters.
@@ -271,6 +320,64 @@ pub fn rename_recording(dir: &Path, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(root: &Path) -> RecordingEntry {
+        let dir = root.join("rec-1");
+        fs::create_dir(&dir).unwrap();
+        let entry = RecordingEntry {
+            id: "rec-1".into(), name: "Example".into(), dir: dir.clone(), mix_file: dir.join("mix.wav"),
+            track_files: vec![], created_unix: 1, duration_secs: 3.0, tracks: Tracks::Stereo, sample_rate: 48000,
+            markers: vec![], voice_file: None, loudness: None, levelled_db: None, peaks: vec![],
+        };
+        fs::write(&entry.mix_file, b"untouched").unwrap();
+        save_recording_meta(&entry).unwrap();
+        entry
+    }
+
+    #[test]
+    fn only_completed_direct_children_can_move() {
+        let root = tempfile::tempdir().unwrap();
+        let entry = fixture(root.path());
+        let prepare = |path| TrashTarget::in_library(path, root.path());
+        let active = lock_recording(&entry.dir).unwrap();
+        assert!(prepare(&entry.dir).is_err());
+        drop(active);
+        let target = prepare(&entry.dir).unwrap();
+        assert!(lock_recording(&entry.dir).is_err(), "a pending move cannot be resumed");
+        drop(target);
+        assert!(prepare(root.path()).is_err());
+        let link = root.path().join("alias");
+        std::os::unix::fs::symlink(&entry.dir, &link).unwrap();
+        assert!(prepare(&link).is_err());
+        let nested = fixture(&entry.dir);
+        assert!(prepare(&nested.dir).is_err());
+    }
+
+    #[test]
+    fn failed_trash_preserves_files_and_late_analysis_cannot_recreate_them() {
+        let root = tempfile::tempdir().unwrap();
+        let entry = fixture(root.path());
+        for command in [root.path().join("no-such-gio"), "/usr/bin/false".into(), "/usr/bin/true".into()] {
+            let target = TrashTarget::in_library(&entry.dir, root.path()).unwrap();
+            assert!(target.move_with(std::process::Command::new(command)).is_err());
+            assert_eq!(fs::read(&entry.mix_file).unwrap(), b"untouched");
+        }
+        fs::rename(&entry.dir, root.path().join("elsewhere")).unwrap();
+        assert!(save_recording_meta(&entry).is_err());
+        assert!(!entry.dir.exists());
+    }
+
+    #[test]
+    fn a_replacement_take_is_never_sent_to_the_trash_helper() {
+        let root = tempfile::tempdir().unwrap();
+        let entry = fixture(root.path());
+        let target = TrashTarget::in_library(&entry.dir, root.path()).unwrap();
+        fs::rename(&entry.dir, root.path().join("elsewhere")).unwrap();
+        let other = fixture(root.path());
+        let error = target.move_with(std::process::Command::new("/usr/bin/false")).unwrap_err();
+        assert!(error.to_string().contains("changed"), "{error}");
+        assert_eq!(fs::read(&other.mix_file).unwrap(), b"untouched");
+    }
 
     #[test]
     fn recording_names_are_trimmed_capped_and_empty_is_none() {

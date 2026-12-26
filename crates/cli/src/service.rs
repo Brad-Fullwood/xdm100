@@ -13,7 +13,7 @@ use std::{
     net::Shutdown,
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
-    sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -26,7 +26,7 @@ use xdm100_core::{
     apps,
     device::Mic,
     gain,
-    ipc::{self, AppStream, Event, Listener, MicState, Request, State},
+    ipc::{self, AppStream, AudioDevices, CopySource, Event, Listener, ListenerStatus, MicState, Request, State},
     mixer::{Mix, Source, Virtual},
     protocol::{self, Command, DeviceParam, Effect, Refused, Stage},
     recording,
@@ -47,6 +47,23 @@ const APPS_INTERVAL: Duration = Duration::from_secs(2);
 const HEARTBEAT_GAP: Duration = Duration::from_millis(2500);
 const SESSION_END: Duration = Duration::from_secs(4);
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ButtonTick {
+    Rearm,
+    Heartbeat,
+    ReadMute,
+}
+
+fn button_tick(mode: ButtonMode, heartbeat: bool, gap: Option<Duration>) -> ButtonTick {
+    // On 1.1.0 an expired session can unmute the mic. Polling first would overwrite our
+    // remembered mute with that temporary state. Wall-clock jumps also need a fresh session.
+    match mode {
+        ButtonMode::Mute if gap.is_none_or(|gap| gap > HEARTBEAT_GAP) => ButtonTick::Rearm,
+        ButtonMode::Mute if heartbeat => ButtonTick::Heartbeat,
+        _ => ButtonTick::ReadMute,
+    }
+}
+
 /// The longest request by far is a set of 64 pads, some thousands of bytes.
 const REQUEST_MAX: usize = 4 << 20;
 
@@ -62,11 +79,42 @@ struct Peer {
 }
 
 struct ExportDone {
+    id: Option<ipc::RequestId>,
     output: Option<PathBuf>,
     error: Option<String>,
 }
 
+type LibraryRead = Result<(Vec<recording::RecordingEntry>, usize)>;
+
 type Programs = (Vec<AppStream>, Vec<Listener>);
+
+/// A route change and the regular reader can finish in either order.
+struct ProgramRead {
+    session: u64,
+    began: Instant,
+    result: Result<Programs>,
+    route_error: Option<String>,
+}
+
+impl ProgramRead {
+    fn new(session: u64, read: impl FnOnce() -> Result<Programs>) -> Self {
+        Self { session, began: Instant::now(), result: read(), route_error: None }
+    }
+
+    fn after_route(session: u64, route: Result<()>) -> Self {
+        let mut scan = Self::new(session, read_apps);
+        scan.route_error = route.err().map(|e| format!("Could not move the app’s audio. {e:#}"));
+        scan
+    }
+
+    fn current(&self, session: Option<u64>, last: Option<Instant>) -> bool {
+        session == Some(self.session) && last.is_none_or(|at| self.began > at)
+    }
+
+    fn confirms_aside(&self, applied: Option<Instant>) -> bool {
+        applied.is_some_and(|at| self.began >= at) && self.began.elapsed() <= APPS_INTERVAL * 3 && self.result.is_ok()
+    }
+}
 
 struct Service {
     mic: Option<Mic>,
@@ -88,23 +136,33 @@ struct Service {
     reapply_at: Option<Instant>,
     export_tx: Sender<ExportDone>,
     export_rx: Receiver<ExportDone>,
+    library: Option<Receiver<LibraryRead>>,
+    library_again: bool,
+    trash: Option<Receiver<Result<()>>>,
+    /// One scan is enough for all windows. pw-dump can take longer than the mic's heartbeat.
+    device_scan: Option<Receiver<Result<AudioDevices>>>,
     /// Last `AudioSnapshot::analysis_generation` seen. A new value means a recording was levelled.
     analysis_generation: u64,
     /// The same for `AudioHandle::pad_sounds`.
     pad_sounds: u64,
     /// Program lists read by other threads.
-    apps_tx: Sender<(u64, Result<Programs>)>,
-    apps_rx: Receiver<(u64, Result<Programs>)>,
+    apps_tx: Sender<ProgramRead>,
+    apps_rx: Receiver<ProgramRead>,
     /// Set while a client has meters on, so the refresh thread reads the list.
     apps_wanted: Sender<Option<u64>>,
     apps_session: Option<u64>,
     apps_generation: u64,
+    last_scan: Option<Instant>,
     /// A client shows the spectrum.
     watching: bool,
     setup: tune::Setup,
     compare: compare::Compare,
     /// Since when the programs should hear nothing, or when they last did.
     aside_since: Instant,
+    privacy_generation: u64,
+    /// Only a scan started after the engine has applied this request can confirm privacy.
+    aside_applied: Option<Instant>,
+    aside_error: Option<String>,
     tuned_tx: Sender<tune::Tuned>,
     tuned_rx: Receiver<tune::Tuned>,
     calls: Option<(Sender<Do>, Receiver<News>)>,
@@ -140,7 +198,7 @@ fn studies() -> (Sender<StudyRequest>, Receiver<Studied>) {
 }
 
 // A new window must not inherit a slow read from the window that closed.
-fn watch_apps(wanted: Receiver<Option<u64>>, send: Sender<(u64, Result<Programs>)>, read: impl Fn() -> Result<Programs>) {
+fn watch_apps(wanted: Receiver<Option<u64>>, send: Sender<ProgramRead>, read: impl Fn() -> Result<Programs>) {
     let mut active = None;
     loop {
         active = match active {
@@ -154,7 +212,7 @@ fn watch_apps(wanted: Receiver<Option<u64>>, send: Sender<(u64, Result<Programs>
                 Err(RecvTimeoutError::Disconnected) => break,
             },
         };
-        if let Some(session) = active && let Ok(list) = read() && send.send((session, Ok(list))).is_err() {
+        if let Some(session) = active && send.send(ProgramRead::new(session, &read)).is_err() {
             break;
         }
     }
@@ -175,7 +233,6 @@ pub fn run() -> Result<()> {
     let pads = settings::load_pads()?;
     let studio = settings::load_studio()?;
     let (calls, words_settings) = (settings::load_calls()?, settings::load_words()?);
-    let devices = list_audio_devices();
 
     let (audio, audio_err) = match AudioHandle::start(mixer.clone(), pads.clone(), studio.clone()) {
         Ok(handle) => (Some(handle), None),
@@ -198,10 +255,10 @@ pub fn run() -> Result<()> {
         mic: None,
         audio,
         state: State {
+            library_version: ipc::LIBRARY_VERSION,
             settings,
             mixer,
             pads,
-            devices,
             studio,
             calls,
             words_settings,
@@ -218,6 +275,10 @@ pub fn run() -> Result<()> {
         reapply_at: None,
         export_tx,
         export_rx,
+        library: None,
+        library_again: false,
+        trash: None,
+        device_scan: None,
         analysis_generation: 0,
         pad_sounds: 0,
         apps_tx,
@@ -225,10 +286,14 @@ pub fn run() -> Result<()> {
         apps_wanted,
         apps_session: None,
         apps_generation: 0,
+        last_scan: None,
         watching: false,
         setup: tune::Setup::default(),
         compare: compare::Compare::default(),
         aside_since: Instant::now(),
+        privacy_generation: 0,
+        aside_applied: None,
+        aside_error: None,
         tuned_tx,
         tuned_rx,
         calls: calls_thread,
@@ -238,6 +303,7 @@ pub fn run() -> Result<()> {
         study: studies(),
     };
 
+    service.refresh_devices();
     let mut next_slow = Instant::now();
     loop {
         let now = Instant::now();
@@ -246,20 +312,28 @@ pub fn run() -> Result<()> {
             next_slow = now + SLOW;
         }
         service.drain_exports();
+        service.drain_trash();
+        service.drain_library();
+        service.drain_devices();
         service.drain_studies();
         service.drain_calls();
         service.sync_words();
         let metering = service.peers.iter().any(|p| p.meters);
         if metering != service.apps_session.is_some() {
+            if !metering {
+                service.end_aside("The XDM-100 window was closed.");
+            }
             service.apps_generation += 1;
             service.apps_session = metering.then_some(service.apps_generation);
+            service.last_scan = metering.then(Instant::now);
+            service.set_apps(Programs::default(), ListenerStatus::Checking, service.state.aside);
             let _ = service.apps_wanted.send(service.apps_session);
         }
         if metering {
             service.read_meters();
         } else {
+            // A request arriving without a window must not leave the mic in private mode.
             service.end_aside("The XDM-100 window was closed.");
-            service.set_apps(Programs::default());
             // The window that asked for it has closed.
             if service.state.own.is_some() {
                 service.try_sound(None);
@@ -288,6 +362,7 @@ pub fn run() -> Result<()> {
                 audio.watch(watching);
             }
         }
+        service.check_aside();
         service.drain_apps();
         let wait = next_slow
             .saturating_duration_since(Instant::now())
@@ -297,6 +372,30 @@ pub fn run() -> Result<()> {
 }
 
 impl Service {
+    fn refresh_devices(&mut self) {
+        if self.device_scan.is_none() {
+            let (send, receive) = channel();
+            self.device_scan = Some(receive);
+            thread::spawn(move || {
+                let _ = send.send(list_audio_devices());
+            });
+        }
+    }
+
+    fn drain_devices(&mut self) {
+        let Some(scan) = &self.device_scan else { return };
+        match scan.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => self.request_error = Some("Could not read the audio devices.".into()),
+            Ok(Err(e)) => self.request_error = Some(format!("Could not read the audio devices. {e:#}")),
+            Ok(Ok(devices)) => {
+                self.state.devices = devices;
+                self.broadcast(&Event::State(self.state.clone()), |_| true);
+            }
+        }
+        self.device_scan = None;
+    }
+
     fn sync_audio_state(&mut self) {
         let Some(audio) = &self.audio else { return };
         let snap = audio.snapshot();
@@ -351,12 +450,13 @@ impl Service {
             return;
         }
         self.audio_retry = Instant::now() + AUDIO_RETRY;
-        self.end_aside("PipeWire started again.");
+        self.recheck_aside();
         self.tune_gives_way("PipeWire started again, so the listening stopped. Your sound is as it was.");
         self.compare_with(None);
         // Its thread has ended, or there was none.
         self.audio = None;
-        match AudioHandle::start(self.state.mixer.clone(), self.state.pads.clone(), self.state.studio.clone()) {
+        let private = self.state.aside.map(|_| self.privacy_generation);
+        match AudioHandle::start_with_privacy(self.state.mixer.clone(), self.state.pads.clone(), self.state.studio.clone(), private) {
             Ok(audio) => {
                 audio.set_hardware(self.state.mic.as_ref().map(|m| m.firmware), self.state.settings.sound.clone());
                 audio.watch(self.watching);
@@ -374,44 +474,144 @@ impl Service {
     }
 
     fn error(&self) -> Option<String> {
-        let errors = [&self.request_error, &self.mic_error, &self.audio_error];
+        let errors = [&self.aside_error, &self.request_error, &self.mic_error, &self.audio_error];
         errors.into_iter().flatten().next().cloned()
     }
 
-    /// Sends the recordings list to every client. Recordings without loudness or peaks get
-    /// them computed in the background, and the list goes out again when they are saved.
+    /// Desktop storage may be slow. Keep one scan in flight and coalesce any refreshes.
     fn send_recordings(&mut self) {
-        let mut list = recording::list_recordings().unwrap_or_default();
-        list.retain(|r| Some(&r.dir) != self.call_recording.as_ref());
+        if self.library.is_some() {
+            self.library_again = true;
+            return;
+        }
+        let (tx, rx) = channel();
+        self.library = Some(rx);
+        thread::spawn(move || drop(tx.send(recording::library())));
+    }
+
+    fn drain_library(&mut self) {
+        let Some(rx) = &self.library else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Library scan stopped")),
+        };
+        self.library = None;
+        if std::mem::take(&mut self.library_again) {
+            self.send_recordings();
+            return;
+        }
+        let (mut list, unreadable) = match result {
+            Ok(list) => list,
+            Err(e) => {
+                self.broadcast(&Event::RecordingsError(format!("Could not read the Library. {e:#}")), |_| true);
+                return;
+            }
+        };
+        let active = self.audio.as_ref().and_then(|a| a.snapshot().recorder.dir);
+        list.retain(|r| Some(&r.dir) != self.call_recording.as_ref() && Some(&r.dir) != active.as_ref());
+        self.call(Do::LibraryChanged);
         // First, or a recording that is levelled as soon as it stops is not seen as a new one.
         self.sync_words();
         self.words.new_recordings(&list);
         xdm100_audio::recorder::backfill_analysis(&list, self.state.recorder.recording);
         self.broadcast(&Event::Recordings(list), |_| true);
+        if unreadable > 0 {
+            self.broadcast(&Event::RecordingsError(format!("Some recordings could not be read ({unreadable}).")), |_| true);
+        }
+    }
+
+    fn trash_recording(&mut self, dir: PathBuf) -> Result<()> {
+        ensure!(self.trash.is_none(), "Wait for the previous move to the Trash to finish.");
+        let active = self.audio.as_ref().and_then(|a| a.snapshot().recorder.dir);
+        ensure!(
+            self.call_recording.as_ref() != Some(&dir) && active.as_ref() != Some(&dir),
+            "Stop the recording before moving it to the Trash."
+        );
+        let target = recording::TrashTarget::prepare(&dir)?;
+        let (tx, rx) = channel();
+        self.state.moving_to_trash = Some(dir);
+        self.trash = Some(rx);
+        thread::spawn(move || drop(tx.send(target.move_to_trash())));
+        Ok(())
+    }
+
+    fn drain_trash(&mut self) {
+        let Some(rx) = &self.trash else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("The move to the Trash was interrupted. Refresh the Library.")),
+        };
+        self.trash = None;
+        let Some(dir) = self.state.moving_to_trash.take() else { return };
+        match result {
+            Ok(()) if matches!(dir.try_exists(), Ok(false)) => {
+                // Only stop work on this take. A different one may have started while gio ran.
+                if let Some(audio) = &self.audio {
+                    audio.stop_playback_in(dir.clone());
+                }
+                self.words.forget_recording(&dir);
+                self.call(Do::LibraryChanged);
+            }
+            Ok(()) => {}
+            Err(e) => self.request_error = Some(format!("{e:#}")),
+        }
+        self.state.error = self.error();
+        self.broadcast(&Event::State(self.state.clone()), |_| true);
+        self.send_recordings();
     }
 
     /// Store a new program list and tell the clients when it changed.
-    fn set_apps(&mut self, (apps, listeners): Programs) {
-        if apps != self.state.apps || listeners != self.state.listeners {
+    fn set_apps(&mut self, (apps, listeners): Programs, status: ListenerStatus, aside: Option<ipc::Aside>) {
+        let error = self.error();
+        if apps != self.state.apps || listeners != self.state.listeners || status != self.state.listener_status
+            || self.state.aside != aside || self.state.error != error
+        {
             self.state.apps = apps;
             self.state.listeners = listeners;
+            self.state.listener_status = status;
+            self.state.aside = aside;
+            self.state.error = error;
             self.broadcast(&Event::State(self.state.clone()), |_| true);
         }
     }
 
     fn drain_apps(&mut self) {
-        while let Ok((session, list)) = self.apps_rx.try_recv() {
-            if self.apps_session != Some(session) {
+        while let Ok(mut scan) = self.apps_rx.try_recv() {
+            if Some(scan.session) == self.apps_session && let Some(error) = scan.route_error.take() {
+                self.request_error = Some(error);
+            }
+            if !scan.current(self.apps_session, self.last_scan) {
                 continue;
             }
-            match list {
-                Ok(list) => {
-                    self.follow_aside(&list);
-                    self.set_apps(list);
+            self.last_scan = Some(scan.began);
+            let applied = scan.confirms_aside(self.aside_applied);
+            match scan.result {
+                Ok(list) if scan.began.elapsed() <= APPS_INTERVAL * 3 => {
+                    // Never publish a new privacy state with the previous list of listeners.
+                    let aside = if applied { self.follow_aside(&list) } else { self.state.aside };
+                    self.set_apps(list, ListenerStatus::Ready, aside);
                 }
-                Err(e) => self.request_error = Some(format!("{e:#}")),
+                Ok(_) => self.scan_failed(),
+                Err(e) => {
+                    self.scan_failed();
+                    eprintln!("read programs: {e:#}");
+                }
             }
         }
+        // A stalled pw-dump cannot keep an old "nobody is listening" answer alive.
+        if self.last_scan.is_some_and(|at| at.elapsed() > APPS_INTERVAL * 3) {
+            self.scan_failed();
+        }
+    }
+
+    fn scan_failed(&mut self) {
+        if self.state.listener_status == ListenerStatus::Unavailable {
+            return;
+        }
+        let aside = self.state.aside.map(|_| ipc::Aside::Starting);
+        self.set_apps(Programs::default(), ListenerStatus::Unavailable, aside);
     }
 
     fn drain_studies(&mut self) {
@@ -427,6 +627,7 @@ impl Service {
         while let Ok(done) = self.export_rx.try_recv() {
             self.broadcast(
                 &Event::ExportResult {
+                    id: done.id,
                     output: done.output,
                     error: done.error,
                 },
@@ -474,7 +675,8 @@ impl Service {
     }
 
     fn call_started(&mut self) {
-        self.end_aside("A call started.");
+        // A call can reconnect while the user is still practising. Changes to
+        // the call's preset or effects must never turn off the privacy gate.
         self.tune_gives_way("A call started, so the listening stopped. Your sound is as it was.");
         self.try_sound(None);
         let wanted = self.state.calls.clone();
@@ -504,7 +706,6 @@ impl Service {
     }
 
     fn call_ended(&mut self) {
-        self.end_aside("The call ended.");
         self.tune_gives_way("The call ended while it listened. Your sound is as it was. Start again.");
         self.try_sound(None);
         match calls::load_before() {
@@ -557,17 +758,12 @@ impl Service {
             self.apply(None);
         }
         self.heartbeat_next = !self.heartbeat_next;
-        let heartbeat = self.heartbeat_next && self.state.settings.button == ButtonMode::Mute;
+        let next = button_tick(self.state.settings.button, self.heartbeat_next, self.last_heartbeat.elapsed().ok());
+        if next == ButtonTick::Rearm {
+            return self.apply(None);
+        }
         let Some(mic) = &mut self.mic else { return };
-        if heartbeat {
-            // An error means the clock went back, which says nothing about the gap.
-            if self
-                .last_heartbeat
-                .elapsed()
-                .map_or(true, |gap| gap > HEARTBEAT_GAP)
-            {
-                return self.apply(None);
-            }
+        if next == ButtonTick::Heartbeat {
             match mic.ask(&Command::heartbeat()) {
                 Ok(_) => self.last_heartbeat = SystemTime::now(),
                 Err(e) => self.lost(e),
@@ -633,7 +829,7 @@ impl Service {
 
     fn lost(&mut self, error: anyhow::Error) {
         eprintln!("lost the mic: {error:#}");
-        self.end_aside("The mic was unplugged.");
+        self.recheck_aside();
         self.mic = None;
         self.call(Do::Mic(false));
         self.reapply_at = None;
@@ -840,44 +1036,22 @@ impl Service {
                     audio.play_recording(path);
                 }
             }
-            Request::DeleteRecording(dir) => {
-                let making = self.audio.as_ref().filter(|a| a.snapshot().recorder.dir.as_ref() == Some(&dir));
-                if let Some(audio) = making {
-                    // It ends first, or it would go on without its files. The list goes out when that is done.
-                    audio.record_discard();
-                } else {
-                    match recording::trash_recording(&dir) {
-                        Ok(()) => println!("Recording moved to the Trash: {}", dir.display()),
-                        Err(e) => self.request_error = Some(format!("{e:#}")),
-                    }
-                    self.send_recordings();
+            Request::TrashRecording(dir) | Request::DeleteRecording(dir) => {
+                if let Err(e) = self.trash_recording(dir) {
+                    self.request_error = Some(format!("{e:#}"));
                 }
             }
-            Request::ExportRecording {
-                source,
-                output,
-                preset,
-                format,
-                cuts,
-            } => {
-                let tx = self.export_tx.clone();
-                thread::spawn(move || {
-                    let res = match export_recording(&source, &output, preset, format, &cuts) {
-                        Ok(path) => ExportDone {
-                            output: Some(path),
-                            error: None,
-                        },
-                        Err(e) => ExportDone {
-                            output: None,
-                            error: Some(format!("{e:#}")),
-                        },
-                    };
-                    let _ = tx.send(res);
-                });
+            Request::SaveCopy { id, source, output, cuts } => {
+                self.save_copy(Some(id), source, output, cuts);
+                return;
+            }
+            Request::ExportRecording { source: file, output, preset, format, cuts } => {
+                self.save_copy(None, CopySource::Audio { file, preset, format }, output, cuts);
                 return;
             }
             Request::ListDevices => {
-                self.state.devices = list_audio_devices();
+                self.refresh_devices();
+                return;
             }
             Request::SeekRecording(seconds) => {
                 if let Some(audio) = &self.audio {
@@ -896,11 +1070,11 @@ impl Service {
                 self.send_recordings();
             }
             Request::RouteApp { id, to } => {
-                let routed = route_app(id, to).and_then(|()| read_apps());
-                match routed {
-                    Ok(list) => self.set_apps(list),
-                    Err(e) => self.request_error = Some(format!("{e:#}")),
-                }
+                let tx = self.apps_tx.clone();
+                let session = self.apps_generation;
+                thread::spawn(move || {
+                    let _ = tx.send(ProgramRead::after_route(session, route_app(id, to)));
+                });
             }
             Request::RouteListener { id, to } => self.route_listener(id, to),
             Request::MicCheck(on) => {
@@ -973,7 +1147,12 @@ impl Service {
             Request::CallNotes(on) => self.call(Do::Notes(on)),
             Request::KeepCallNotes => self.call(Do::KeepNotes),
             Request::CallMark => self.call(Do::Mark),
-            Request::ListCalls => return self.call(Do::List),
+            Request::ListCalls => {
+                if !self.calls.as_ref().is_some_and(|(tx, _)| tx.send(Do::List).is_ok()) {
+                    self.broadcast(&Event::CallHistoryError("Call detection is unavailable.".into()), |_| true);
+                }
+                return;
+            }
             Request::ClearCalls => self.call(Do::Clear),
             Request::ForgetCall(started) => self.call(Do::Forget(started)),
             Request::NameCall { started, name } => self.call(Do::Name(started, name)),
@@ -1006,6 +1185,22 @@ impl Service {
         self.broadcast(&Event::State(self.state.clone()), |_| true);
     }
 
+    fn save_copy(&self, id: Option<ipc::RequestId>, source: CopySource, output: PathBuf, cuts: Vec<[f64; 2]>) {
+        match source {
+            CopySource::Text { dir, format } => self.words.save_copy(id, dir, output, format, Some(cuts)),
+            CopySource::Audio { file, preset, format } => {
+                let tx = self.export_tx.clone();
+                thread::spawn(move || {
+                    let result = match export_recording(&file, &output, preset, format, &cuts) {
+                        Ok(path) => ExportDone { id, output: Some(path), error: None },
+                        Err(e) => ExportDone { id, output: None, error: Some(format!("{e:#}")) },
+                    };
+                    let _ = tx.send(result);
+                });
+            }
+        }
+    }
+
     fn route_listener(&mut self, id: u32, to: Option<Mix>) {
         if let Some(mix) = to
             && !(self.state.mixer.enabled && self.state.mixer.output(mix).enabled)
@@ -1018,7 +1213,7 @@ impl Service {
         let tx = self.apps_tx.clone();
         let session = self.apps_generation;
         thread::spawn(move || {
-            let _ = tx.send((session, route_listener(id, to).and_then(|()| read_apps())));
+            let _ = tx.send(ProgramRead::after_route(session, route_listener(id, to)));
         });
     }
 }
@@ -1089,7 +1284,7 @@ fn read_apps() -> Result<Programs> {
 }
 
 fn pw_dump() -> Result<String> {
-    let out = std::process::Command::new("pw-dump").output().context("run pw-dump")?;
+    let out = apps::pipewire_command("pw-dump").output().context("run pw-dump")?;
     ensure!(out.status.success(), "pw-dump exited with {}", out.status);
     Ok(String::from_utf8(out.stdout)?)
 }
@@ -1109,7 +1304,7 @@ fn route_listener(id: u32, to: Option<Mix>) -> Result<()> {
         ensure!(Instant::now() < deadline, "the microphone {wanted} did not appear");
         thread::sleep(Duration::from_millis(200));
     };
-    let status = std::process::Command::new("pw-metadata")
+    let status = apps::pipewire_command("pw-metadata")
         .args([&id.to_string(), "target.object", &node, "Spa:String"])
         .stdout(std::process::Stdio::null())
         .status()
@@ -1125,10 +1320,10 @@ fn route_listener(id: u32, to: Option<Mix>) -> Result<()> {
 fn route_app(id: u32, to: Option<Virtual>) -> Result<()> {
     let id = id.to_string();
     let status = match to {
-        Some(channel) => std::process::Command::new("pw-metadata")
+        Some(channel) => apps::pipewire_command("pw-metadata")
             .args([id.as_str(), "target.object", channel.pipewire_name(), "Spa:String"])
             .status(),
-        None => std::process::Command::new("pw-metadata")
+        None => apps::pipewire_command("pw-metadata")
             .args(["-d", id.as_str(), "target.object"])
             .status(),
     }
@@ -1142,15 +1337,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_missed_heartbeat_rearms_before_either_kind_of_tick() {
+        use ButtonTick::*;
+        for heartbeat in [false, true] {
+            for gap in [None, Some(Duration::from_secs(5))] {
+                assert_eq!(button_tick(ButtonMode::Mute, heartbeat, gap), Rearm);
+                assert_eq!(button_tick(ButtonMode::Monitor, heartbeat, gap), ReadMute);
+            }
+        }
+        assert_eq!(button_tick(ButtonMode::Mute, true, Some(SLOW)), Heartbeat);
+        assert_eq!(button_tick(ButtonMode::Mute, false, Some(SLOW)), ReadMute);
+    }
+
+    #[test]
+    fn only_a_fresh_scan_after_engine_confirmation_can_establish_privacy() {
+        let scan = ProgramRead::new(1, || Ok(Programs::default()));
+        assert!(!scan.confirms_aside(None));
+        assert!(!scan.confirms_aside(Some(scan.began + SLOW)));
+        assert!(scan.confirms_aside(Some(scan.began)));
+        let earlier = scan.began - APPS_INTERVAL * 4;
+        let stale = ProgramRead { began: earlier, ..scan };
+        assert!(!stale.confirms_aside(Some(earlier)));
+        let failed = ProgramRead::new(1, || bail!("offline"));
+        assert!(!failed.confirms_aside(Some(earlier)));
+        assert!(!stale.current(Some(1), Some(failed.began)));
+    }
+
+    #[test]
     fn opening_and_reopening_wake_the_program_reader() {
         let (wanted, changes) = channel();
         let (send, lists) = channel();
         let worker = thread::spawn(move || watch_apps(changes, send, || Ok(Programs::default())));
         for session in [1, 3] {
             wanted.send(Some(session)).unwrap();
-            assert_eq!(lists.recv_timeout(APPS_INTERVAL / 2).unwrap().0, session);
+            assert_eq!(lists.recv_timeout(APPS_INTERVAL / 2).unwrap().session, session);
             wanted.send(None).unwrap();
         }
+        drop(wanted);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn listener_errors_reach_the_window_and_old_answers_never_win() {
+        let (wanted, changes) = channel();
+        let (send, lists) = channel();
+        let worker = thread::spawn(move || watch_apps(changes, send, || bail!("no PipeWire")));
+        wanted.send(Some(3)).unwrap();
+        let scan = lists.recv_timeout(APPS_INTERVAL).unwrap();
+        assert!(scan.result.is_err());
+        assert!(scan.current(Some(3), None));
+        assert!(!scan.current(None, None));
+        assert!(!scan.current(Some(4), None));
+        assert!(!scan.current(Some(3), Some(scan.began + SLOW)));
         drop(wanted);
         worker.join().unwrap();
     }

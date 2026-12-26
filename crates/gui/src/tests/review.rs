@@ -193,6 +193,7 @@ fn the_private_button_changes_direction_in_place(cx: &mut TestAppContext) {
     let place = centre(cx, "private-on");
     click(cx, "private-on");
     assert_eq!(requests(&sent).last(), Some(&Request::Aside(true)));
+    state.listeners[0].plain = false;
     state.aside = Some(xdm100_core::ipc::Aside::On);
     tell(&app, cx, Event::State(state));
     assert_eq!(place, centre(cx, "private-on"));
@@ -261,7 +262,35 @@ fn a_known_call_counts_until_the_routes_arrive(cx: &mut TestAppContext) {
     tell(&app, cx, Event::Call(Some(Call { other_mic: Some("Laptop".into()), ..call })));
     state.listeners.clear();
     tell(&app, cx, Event::State(state));
-    assert!(!on_screen(cx, "call-hears"));
+    assert!(!on_screen(cx, "call-hears") && on_screen(cx, "dictate-other-mic"));
+}
+
+#[gpui::test]
+fn dictation_never_promises_silence_while_another_mic_is_live(cx: &mut TestAppContext) {
+    use xdm100_core::ipc::{Aside, ListenerStatus};
+    let (app, _, cx) = open(cx, OLD, Page::Dictation);
+    words_state(&app, cx, |w| w.model = Model::Ready);
+    let mut state = app.read_with(cx, |app, _| app.state.clone());
+    let mic = state.mic.clone();
+    state.aside = Some(Aside::On);
+    state.listeners.push(Listener { id: 1, name: "Meet".into(), hears: Hears::Xdm100, plain: false });
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(on_screen(cx, "dictate-private"));
+    state.listeners.push(Listener { id: 2, name: "Teams".into(), hears: Hears::Other("Webcam".into()), plain: false });
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(on_screen(cx, "dictate-other-mic") && !on_screen(cx, "dictate-private"));
+    assert!(on_screen(cx, "private-dictation"), "Resume is still available for the XDM-100");
+    state.mic.as_mut().unwrap().muted = true;
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(on_screen(cx, "dictate-other-mic") && !on_screen(cx, "dictate-private"));
+    state.mic = None;
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(on_screen(cx, "dictate-other-mic") && !on_screen(cx, "dictate-private"));
+    state.mic = mic;
+    state.listeners.clear();
+    state.listener_status = ListenerStatus::Unavailable;
+    tell(&app, cx, Event::State(state));
+    assert!(on_screen(cx, "dictate-checking") && !on_screen(cx, "dictate-private"));
 }
 
 #[gpui::test]

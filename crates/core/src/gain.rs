@@ -22,7 +22,7 @@ pub struct Source {
 }
 
 fn run(program: &str, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new(program)
+    let out = crate::apps::pipewire_command(program)
         .args(args)
         .output()
         .with_context(|| format!("run {program}"))?;

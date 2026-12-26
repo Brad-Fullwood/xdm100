@@ -3,12 +3,15 @@
 //! The two run on different clocks, a sound card's and the computer's, so one is slightly faster.
 //! Each second the ring looks at how full it ran and makes the blocks of the next second one frame
 //! longer or shorter, which keeps it from running empty or growing.
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 pub type Frame = [f32; 2];
 
 /// Frames kept at most, 85 ms.
-const MAX: usize = 4096;
+pub(crate) const MAX: usize = 4096;
 /// Frames to collect before reading starts, so that the first uneven deliveries do not make gaps.
 const PRIME: usize = 768;
 /// The emptiest moment of a second should be between these. The lower one is more than a mixing
@@ -18,8 +21,43 @@ const HIGH: usize = 900;
 /// Mixing blocks in a second.
 const WINDOW: u32 = 188;
 
+/// One clock for the smart filter and the mixer's ports. This is independent of the
+/// caller's request ID. Even a whole private interval between callbacks changes it.
 #[derive(Default)]
+pub(crate) struct Privacy(AtomicU64);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Epoch(u64);
+
+impl Privacy {
+    pub(crate) fn current(&self) -> Epoch {
+        Epoch(self.0.load(Ordering::Acquire))
+    }
+
+    /// Only the PipeWire control loop changes this.
+    pub(crate) fn set(&self, private: bool) {
+        self.0.store(self.current().for_state(private).0, Ordering::Release);
+    }
+}
+
+impl Epoch {
+    pub(crate) fn private(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    pub(crate) fn for_state(self, private: bool) -> Self {
+        Self(self.0.wrapping_add(u64::from(self.private() != private)))
+    }
+
+    /// Drain the first capture delivery across an edge. It can straddle Resume
+    /// even after flushing PipeWire's own pending buffers.
+    pub(crate) fn changed(&mut self, now: Self) -> bool {
+        std::mem::replace(self, now) != now
+    }
+}
+
 pub struct Ring {
+    pub(crate) epoch: Epoch,
     frames: VecDeque<Frame>,
     primed: bool,
     /// The fewest frames left after a read in this window.
@@ -29,12 +67,40 @@ pub struct Ring {
     trim: isize,
 }
 
+impl Default for Ring {
+    fn default() -> Self {
+        Self {
+            epoch: Epoch::default(),
+            frames: VecDeque::with_capacity(MAX),
+            primed: false,
+            low: None,
+            blocks: 0,
+            trim: 0,
+        }
+    }
+}
+
 impl Ring {
+    /// Keep the allocation, but no sound or clock estimates from the old route.
+    pub(crate) fn begin(&mut self, epoch: Epoch) {
+        if self.epoch.changed(epoch) {
+            self.frames.clear();
+            self.primed = false;
+            self.low = None;
+            self.blocks = 0;
+            self.trim = 0;
+        }
+    }
+
     /// Store frames as they are. When the ring is full the oldest go.
     pub fn push(&mut self, frames: impl IntoIterator<Item = Frame>) {
-        self.frames.extend(frames);
-        let extra = self.frames.len().saturating_sub(MAX);
-        self.frames.drain(..extra);
+        // VecDeque::extend can grow before dropping the excess, in the capture callback.
+        for frame in frames {
+            if self.frames.len() == MAX {
+                self.frames.pop_front();
+            }
+            self.frames.push_back(frame);
+        }
     }
 
     /// Fill `out` as it is, with silence for what is missing.
@@ -112,6 +178,52 @@ mod tests {
     use super::*;
 
     const BLOCK: usize = 256;
+
+    #[test]
+    fn privacy_retires_pending_capture_and_output_and_restarts_clock_tracking() {
+        let privacy = Privacy::default();
+        let mut previous = privacy.current();
+        let mut capture = Ring::default();
+        let mut output = Ring::default();
+        let mut local = Ring::default();
+        let capacity = capture.frames.capacity();
+        capture.push(std::iter::repeat_n([0.1; 2], MAX * 3));
+        assert_eq!((capture.frames.len(), capture.frames.capacity()), (MAX, capacity));
+        output.push_block(&[[0.1; 2]; 1111]);
+        local.push_block(&[[0.2; 2]; 1111]);
+        let mut result = [[1.0; 2]; 137];
+        privacy.set(true);
+        let private = privacy.current();
+        for ring in [&mut capture, &mut output] {
+            ring.begin(private);
+            ring.pull(&mut result);
+            assert_eq!(result, [[0.0; 2]; 137]);
+            ring.push([[0.75; 2]; 1021]);
+            ring.pull(&mut result);
+            assert_eq!(result, [[0.75; 2]; 137]);
+            assert!(ring.primed);
+            ring.trim = -1;
+            ring.blocks = 78;
+        }
+        privacy.set(false);
+        // This particular callback slept through the whole interval.
+        assert!(previous.changed(privacy.current()));
+        assert!(!previous.changed(privacy.current()));
+        for ring in [&mut capture, &mut output] {
+            ring.begin(privacy.current());
+            assert!(!ring.primed && ring.low.is_none());
+            assert_eq!((ring.trim, ring.blocks), (0, 0));
+            ring.pull(&mut result);
+            assert_eq!(result, [[0.0; 2]; 137]);
+            ring.push([[-0.4; 2]; 793]);
+            ring.begin(privacy.current());
+            ring.pull(&mut result);
+            assert_eq!(result, [[-0.4; 2]; 137]);
+        }
+        local.pull(&mut result);
+        assert_eq!(result, [[0.2; 2]; 137]);
+        assert_eq!(capture.frames.capacity(), capacity);
+    }
 
     /// Run for `seconds` with the sound card `ppm` faster than the mixer, delivering or taking
     /// `quantum` frames at a time. Returns what came out.

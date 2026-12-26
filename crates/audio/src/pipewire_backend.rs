@@ -2,7 +2,20 @@
 //! sinks and sources ONLY while the mixer is enabled, leaving the raw XDM-100 untouched.
 //! With the mixer off, the mic captures and the Monitor playback stream open only while something
 //! needs them, and close after `DEMAND_HOLD` of quiet.
-use crate::{check::MicCheck, compare::{Player, Playing, TakeRecorder}, dsp::SAMPLE_RATE, engine::MixEngine, keeping::Kept, filter::{FilterSound, Introductions, LINK_GROUP, Linked, PULSE_STARTED, StudioFilter}, pads::{PadEngine, Sounds}, recorder::AuditionPlayer, ring::Ring, study::Part, taste::Taster, tune::{Heard, Listener}};
+use crate::{
+    check::MicCheck,
+    compare::{Player, Playing, TakeRecorder},
+    dsp::SAMPLE_RATE,
+    engine::MixEngine,
+    filter::{FilterSound, INTRO_NODE, Introductions, LINK_GROUP, Linked, PULSE_STARTED, StudioFilter},
+    keeping::Kept,
+    pads::{PadEngine, Sounds},
+    recorder::AuditionPlayer,
+    ring::{Epoch, MAX, Privacy, Ring},
+    study::Part,
+    taste::Taster,
+    tune::{Heard, Listener},
+};
 use anyhow::{Context, Result, bail};
 use pipewire::{
     self as pw,
@@ -11,16 +24,15 @@ use pipewire::{
     spa::{
         param::audio::{AudioFormat, AudioInfoRaw},
         pod::Pod,
-        utils::Direction,
+        utils::{Direction, result::AsyncSeq},
     },
-    stream::{StreamFlags, StreamListener, StreamRc},
+    stream::{StreamFlags, StreamListener, StreamRc, StreamState},
 };
 use serde_json::Value;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
     path::PathBuf,
-    process::Command,
     rc::Rc,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
@@ -37,7 +49,7 @@ use xdm100_core::{
     study::Taste,
 };
 
-const BLOCK_FRAMES: usize = 256;
+pub(crate) const BLOCK_FRAMES: usize = 256;
 const XDM_PREFIX: &str = "alsa_input.usb-R__DE_R__DE_XDM-100_";
 const XDM_HEADPHONES_PREFIX: &str = "alsa_output.usb-R__DE_R__DE_XDM-100_";
 /// How long the on-demand streams stay open after nothing needs them.
@@ -49,6 +61,8 @@ const FILTER_HOLD: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, Default)]
 pub struct AudioSnapshot {
     pub running: bool,
+    /// Most recent enforced transition. Zero while pending or the private filter is unavailable.
+    pub privacy_generation: u64,
     pub meters: Meters,
     pub pad_status: BTreeMap<u8, PadStatus>,
     pub actions: ActiveActions,
@@ -83,7 +97,7 @@ enum EngineCmd {
     SetStudio(Studio),
     /// Somebody looks at the spectrum.
     Watch(bool),
-    Silence(bool),
+    Silence(bool, u64),
     PadPress(u8),
     PadRelease(u8),
     PadStopAll,
@@ -97,7 +111,9 @@ enum EngineCmd {
     RecordMarker(String),
     /// Stop, and keep nothing of it.
     RecordDiscard,
-    Audition(Option<AuditionPlayer>),
+    Audition(Option<Arc<PathBuf>>),
+    Opened(Arc<PathBuf>, Result<AuditionPlayer, String>),
+    StopPlaybackIn(PathBuf),
     SeekRecording(f64),
     PlaySpeed(f64),
     MicCheck(bool),
@@ -124,8 +140,21 @@ pub struct AudioHandle {
     thread: Option<JoinHandle<()>>,
 }
 
+struct Startup {
+    mixer: Mixer,
+    pads: Pads,
+    studio: Studio,
+    private_generation: Option<u64>,
+}
+
 impl AudioHandle {
     pub fn start(mixer: Mixer, pads: Pads, studio: Studio) -> Result<Self> {
+        Self::start_with_privacy(mixer, pads, studio, None)
+    }
+
+    /// A replacement engine must reapply the requested gate before it discovers
+    /// devices. A later Silence command can race the first capture callback.
+    pub fn start_with_privacy(mixer: Mixer, pads: Pads, studio: Studio, private_generation: Option<u64>) -> Result<Self> {
         let (tx, rx) = channel::channel::<EngineCmd>();
         let snapshot = Arc::new(Mutex::new(AudioSnapshot::default()));
         let snap_bg = snapshot.clone();
@@ -134,13 +163,15 @@ impl AudioHandle {
         let kept = Arc::<Kept>::default();
         let keeping = kept.clone();
 
+        let initial = Startup { mixer, pads, studio, private_generation };
         let thread = thread::Builder::new()
             .name("xdm100-pipewire".into())
             .spawn(move || {
                 crate::priority::first();
-                if let Err(e) = run_pipewire_loop(rx, snap_bg.clone(), mixer, pads, studio, for_engine, keeping) {
+                if let Err(e) = run_pipewire_loop(rx, snap_bg.clone(), initial, for_engine, keeping) {
                     let mut s = snap_bg.lock().unwrap();
                     s.running = false;
+                    s.privacy_generation = 0;
                     s.failed = Some(format!("audio engine: {e:#}"));
                 }
             })
@@ -232,8 +263,8 @@ impl AudioHandle {
     }
 
     /// Programs hear nothing of this app, while everything in it goes on.
-    pub fn silence(&self, on: bool) {
-        let _ = self.tx.send(EngineCmd::Silence(on));
+    pub fn silence(&self, on: bool, generation: u64) {
+        let _ = self.tx.send(EngineCmd::Silence(on, generation));
     }
 
     pub fn watch(&self, on: bool) {
@@ -297,16 +328,19 @@ impl AudioHandle {
     }
 
     pub fn play_recording(&self, path: Option<PathBuf>) {
-        let Some(path) = path else {
-            let _ = self.tx.send(EngineCmd::Audition(None));
-            return;
-        };
+        let request = path.map(Arc::new);
+        let _ = self.tx.send(EngineCmd::Audition(request.clone()));
+        let Some(request) = request else { return };
         // A long recording takes a while to read, and the audio thread must not wait for it.
-        let (tx, snapshot) = (self.tx.clone(), self.snapshot.clone());
-        thread::spawn(move || match AuditionPlayer::open(&path) {
-            Ok(player) => drop(tx.send(EngineCmd::Audition(Some(player)))),
-            Err(e) => snapshot.lock().unwrap().error = Some(format!("{e:#}")),
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = AuditionPlayer::open(&request).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(EngineCmd::Opened(request, result));
         });
+    }
+
+    pub fn stop_playback_in(&self, dir: PathBuf) {
+        let _ = self.tx.send(EngineCmd::StopPlaybackIn(dir));
     }
 
     pub fn seek_recording(&self, seconds: f64) {
@@ -331,11 +365,69 @@ impl Drop for AudioHandle {
 type SharedRing = Arc<Mutex<Ring>>;
 
 struct ActiveStream {
-    _stream: StreamRc,
+    stream: StreamRc,
     _listener: StreamListener<()>,
     ring: SharedRing,
     /// The device it is tied to. It has to be made again when that comes back.
     target: Option<String>,
+}
+
+impl ActiveStream {
+    /// PipeWire owns queues/converters as well as the ring we use between clocks.
+    fn flush(&self, epoch: Epoch) -> bool {
+        let Ok(mut ring) = self.ring.try_lock() else { return false };
+        ring.begin(epoch);
+        drop(ring);
+        !matches!(self.stream.state(), StreamState::Paused | StreamState::Streaming)
+            || self.stream.flush(false).is_ok()
+    }
+}
+
+/// A nonblocking server round trip after clearing the queues. Superseding the
+/// request or losing the filter invalidates even a reply already on its way.
+#[derive(Default)]
+struct PrivacyTransition {
+    generation: Option<u64>,
+    private: bool,
+    pending: Option<AsyncSeq>,
+    enforced: bool,
+}
+
+impl PrivacyTransition {
+    fn request(&mut self, private: bool, generation: u64) {
+        *self = Self { generation: Some(generation), private, ..Self::default() };
+    }
+
+    fn invalidate(&mut self) {
+        self.pending = None;
+        self.enforced = false;
+    }
+
+    fn done(&mut self, seq: AsyncSeq) {
+        if self.pending == Some(seq) {
+            self.pending = None;
+            self.enforced = true;
+        }
+    }
+
+    /// The close is immediate. During a pending Resume, capture and playback
+    /// still see the private epoch, even if the settings already say public.
+    fn apply_gate(&self, privacy: &Privacy) -> bool {
+        if self.private || self.enforced {
+            privacy.set(self.private);
+        }
+        privacy.current().private()
+    }
+
+    fn update(&mut self, available: bool, after_flush: impl FnOnce() -> Option<AsyncSeq>) -> u64 {
+        let Some(generation) = self.generation else { return 0 };
+        if !available {
+            self.invalidate();
+        } else if !self.enforced && self.pending.is_none() {
+            self.pending = after_flush();
+        }
+        if self.enforced { generation } else { 0 }
+    }
 }
 
 struct Device {
@@ -357,6 +449,8 @@ struct GraphState {
     /// What programs that use the mic hear.
     filter: Option<StudioFilter>,
     filter_sound: Arc<Mutex<FilterSound>>,
+    privacy: Arc<Privacy>,
+    transition: PrivacyTransition,
     kept: Arc<Kept>,
     filter_wanted: Demand,
     introductions: Introductions,
@@ -386,10 +480,51 @@ impl GraphState {
         mix != Mix::Recording && (demanded || (mixer.enabled && mixer.output(mix).enabled))
     }
 
-    fn linked(&mut self, link: Linked) {
-        let id = |wanted: &dyn Fn(&str) -> bool| self.nodes.iter().find(|(_, n)| wanted(&n.name)).map(|(id, _)| *id);
-        let (mic, studio) = (id(&|n| n.starts_with(XDM_PREFIX)), id(&|n| n == STUDIO_NODE));
-        self.introductions.linked(link, mic, studio);
+    fn linked(&mut self, id: u32, link: Linked) {
+        if let Some(filter) = &mut self.filter {
+            if link.to.0 == filter.capture_id() {
+                filter.capture_link = Some((id, link.from.0));
+            }
+            self.introductions.linked(link, Some(filter.source_id()));
+        }
+    }
+
+    fn silence(&mut self, on: bool, generation: u64) {
+        self.transition.request(on, generation);
+        self.engine.set_silent(self.transition.apply_gate(&self.privacy));
+        if on {
+            if self.active() {
+                self.engine.prepare_studio();
+            }
+        } else {
+            self.filter.take_if(|f| !self.nodes.values().any(|n| n.name == f.target));
+        }
+    }
+
+    fn privacy_generation(&mut self, core: &pw::core::CoreRc) -> u64 {
+        if self.transition.generation.is_none() {
+            return 0;
+        }
+        let epoch = self.privacy.current().for_state(self.transition.private);
+        let available = !epoch.private() || self.filter.as_ref().is_some_and(|filter| {
+            filter.connected()
+                && self.nodes.get(&filter.source_id()).is_some_and(|node| node.name == STUDIO_NODE)
+                && filter.capture_link.is_some_and(|(_, mic)| self.nodes.get(&mic).is_some_and(|n| n.name == filter.target))
+        });
+        let generation = self.transition.update(available, || {
+            let public = self.outputs.iter().filter_map(|(mix, stream)| mix.pipewire_name().map(|_| stream));
+            if self.inputs.values().chain(public).all(|stream| stream.flush(epoch))
+                && self.filter.as_ref().is_none_or(|filter| filter.flush(epoch))
+            {
+                core.sync(0).ok()
+            } else {
+                None
+            }
+        });
+        if self.transition.enforced && !self.transition.private && self.engine.silent {
+            self.engine.set_silent(self.transition.apply_gate(&self.privacy));
+        }
+        generation
     }
 
     /// Close the streams that were tied to a device that is gone.
@@ -397,12 +532,22 @@ impl GraphState {
         let stays = |s: &ActiveStream| s.target.as_deref() != Some(name);
         self.inputs.retain(|_, s| stays(s));
         self.outputs.retain(|_, s| stays(s));
-        self.filter.take_if(|f| f.target == name);
+        let lost_target = self.filter.as_ref().is_some_and(|f| f.target == name);
+        // During privacy leave the silent source in the graph, ready before
+        // WirePlumber reconnects clients to a returning device.
+        if lost_target && !self.engine.silent {
+            self.filter = None;
+        }
+        if self.engine.silent && (lost_target || name == STUDIO_NODE) {
+            self.transition.invalidate();
+        }
     }
 
     /// A stream is wanted on this device, and there is none yet.
     fn wants_device(&self, name: &str) -> bool {
-        if self.filter_wanted.open && self.filter.is_none() && name.starts_with(XDM_PREFIX) {
+        if self.filter_wanted.open && name.starts_with(XDM_PREFIX)
+            && self.filter.as_ref().is_none_or(|f| !self.nodes.values().any(|n| n.name == f.target))
+        {
             return true;
         }
         let mixer = &self.engine.mixer;
@@ -473,16 +618,32 @@ pub(crate) fn audio_format_pod(channels: u32) -> Vec<u8> {
     .into_inner()
 }
 
+/// Only the current chunk is valid. A reused buffer can still hold a previous
+/// delivery before its offset, or in an empty/corrupt chunk.
+pub(crate) fn capture_bytes(data: &mut pw::spa::buffer::Data) -> &[u8] {
+    let chunk = data.chunk();
+    if !chunk.flags().is_empty() {
+        return &[];
+    }
+    let (offset, size) = (chunk.offset() as usize, chunk.size() as usize);
+    let Some(bytes) = data.data().filter(|b| !b.is_empty()) else { return &[] };
+    let start = offset % bytes.len();
+    &bytes[start..start + size.min(bytes.len() - start)]
+}
+
 /// A mono mic needs a `mono` stream. PipeWire links it to the left side only of a stereo one.
 fn spawn_input_stream(
     core: &pw::core::CoreRc,
     name: &str,
     props: pw::properties::PropertiesBox,
     mono: bool,
+    privacy: Arc<Privacy>,
 ) -> Result<ActiveStream> {
     let target = props.get("target.object").map(str::to_owned);
     let ring = SharedRing::default();
     let writer = ring.clone();
+    let mut previous = privacy.current();
+    ring.lock().unwrap().begin(previous);
     let stream = StreamRc::new(core.clone(), name, props).context("create input stream")?;
     let listener = stream
         .add_local_listener_with_user_data(())
@@ -495,18 +656,19 @@ fn spawn_input_stream(
             }
         })
         .process(move |stream, _| {
-            let Some(mut buf) = stream.dequeue_buffer() else {
-                return;
-            };
-            let datas = buf.datas_mut();
-            if datas.is_empty() {
-                return;
-            }
-            let size = datas[0].chunk().size() as usize;
-            if let Some(slice) = datas[0].data() {
-                let bytes = &slice[..size.min(slice.len())];
+            let epoch = privacy.current();
+            let mut boundary = None;
+            while let Some(mut buf) = stream.dequeue_buffer() {
+                let Some(data) = buf.datas_mut().first_mut() else { continue };
+                let bytes = capture_bytes(data);
+                if bytes.is_empty() || *boundary.get_or_insert_with(|| previous.changed(epoch)) {
+                    continue;
+                }
+                let Ok(mut ring) = writer.try_lock() else { continue };
+                if epoch != ring.epoch || epoch != privacy.current() {
+                    continue;
+                }
                 let sample = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
-                let mut ring = writer.lock().unwrap();
                 if mono {
                     ring.push(bytes.as_chunks::<4>().0.iter().map(|b| [sample(b); 2]));
                 } else {
@@ -528,7 +690,7 @@ fn spawn_input_stream(
         )
         .context("connect input stream")?;
     Ok(ActiveStream {
-        _stream: stream,
+        stream,
         _listener: listener,
         ring,
         target,
@@ -539,11 +701,14 @@ fn spawn_output_stream(
     core: &pw::core::CoreRc,
     name: &str,
     props: pw::properties::PropertiesBox,
+    privacy: Option<Arc<Privacy>>,
 ) -> Result<ActiveStream> {
     let target = props.get("target.object").map(str::to_owned);
     let ring = SharedRing::default();
     let reader = ring.clone();
-    let mut frames = Vec::new();
+    let current = move || privacy.as_ref().map_or_else(Epoch::default, |privacy| privacy.current());
+    ring.lock().unwrap().begin(current());
+    let mut frames = vec![[0.0; 2]; MAX];
     let stream = StreamRc::new(core.clone(), name, props).context("create output stream")?;
     let listener = stream
         .add_local_listener_with_user_data(())
@@ -556,6 +721,7 @@ fn spawn_output_stream(
             }
         })
         .process(move |stream, _| {
+            let epoch = current();
             let Some(mut buf) = stream.dequeue_buffer() else {
                 return;
             };
@@ -565,20 +731,33 @@ fn spawn_output_stream(
                 return;
             }
             let stride = 8usize; // stereo f32
+            *datas[0].chunk_mut().size_mut() = 0;
+            let mut queue = reader.try_lock().ok();
             if let Some(slice) = datas[0].data() {
                 let room = slice.len() / stride;
                 let want = if requested == 0 { BLOCK_FRAMES } else { requested }.min(room);
-                frames.resize(want, [0.0f32; 2]);
-                reader.lock().unwrap().pull(&mut frames);
-                for (to, frame) in slice.as_chunks_mut::<8>().0.iter_mut().zip(&frames) {
-                    to[..4].copy_from_slice(&frame[0].to_le_bytes());
-                    to[4..].copy_from_slice(&frame[1].to_le_bytes());
+                let samples = &mut slice.as_chunks_mut::<8>().0[..want];
+                if let Some(ring) = &mut queue && ring.epoch == epoch && !epoch.private() {
+                    for part in samples.chunks_mut(MAX) {
+                        let frames = &mut frames[..part.len()];
+                        ring.pull(frames);
+                        for (to, frame) in part.iter_mut().zip(frames) {
+                            to[..4].copy_from_slice(&frame[0].to_le_bytes());
+                            to[4..].copy_from_slice(&frame[1].to_le_bytes());
+                        }
+                    }
+                } else {
+                    samples.fill([0; 8]);
+                }
+                if current() != epoch {
+                    samples.fill([0; 8]);
                 }
                 let chunk = datas[0].chunk_mut();
                 *chunk.offset_mut() = 0;
                 *chunk.stride_mut() = stride as i32;
                 *chunk.size_mut() = (want * stride) as u32;
             }
+            drop(buf);
         })
         .register()
         .context("register output stream listener")?;
@@ -594,7 +773,7 @@ fn spawn_output_stream(
         )
         .context("connect output stream")?;
     Ok(ActiveStream {
-        _stream: stream,
+        stream,
         _listener: listener,
         ring,
         target,
@@ -625,6 +804,9 @@ fn topology_key(mixer: &Mixer) -> String {
 
 /// Bring the streams in line with what is wanted now. Those that stay are not interrupted.
 fn update_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
+    if state.active() {
+        state.engine.prepare_studio();
+    }
     let key = topology_key(&state.engine.mixer);
     let (mut inputs, mut outputs) = (std::mem::take(&mut state.inputs), std::mem::take(&mut state.outputs));
     if key == state.active_key {
@@ -654,13 +836,21 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
         "256/48000"
     };
 
+    if xdm_in.is_some() {
+        state.filter.take_if(|f| !state.nodes.values().any(|n| n.name == f.target));
+    }
     if !state.filter_wanted.open {
         state.filter = None;
     } else if state.filter.is_none()
         && let Some((target, _)) = &xdm_in
     {
-        match StudioFilter::open(core, target, state.filter_sound.clone(), state.kept.clone()) {
-            Ok(filter) => state.filter = Some(filter),
+        match StudioFilter::open(core, target, state.filter_sound.clone(), state.kept.clone(), state.privacy.clone()) {
+            Ok(filter) => {
+                state.filter = Some(filter);
+                if state.transition.pending.is_some() {
+                    state.transition.invalidate();
+                }
+            }
             Err(e) => eprintln!("failed to start studio sound: {e:#}"),
         }
     }
@@ -683,7 +873,7 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
                     "node.latency" => latency,
                     "node.virtual" => "true",
                 };
-                match spawn_input_stream(core, v.pipewire_description(), props, false) {
+                match spawn_input_stream(core, v.pipewire_description(), props, false, state.privacy.clone()) {
                     Ok(s) => {
                         state.inputs.insert(ch.source.clone(), s);
                     }
@@ -707,7 +897,7 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
                         "node.dont-move" => "true",
                         "node.latency" => latency,
                     };
-                    match spawn_input_stream(core, "XDM-100 Input", props, mono) {
+                    match spawn_input_stream(core, "XDM-100 Input", props, mono, state.privacy.clone()) {
                         Ok(s) => {
                         state.inputs.insert(Source::Xdm100, s);
                     }
@@ -735,7 +925,7 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
                     "node.dont-move" => "true",
                     "node.latency" => latency,
                 };
-                match spawn_input_stream(core, &name, props, mono) {
+                match spawn_input_stream(core, &name, props, mono, state.privacy.clone()) {
                     Ok(s) => {
                         state.inputs.insert(ch.source.clone(), s);
                     }
@@ -762,7 +952,7 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
                 "node.latency" => latency,
                 "node.virtual" => "true",
             };
-            if let Ok(s) = spawn_output_stream(core, pw_desc, props) {
+            if let Ok(s) = spawn_output_stream(core, pw_desc, props, Some(state.privacy.clone())) {
                 state.outputs.insert(mix, s);
             }
         } else if mix.is_output() {
@@ -789,7 +979,7 @@ fn fill_streams(core: &pw::core::CoreRc, state: &mut GraphState) {
                 props.insert("target.object", dev.as_str());
                 props.insert("node.dont-reconnect", "true");
             }
-            if let Ok(s) = spawn_output_stream(core, &desc, props) {
+            if let Ok(s) = spawn_output_stream(core, &desc, props, None) {
                 state.outputs.insert(mix, s);
             }
         }
@@ -811,9 +1001,7 @@ fn device_found(core: &pw::core::CoreRc, state: &mut GraphState, id: u32, device
 fn run_pipewire_loop(
     rx: channel::Receiver<EngineCmd>,
     snapshot: Arc<Mutex<AudioSnapshot>>,
-    mixer: Mixer,
-    pads: Pads,
-    studio: Studio,
+    initial: Startup,
     sounds: Sounds,
     kept: Arc<Kept>,
 ) -> Result<()> {
@@ -823,6 +1011,7 @@ fn run_pipewire_loop(
         pw::context::ContextRc::new(&mainloop, None).context("create PipeWire Context")?;
     let core = context.connect_rc(None).context("connect to PipeWire daemon")?;
 
+    let Startup { mixer, pads, studio, private_generation } = initial;
     let mut engine = MixEngine::new(mixer.complete());
     engine.pads = PadEngine::with_sounds(sounds);
     engine.pads.set_pads(pads);
@@ -837,12 +1026,17 @@ fn run_pipewire_loop(
         speakers: Demand::default(),
         filter: None,
         filter_sound: Arc::default(),
+        privacy: Arc::default(),
+        transition: PrivacyTransition::default(),
         kept,
         filter_wanted: Demand::default(),
         introductions: Introductions::default(),
         taste_part: None,
     }));
 
+    if let Some(generation) = private_generation {
+        state.borrow_mut().silence(true, generation);
+    }
     // Follow devices that are unplugged and plugged in again.
     let registry = core.get_registry_rc().context("follow PipeWire devices")?;
     let bound = Rc::new(RefCell::new(HashMap::new()));
@@ -855,12 +1049,23 @@ fn run_pipewire_loop(
             let registry = registry.downgrade();
             move |global| {
                 let prop = |key| global.props.and_then(|p| p.get(key));
+                if global.type_ == pw::types::ObjectType::Port {
+                    if prop("port.direction") == Some("out")
+                        && let Some(node) = prop("node.id").and_then(|n| n.parse().ok())
+                    {
+                        let mut st = state.borrow_mut();
+                        if st.nodes.get(&node).is_some_and(|d| d.name == INTRO_NODE) {
+                            st.introductions.output(node, global.id);
+                        }
+                    }
+                    return;
+                }
                 if global.type_ == pw::types::ObjectType::Link {
                     let end = |node, port| Some((prop(node)?.parse().ok()?, prop(port)?.parse().ok()?));
                     if let Some(from) = end("link.output.node", "link.output.port")
                         && let Some(to) = end("link.input.node", "link.input.port")
                     {
-                        state.borrow_mut().linked(Linked { from, to });
+                        state.borrow_mut().linked(global.id, Linked { from, to });
                     }
                     return;
                 }
@@ -913,13 +1118,24 @@ fn run_pipewire_loop(
         .global_remove({
             let state = state.clone();
             let core = core.clone();
+            let snapshot = snapshot.clone();
             move |id| {
                 bound.borrow_mut().remove(&id);
                 let mut st = state.borrow_mut();
                 st.introductions.gone(id);
+                if let Some(filter) = &mut st.filter
+                    && filter.capture_link.take_if(|(link, _)| *link == id).is_some()
+                    && st.engine.silent
+                {
+                    st.transition.invalidate();
+                    snapshot.lock().unwrap().privacy_generation = 0;
+                }
                 let Some(device) = st.nodes.remove(&id) else { return };
                 let count = st.outputs.len();
                 st.device_gone(&device.name);
+                if st.engine.silent && !st.transition.enforced {
+                    snapshot.lock().unwrap().privacy_generation = 0;
+                }
                 if st.outputs.len() < count {
                     fill_streams(&core, &mut st);
                 }
@@ -951,6 +1167,8 @@ fn run_pipewire_loop(
             move |_, seq| {
                 if seq == listed {
                     update_streams(&core, &mut state.borrow_mut());
+                } else {
+                    state.borrow_mut().transition.done(seq);
                 }
             }
         })
@@ -974,8 +1192,16 @@ fn run_pipewire_loop(
                     st.engine.set_xdm_hardware(firmware, sound)
                 }
                 EngineCmd::SetPads(pads) => st.engine.pads.set_pads(pads),
-                EngineCmd::SetStudio(studio) => st.engine.studio = studio,
-                EngineCmd::Silence(on) => st.engine.silent = on,
+                EngineCmd::SetStudio(studio) => {
+                    st.engine.studio = studio;
+                    if st.active() {
+                        st.engine.prepare_studio();
+                    }
+                }
+                EngineCmd::Silence(on, generation) => {
+                    st.silence(on, generation);
+                    snapshot.lock().unwrap().privacy_generation = 0;
+                }
                 EngineCmd::Watch(on) => {
                     st.engine.chain.watched = on;
                     update_streams(&core, &mut st);
@@ -1075,7 +1301,10 @@ fn run_pipewire_loop(
                         check.solo(part);
                     }
                 }
-                EngineCmd::Audition(player) => st.engine.recorder.play(player),
+                EngineCmd::Audition(None) => st.engine.recorder.play(None),
+                EngineCmd::Audition(Some(request)) => st.engine.recorder.opening(request),
+                EngineCmd::Opened(request, result) => err = st.engine.recorder.opened(&request, result),
+                EngineCmd::StopPlaybackIn(dir) => st.engine.recorder.stop_playback_in(&dir),
                 EngineCmd::Shutdown => {
                     let auto_level = st.engine.mixer.auto_level;
                     let _ = st.engine.recorder.stop(auto_level);
@@ -1134,15 +1363,25 @@ fn run_pipewire_loop(
                 update_streams(&core, &mut st);
             }
             st.introductions.tick(&core, now);
+            // Also cover the idle mixer. A smart filter with no clients has no
+            // process callbacks, but still has to protect the first future client.
+            let generation = st.privacy_generation(&core);
+            if st.transition.generation.is_some() && let Ok(mut snap) = snapshot.try_lock() {
+                snap.privacy_generation = generation;
+            }
             if !st.active() {
                 let mut snap = snapshot.lock().unwrap();
                 snap.running = false;
                 return;
             }
+            let epoch = st.privacy.current();
             let mut inputs: HashMap<Source, Vec<[f32; 2]>> = HashMap::new();
             for (src, stream) in &st.inputs {
                 let mut buf = vec![[0.0f32; 2]; BLOCK_FRAMES];
-                stream.ring.lock().unwrap().pull_block(&mut buf);
+                if let Ok(mut ring) = stream.ring.try_lock() {
+                    ring.begin(epoch);
+                    ring.pull_block(&mut buf);
+                }
                 inputs.insert(src.clone(), buf);
             }
 
@@ -1154,8 +1393,13 @@ fn run_pipewire_loop(
                 }
             }
             for (mix, stream) in &st.outputs {
-                if let Some(bus) = out.mixes.get(mix) {
-                    stream.ring.lock().unwrap().push_block(bus);
+                if let Some(bus) = out.mixes.get(mix)
+                    && let Ok(mut ring) = stream.ring.try_lock()
+                {
+                    if mix.pipewire_name().is_some() {
+                        ring.begin(epoch);
+                    }
+                    ring.push_block(bus);
                 }
             }
 
@@ -1200,17 +1444,13 @@ fn run_pipewire_loop(
 }
 
 /// Enumerate real PipeWire audio input sources and output sinks (excluding UNIFY's own virtual nodes).
-pub fn list_audio_devices() -> AudioDevices {
+pub fn list_audio_devices() -> Result<AudioDevices> {
     let mut result = AudioDevices::default();
-    let Ok(out) = Command::new("pw-dump").arg("Node").output() else {
-        return result;
-    };
+    let out = xdm100_core::apps::pipewire_command("pw-dump").arg("Node").output().context("run pw-dump")?;
     if !out.status.success() {
-        return result;
+        bail!("pw-dump exited with {}", out.status);
     }
-    let Ok(dump) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
-        return result;
-    };
+    let dump: Vec<Value> = serde_json::from_slice(&out.stdout).context("read pw-dump device list")?;
     for node in dump {
         let props = &node["info"]["props"];
         let Some(name) = props["node.name"].as_str() else {
@@ -1239,12 +1479,58 @@ pub fn list_audio_devices() -> AudioDevices {
     }
     result.inputs.sort_by(|a, b| a.description.cmp(&b.description));
     result.outputs.sort_by(|a, b| a.description.cmp(&b.description));
-    result
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privacy_resume_waits_for_a_flush_even_when_an_earlier_reply_arrives() {
+        let mut transition = PrivacyTransition::default();
+        let privacy = Privacy::default();
+        let (close, resume) = (AsyncSeq::from_seq(15), AsyncSeq::from_seq(16));
+        transition.request(true, 1);
+        assert!(transition.apply_gate(&privacy));
+        assert_eq!(transition.update(true, || Some(close)), 0);
+        let private = privacy.current();
+        let expected = private.for_state(false);
+        transition.request(false, 2);
+        assert!(transition.apply_gate(&privacy));
+        assert_eq!(transition.update(true, || None), 0);
+        assert_eq!(transition.update(true, || Some(resume)), 0);
+        transition.done(close);
+        assert!(transition.apply_gate(&privacy));
+        assert_eq!(privacy.current(), private);
+        transition.done(resume);
+        assert_eq!(transition.update(true, || panic!("already flushed")), 2);
+        assert!(!transition.apply_gate(&privacy));
+        assert_eq!(privacy.current(), expected);
+    }
+
+    #[test]
+    fn privacy_requires_a_connected_filter_flushed_queues_and_the_current_server_reply() {
+        let mut transition = PrivacyTransition::default();
+        assert_eq!(AudioSnapshot::default().privacy_generation, 0);
+        let (first, second, reconnect) = (AsyncSeq::from_seq(4), AsyncSeq::from_seq(5), AsyncSeq::from_seq(6));
+        transition.request(true, 90);
+        assert_eq!(transition.update(false, || panic!("no filter")), 0);
+        assert_eq!(transition.update(true, || None), 0, "a queue was still busy");
+        assert_eq!(transition.update(true, || Some(first)), 0);
+        assert_eq!(transition.update(true, || panic!("already waiting")), 0);
+        transition.request(true, 91);
+        assert_eq!(transition.update(true, || Some(second)), 0);
+        transition.done(first);
+        assert_eq!(transition.update(true, || panic!("waiting for second")), 0);
+        transition.done(second);
+        assert_eq!(transition.update(true, || panic!("already enforced")), 91);
+        assert_eq!(transition.update(false, || panic!("disconnected")), 0);
+        transition.done(second);
+        assert_eq!(transition.update(true, || Some(reconnect)), 0);
+        transition.done(reconnect);
+        assert_eq!(transition.update(true, || panic!("already enforced")), 91);
+    }
 
     #[test]
     fn a_demand_opens_at_once_and_closes_after_the_hold() {

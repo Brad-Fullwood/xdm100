@@ -168,7 +168,8 @@ impl MicApp {
 
     /// Whoever is in a call hears the take, so with an app listening it asks first.
     fn ask_take(&mut self, cx: &mut Context<Self>) {
-        if self.hearing().is_empty() || self.muted() {
+        self.awaiting_private = None;
+        if self.safe_to_practise() {
             self.begin_take(cx);
         } else {
             self.confirm = Some(Confirm::TakeInCall);
@@ -330,7 +331,11 @@ fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicAp
     }
     // Over the words to read, which stay where they are.
     let asks = (app.confirm == Some(Confirm::TakeInCall)).then(|| {
-        let who = app.hearing().join(" and ");
+        let names = app.hearing().join(" and ");
+        let other = app.other_mic_in_use();
+        let who = if other { "Another microphone is in use".to_owned() }
+            else if names.is_empty() { "Other apps may hear you".to_owned() }
+            else { format!("{names} will hear you say this") };
         div()
             .flex()
             .flex_none()
@@ -348,10 +353,11 @@ fn stage(app: &MicApp, compare: &Comparison, small: bool, cx: &mut Context<MicAp
                 div()
                     .flex_1()
                     .min_w(px(200.))
-                    .child(title(format!("{who} will hear you say this"), if small { 18. } else { 22. }))
-                    .child(note("In private, only this app hears you.")),
+                    .child(title(who, if small { 18. } else { 22. }))
+                    .child(note(if other { "Mute it in the other app first. Private only covers the XDM-100." }
+                        else { "Private keeps the XDM-100 out of other apps." })),
             )
-            .child(aside_view::keep_out("take-private", "Start in private", Look::Lit(theme::amber()), app, cx))
+            .when(!other, |s| s.child(aside_view::keep_out("take-private", "Start in private", Look::Lit(theme::amber()), app, cx)))
             .child(button("take-yes", None, "Let them hear it", Look::Quiet, cx, |app, window, cx| {
                 window.focus(&app.ground, cx);
                 app.begin_take(cx)

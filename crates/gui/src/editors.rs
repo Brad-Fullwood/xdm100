@@ -1090,7 +1090,7 @@ pub fn voice(app: &MicApp) -> Div {
                 .absolute()
                 .top(px(12.))
                 .left(px(18.))
-                .child(title(if muted { "Muted: apps get silence" } else { "Your voice, as every app gets it" }, 21.))
+                .child(title(if muted { "XDM-100 muted" } else { "Your voice through the XDM-100" }, 21.))
                 .child(note("Loud is high. Low notes are at the back, sharp ones in front."))
                 .children(works.map(|(colour, _, name)| key(colour, format!("Where {name} works, at the right edge")))),
         )
@@ -1104,15 +1104,25 @@ fn out(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -> 
         [one] => (*one).to_owned(),
         [first @ .., last] => format!("{} and {last}", first.join(", ")),
     };
-    let (lit, words) = match apps.len() {
-        _ if app.state.mic.is_none() => (theme::amber(), "Plug the mic in, and this is what apps get.".into()),
-        0 if app.call_elsewhere() => (theme::amber(), "The call uses another microphone, so it does not hear this. Open Calls to move it.".into()),
-        0 if muted => (theme::red(), "You are muted.".into()),
-        0 => (theme::live(), "No app listens now. This is what one would hear.".into()),
-        1 if muted => (theme::red(), format!("You are muted, so {names} hears nothing.")),
-        _ if muted => (theme::red(), format!("You are muted, so {names} hear nothing.")),
-        1 => (theme::live(), format!("{names} hears this now.")),
-        _ => (theme::live(), format!("{names} hear this now.")),
+    let (lit, words) = if app.call_elsewhere() {
+        (theme::amber(), "The call uses another microphone. Open Calls to move it.".into())
+    } else if app.other_mic_in_use() {
+        (theme::amber(), "Another microphone is live. Apps can still hear it.".into())
+    } else if app.state.mic.is_none() {
+        (theme::amber(), "Plug in the XDM-100 to see its output.".into())
+    } else if let Some(warning) = app.listener_warning() {
+        (theme::amber(), format!("{warning}."))
+    } else if app.private() {
+        (theme::cream(), "Private. Apps hear no XDM-100 audio.".into())
+    } else if muted {
+        (theme::red(), "The XDM-100 is muted.".into())
+    } else {
+        let text = match apps.len() {
+            0 => "No app listens to this mic right now.".into(),
+            1 => format!("{names} hears this now."),
+            _ => format!("{names} hear this now."),
+        };
+        (theme::live(), text)
     };
     div()
         .flex()

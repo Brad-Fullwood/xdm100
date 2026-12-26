@@ -82,8 +82,12 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
             .justify_center()
             .py_8()
             .child(icon("audio-lines", 44., theme::dim()))
-            .child(title("Nothing recorded yet", 28.))
-            .child(note("Press the red button, say something, and press it again. It shows up here.")),
+            .map(|s| match (app.recordings_error.is_some(), app.recordings_loaded, app.connected) {
+                (_, _, false) => s.child(title("Waiting for the service", 26.)),
+                (true, _, _) => s.child(title("Library unavailable", 26.)).child(note("Refresh to check again.")),
+                (_, false, _) => s.child(title("Looking for recordings", 26.)),
+                _ => s.child(title("Nothing recorded yet", 28.)).child(note("Press the red button, say something, and press it again. It shows up here.")),
+            }),
     };
     // A long text scrolls in what is left of the window. Without one the panel ends where its words end.
     let main = if app.reading.is_bare() && !making && !landscape { main.flex_none() } else { filled(main) };
@@ -186,7 +190,11 @@ fn recorder(app: &MicApp, compact: bool, cx: &mut Context<MicApp>) -> Div {
             .min_w_0()
             .child(title(head, if compact { 21. } else { 26. }).when(on, |s| s.text_color(theme::red())))
             .child(note(words).text_size(px(13.5)).line_height(px(18.))),
-    );
+    ).when(app.connected, |s| s.child(
+        button("refresh-library", Some("refresh-cw"), "", Look::Quiet, cx, |app, _, cx| app.refresh_library(cx))
+            .aria_label("Refresh recordings")
+            .tooltip(tip("Refresh recordings, including any restored from the Trash")),
+    ));
     let meter = led_row(level[0], level[1]);
     let card = if compact {
         panel().gap_2().py_2().child(div().flex().items_center().gap_3().child(controls.flex_1().min_w_0()).children(type_of_take)).child(meter)
@@ -194,6 +202,8 @@ fn recorder(app: &MicApp, compact: bool, cx: &mut Context<MicApp>) -> Div {
         panel().child(controls).child(meter).children(type_of_take)
     };
     card
+        .when_some(app.recordings_error.as_ref(), |s, why| s.child(note(why.clone())))
+        .when(app.state.moving_to_trash.is_some(), |s| s.child(note("Moving a recording to the Trash…")))
         .when(app.muted(), |s| s.child(muted_warning("You are muted, so your voice is not recorded.", cx)))
         .when(!app.connected, |s| {
             s.child("The mic is not connected, so your voice is not recorded.")
@@ -386,7 +396,8 @@ pub fn head(app: &MicApp, entry: Option<&RecordingEntry>, between: Vec<Div>, win
     let Some(entry) = entry else {
         return row.child(title("Your voice", 26.)).children(between).child(view);
     };
-    let sure = app.confirm == Some(Confirm::DeleteRecording(entry.dir.clone()));
+    let can_move = app.can_trash(&entry.dir);
+    let sure = can_move && app.confirm == Some(Confirm::DeleteRecording(entry.dir.clone()));
     let (folder, doomed) = (entry.dir.clone(), entry.dir.clone());
     let name = if app.renaming.is_some() {
         div()
@@ -427,7 +438,9 @@ pub fn head(app: &MicApp, entry: Option<&RecordingEntry>, between: Vec<Div>, win
             .child("Move it to the Trash?")
             .child(button("delete-yes", None, "Move it", Look::Lit(theme::red()), cx, move |app, _, cx| {
                 app.confirm = None;
-                app.send(Request::DeleteRecording(doomed.clone()));
+                if app.can_trash(&doomed) {
+                    app.send(Request::TrashRecording(doomed.clone()));
+                }
                 cx.notify();
             }))
             .child(button("delete-no", None, "Keep it", Look::Quiet, cx, |app, _, cx| {
@@ -452,13 +465,14 @@ pub fn head(app: &MicApp, entry: Option<&RecordingEntry>, between: Vec<Div>, win
                 button("show-folder", Some("folder-open"), "", Look::Quiet, cx, move |_, _, cx| cx.reveal_path(&folder))
                     .tooltip(tip("Show the files")),
             )
-            .child(
+            .when(can_move, |s| s.child(
                 button("delete", Some("trash-2"), "", Look::Quiet, cx, move |app, _, cx| {
                     app.confirm = Some(Confirm::DeleteRecording(doomed.clone()));
                     cx.notify();
                 })
+                .aria_label("Move this recording to the Trash")
                 .tooltip(tip("Move this recording to the Trash")),
-            )
+            ))
     };
     let others = (crate::header::narrow(window) && app.page == Page::Recordings && app.recordings.len() > 1).then(|| {
         button("show-list", Some("search"), "Find another", Look::Quiet, cx, |app, _, cx| {
@@ -779,15 +793,19 @@ fn share(app: &MicApp, entry: &RecordingEntry, strip: bool, cx: &mut Context<Mic
         .child(div().flex().items_center().gap_2()
             .when(!details, |s| s.child(div().flex_1().min_w_0().text_size(px(14.)).child(format!("{target}, {}", file_kind(app.export_format)))))
             .when(strip, |s| s.justify_end())
-            .child(if app.exporting {
+            .child(if app.copies.audio.get(&entry.dir).is_some_and(|job| job.saving()) {
                 blocked("export", "Saving", "This takes a few seconds").into_any_element()
+            } else if !app.library_supported() {
+                blocked("export", "Save a copy", "Reconnect to the updated service before saving a copy").into_any_element()
+            } else if !app.copy_ready() {
+                blocked("export", "Save a copy", "Wait for the transcript and edits to load").into_any_element()
             } else {
                 button("export", Some("upload"), "Save a copy", Look::Lit(theme::compressor()), cx, |app, _, cx| app.export(cx))
                     .min_h(px(38.))
                     .when(strip, |s| s.px_5())
                     .into_any_element()
             }))
-        .children(app.export_result.as_ref().map(transcript_view::result_line))
+        .children(app.copies.audio.get(&entry.dir).and_then(|job| job.result()).map(transcript_view::result_line))
 }
 
 /// Every recording, by day, with a way to find one.
@@ -801,6 +819,18 @@ pub fn opening(transcript: &Transcript) -> Option<String> {
 const OPENINGS: usize = 60;
 
 impl MicApp {
+    fn can_trash(&self, dir: &PathBuf) -> bool {
+        self.library_supported() && self.recordings_loaded && self.state.moving_to_trash.is_none()
+            && self.state.recorder.dir.as_ref() != Some(dir) && self.selected_recording.as_ref() == Some(dir)
+    }
+
+    pub(crate) fn refresh_library(&mut self, cx: &mut Context<Self>) {
+        self.recordings_error = None;
+        self.confirm = None;
+        self.send(Request::ListRecordings);
+        cx.notify();
+    }
+
     /// Reads how the newest recordings begin, away from the window's own thread.
     pub(crate) fn read_openings(&mut self, cx: &mut Context<Self>) {
         let missing = self.recordings.iter().take(OPENINGS).map(|r| r.dir.clone()).filter(|dir| !self.openings.contains_key(dir));
@@ -820,6 +850,9 @@ impl MicApp {
             let read = read.await;
             let _ = this.update(cx, |app, cx| {
                 for (dir, words, open) in read {
+                    if !app.recordings.iter().any(|entry| entry.dir == dir) {
+                        continue;
+                    }
                     app.openings.insert(dir.clone(), words);
                     app.to_do.insert(dir, open);
                 }

@@ -582,13 +582,22 @@ fn tools(app: &MicApp, xdm: bool, small: bool, roomy: bool, cx: &mut Context<Mic
             .when(there && !small, |s| s.children(aside_view::either("private-on", false, app, cx)))
     } else if app.confirm == Some(Confirm::TuneInCall) && !busy {
         let who = app.hearing().join(" and ");
-        let words = if small { format!("{who} will hear this.") } else { format!("{who} will hear you during the set-up, unless you start in private.") };
+        let other = app.other_mic_in_use();
+        let words = if other {
+            "Another microphone is in use. Mute it in the other app first.".to_owned()
+        } else if who.is_empty() {
+            "Other apps may hear you during set-up.".to_owned()
+        } else if small {
+            format!("{who} will hear this.")
+        } else {
+            format!("{who} will hear you during the set-up, unless you start in private.")
+        };
         // The answers belong to the question, so they follow it at once. Without the room they go under it together.
         let answers = div()
             .flex()
             .flex_none()
             .gap_2()
-            .child(aside_view::keep_out("tune-private", if small { "In private" } else { "Start in private" }, Look::Lit(theme::amber()), app, cx))
+            .when(!other, |s| s.child(aside_view::keep_out("tune-private", if small { "In private" } else { "Start in private" }, Look::Lit(theme::amber()), app, cx)))
             .child(button("tune-yes", None, "Let them hear it", Look::Quiet, cx, |app, _, _| tune_view::begin(app)))
             .child(button("tune-no", None, "Not now", Look::Quiet, cx, |app, _, cx| {
                 app.confirm = None;

@@ -1,38 +1,10 @@
 //! What the real-time thread of the studio filter asks the memory allocator for.
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-};
+#[path = "support/allocations.rs"]
+mod allocations;
+
+use allocations::counted;
 use xdm100_audio::studio::StudioChain;
 use xdm100_core::studio::Studio;
-
-thread_local!(static COUNT: Cell<Option<usize>> = const { Cell::new(None) });
-
-struct Counting;
-
-fn count() {
-    let _ = COUNT.try_with(|c| c.set(c.get().map(|n| n + 1)));
-}
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        count();
-        unsafe { System.dealloc(at, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
-fn counted(work: impl FnOnce()) -> usize {
-    COUNT.with(|c| c.set(Some(0)));
-    work();
-    COUNT.with(|c| c.take()).unwrap()
-}
 
 fn everything() -> Studio {
     let mut studio = Studio::default().complete();

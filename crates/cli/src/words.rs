@@ -19,7 +19,7 @@ use std::{
     thread,
 };
 use xdm100_core::{
-    ipc::{Event, Request},
+    ipc::{Event, Request, RequestId},
     recording::{RecordingEntry, checked_recording_dir, recordings_dir},
     said::Query,
     transcript::{leave_out, spell},
@@ -56,8 +56,8 @@ impl Shared {
 /// Work with transcript files, done in the order it was asked for.
 enum FileJob {
     Get(PathBuf),
-    SetCuts(PathBuf, Vec<[f64; 2]>),
-    Save(PathBuf, PathBuf, TextFormat),
+    SetCuts(PathBuf, Vec<[f64; 2]>, Option<RequestId>),
+    Save(Option<RequestId>, PathBuf, PathBuf, TextFormat, Option<Vec<[f64; 2]>>),
     Find(Query),
 }
 
@@ -156,6 +156,11 @@ impl Words {
         self.newest = newest.map(|entry| entry.id.clone());
     }
 
+    pub fn forget_recording(&mut self, dir: &Path) {
+        self.handle(Request::StopTranscript(dir.to_owned()));
+        self.shared.state().failed.take_if(|(failed, _)| failed == dir);
+    }
+
     pub fn handle(&mut self, request: Request) {
         match request {
             Request::DownloadModel => self.download(),
@@ -189,13 +194,17 @@ impl Words {
                 state.working.take_if(|(working, _)| *working == dir);
             }
             Request::GetTranscript(dir) => self.file(FileJob::Get(dir)),
-            Request::SetCuts { dir, cuts } => self.file(FileJob::SetCuts(dir, cuts)),
-            Request::SaveTranscript { dir, output, format } => {
-                self.file(FileJob::Save(dir, output, format));
+            Request::SetCuts { dir, cuts, edit } => self.file(FileJob::SetCuts(dir, cuts, edit)),
+            Request::SaveTranscript { dir, output, format, cuts } => {
+                self.save_copy(None, dir, output, format, cuts);
             }
             Request::FindSaid(query) => self.file(FileJob::Find(query)),
             _ => {}
         }
+    }
+
+    pub fn save_copy(&self, id: Option<RequestId>, dir: PathBuf, output: PathBuf, format: TextFormat, cuts: Option<Vec<[f64; 2]>>) {
+        self.file(FileJob::Save(id, dir, output, format, cuts));
     }
 
     fn file(&self, job: FileJob) {
@@ -273,25 +282,28 @@ impl Words {
 fn file_job(shared: &Shared, kept: &mut said::Kept, job: FileJob) {
     match job {
         FileJob::Get(dir) => {
-            let transcript = load(shared, &dir).unwrap_or_else(|e| {
-                eprintln!("transcript of {}: {e:#}", dir.display());
-                None
-            });
-            let _ = shared.events.send(Event::Transcript { dir, transcript });
+            let event = match load(shared, &dir) {
+                Ok(transcript) => Event::Transcript { dir, transcript },
+                Err(e) => Event::TranscriptError { dir, error: format!("{e:#}") },
+            };
+            let _ = shared.events.send(event);
         }
-        FileJob::SetCuts(dir, cuts) => {
+        FileJob::SetCuts(dir, cuts, edit) => {
             let _held = shared.files.lock();
-            if let Err(e) = set_cuts(&dir, &cuts) {
-                eprintln!("cuts of {}: {e:#}", dir.display());
+            let error = set_cuts(&dir, &cuts).err().map(|e| format!("{e:#}"));
+            if let Some(edit) = edit {
+                let _ = shared.events.send(Event::CutsSaved { dir, edit, error });
+            } else if let Some(error) = error {
+                eprintln!("could not save transcript edits: {error}");
             }
         }
-        FileJob::Save(dir, output, format) => {
-            let result = save_text(shared, &dir, &output, format);
+        FileJob::Save(id, dir, output, format, cuts) => {
+            let result = save_text(shared, &dir, &output, format, cuts.as_deref());
             let (output, error) = match result {
                 Ok(()) => (Some(output), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             };
-            let _ = shared.events.send(Event::ExportResult { output, error });
+            let _ = shared.events.send(Event::ExportResult { id, output, error });
         }
         FileJob::Find(query) => {
             let found = kept.find(query, &shared.settings().vocabulary, |dir| load(shared, dir));
@@ -336,10 +348,14 @@ fn set_cuts(dir: &Path, cuts: &[[f64; 2]]) -> Result<()> {
     write(dir, &transcript)
 }
 
-fn save_text(shared: &Shared, dir: &Path, output: &Path, format: TextFormat) -> Result<()> {
-    let transcript = load(shared, dir)?.context("this recording has no transcript")?;
+fn save_text(shared: &Shared, dir: &Path, output: &Path, format: TextFormat, cuts: Option<&[[f64; 2]]>) -> Result<()> {
+    let mut transcript = load(shared, dir)?.context("this recording has no transcript")?;
+    // An edit may still be unsaved or another window may have saved different cuts.
+    // An explicit empty list means the user has restored all words.
+    if let Some(cuts) = cuts {
+        transcript.cuts = leave_out(&[], cuts);
+    }
     let entry: RecordingEntry =
         serde_json::from_slice(&fs::read(checked_recording_dir(dir)?.join("recording.json"))?)?;
-    fs::write(output, transcript.to_text(&entry.name, format))
-        .with_context(|| format!("write {}", output.display()))
+    xdm100_audio::export::export_text(&transcript_file(dir)?, output, &transcript.to_text(&entry.name, format))
 }

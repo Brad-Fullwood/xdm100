@@ -34,6 +34,7 @@ mod buttons;
 mod dictate_settings;
 mod find;
 mod followup;
+mod library;
 mod marks;
 mod other_mic;
 mod pads;
@@ -71,6 +72,8 @@ fn open(
     app.update(cx, |app, cx| {
         app.receive(Update::Connected(true), cx);
         let state = State {
+            library_version: xdm100_core::ipc::LIBRARY_VERSION,
+            listener_status: xdm100_core::ipc::ListenerStatus::Ready,
             mic: Some(MicState {
                 firmware,
                 muted: false,
@@ -525,7 +528,7 @@ fn recordings_play_seek_rename_and_delete(cx: &mut TestAppContext) {
     click(cx, "delete");
     assert!(requests(&sent).is_empty());
     click(cx, "delete-yes");
-    assert_eq!(requests(&sent), vec![Request::DeleteRecording(dir)]);
+    assert_eq!(requests(&sent), vec![Request::TrashRecording(dir)]);
 }
 
 #[gpui::test]
@@ -536,11 +539,14 @@ fn a_copy_is_made_from_the_sound_file(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(requests(&sent), [Request::GetTranscript("/recordings/one".into())]);
+    tell(&app, cx, Event::Transcript { dir: "/recordings/one".into(), transcript: None });
+    // With no words to display, the Library opens the voice study before the user clicks Save.
+    assert!(matches!(&requests(&sent)[..], [Request::Study(study)] if study.dir == std::path::Path::new("/recordings/one")));
     click(cx, "export");
     cx.simulate_new_path_selection(|_| Some("/music/one.mp3".into()));
     cx.run_until_parked();
     let sent = requests(&sent);
-    let [Request::ExportRecording { source, output, .. }] = sent.as_slice() else {
+    let [Request::SaveCopy { source: xdm100_core::ipc::CopySource::Audio { file: source, .. }, output, .. }] = sent.as_slice() else {
         panic!("expected an export, got {sent:?}");
     };
     assert_eq!(source, &std::path::PathBuf::from("/recordings/one/mix.wav"));
@@ -736,6 +742,51 @@ fn a_take_during_a_call_asks_first(cx: &mut TestAppContext) {
     click(cx, "take");
     click(cx, "take-yes");
     assert!(requests(&sent).contains(&Request::Take(true)));
+}
+
+#[gpui::test]
+fn unknown_listeners_or_another_mic_block_automatic_practice(cx: &mut TestAppContext) {
+    use xdm100_core::ipc::{Aside, ListenerStatus};
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    let mut state = app.read_with(cx, |app, _| app.state.clone());
+    state.listener_status = ListenerStatus::Checking;
+    tell(&app, cx, Event::State(state.clone()));
+    click(cx, "compare-sounds");
+    click(cx, "take");
+    assert!(on_screen(cx, "take-private"));
+    assert!(!requests(&sent).contains(&Request::Take(true)));
+    click(cx, "take-private");
+    assert!(requests(&sent).contains(&Request::Aside(true)));
+    state.aside = Some(Aside::Starting);
+    state.listener_status = ListenerStatus::Unavailable;
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(!on_screen(cx, "private"));
+    click(cx, "take-private");
+    assert!(requests(&sent).contains(&Request::Aside(false)));
+    state.listener_status = ListenerStatus::Ready;
+    state.aside = Some(Aside::On);
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(!requests(&sent).contains(&Request::Take(true)), "late private reply after cancellation");
+    state.listeners.push(Listener { id: 2, name: "Teams".into(), hears: Hears::Other("Webcam".into()), plain: false });
+    tell(&app, cx, Event::State(state));
+    click(cx, "take");
+    assert!(!on_screen(cx, "take-private") && on_screen(cx, "take-no"));
+    assert!(!requests(&sent).contains(&Request::Take(true)));
+}
+
+#[gpui::test]
+fn the_user_must_request_a_private_take_in_this_window(cx: &mut TestAppContext) {
+    use xdm100_core::ipc::{Aside, ListenerStatus};
+    let (app, sent, cx) = open(cx, OLD, Page::Mic);
+    let mut state = app.read_with(cx, |app, _| app.state.clone());
+    state.listener_status = ListenerStatus::Unavailable;
+    tell(&app, cx, Event::State(state.clone()));
+    click(cx, "compare-sounds");
+    click(cx, "take");
+    state.aside = Some(Aside::On);
+    state.listener_status = ListenerStatus::Ready;
+    tell(&app, cx, Event::State(state));
+    assert!(!requests(&sent).contains(&Request::Take(true)), "another window went private");
 }
 
 #[gpui::test]
@@ -1339,6 +1390,24 @@ fn calls_says_nothing_before_the_service_answers(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn calls_can_retry_and_wait_for_either_answer_first(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    app.update(cx, |app, cx| {
+        app.receive(Update::Connected(false), cx);
+        app.receive(Update::Connected(true), cx);
+    });
+    tell(&app, cx, Event::CallHistoryError("Could not read history".into()));
+    assert!(on_screen(cx, "retry-calls") && !on_screen(cx, "call-music"));
+    requests(&sent);
+    click(cx, "retry-calls");
+    assert_eq!(requests(&sent), [Request::ListCalls]);
+    tell(&app, cx, Event::PastCalls(vec![]));
+    assert!(on_screen(cx, "calls-waiting") && !on_screen(cx, "call-music"));
+    tell(&app, cx, Event::Call(None));
+    assert!(on_screen(cx, "call-music"));
+}
+
+#[gpui::test]
 fn calls_drops_stale_live_controls_on_disconnect(cx: &mut TestAppContext) {
     let (app, _, cx) = open(cx, OLD, Page::Calls);
     tell(&app, cx, Event::Call(Some(Call { app: "Teams".into(), notes: true, ..Call::default() })));
@@ -1409,9 +1478,12 @@ fn past_calls_open_and_are_forgotten_after_a_yes(cx: &mut TestAppContext) {
         recording: recording.map(Into::into),
         ..PastCall::default()
     };
-    let folder = std::env::temp_dir();
+    let folder = PathBuf::from("/recordings/call");
     let kept = past(5, folder.to_str());
     tell(&app, cx, Event::PastCalls(vec![kept.clone(), past(4, Some("/not/there"))]));
+    assert!(!on_screen(cx, "call-recording"), "no unverified link while the Library loads");
+    tell(&app, cx, Event::Recordings(vec![recording("newer", 9), recording("call", 5)]));
+    requests(&sent);
     // The call that just ended is open.
     assert!(on_screen(cx, "call-recording"));
     click(cx, "call-1");
@@ -1432,8 +1504,6 @@ fn past_calls_open_and_are_forgotten_after_a_yes(cx: &mut TestAppContext) {
     assert_eq!(requests(&sent), [Request::ClearCalls]);
     click(cx, "call-recording");
     // Its recording opens, not the newest one.
-    let entry = RecordingEntry { dir: folder, ..recording("call", 5) };
-    tell(&app, cx, Event::Recordings(vec![recording("newer", 9), entry]));
     app.read_with(cx, |app, _| {
         assert_eq!(app.page, Page::Recordings);
         assert_eq!(app.recording().unwrap().name, "call");

@@ -243,7 +243,7 @@ fn a_transcript_is_copied_and_saved(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let made = requests(&sent);
     assert!(
-        matches!(&made[..], [Request::SaveTranscript { output, format: TextFormat::Srt, .. }] if output.ends_with("one.srt")),
+        matches!(&made[..], [Request::SaveCopy { output, source: xdm100_core::ipc::CopySource::Text { format: TextFormat::Srt, .. }, .. }] if output.ends_with("one.srt")),
         "{made:?}"
     );
     click(cx, "cut-pauses");

@@ -78,6 +78,10 @@ impl MicApp {
         }
         let within = self.recordings.iter().filter(|entry| of_kind(self, entry)).map(|entry| entry.dir.clone()).collect();
         let query = Query { words: self.library_search.trim().to_owned(), within };
+        if self.finding.found.as_ref().is_some_and(|found| found.query.within != query.within) {
+            self.finding.found = None;
+        }
+        self.finding.opened.take_if(|(dir, _)| !query.within.contains(dir));
         self.finding.asked = Some(query.clone());
         self.send(Request::FindSaid(query));
     }

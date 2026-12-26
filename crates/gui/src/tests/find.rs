@@ -244,6 +244,25 @@ fn it_opens_whatever_had_the_keyboard(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn quick_find_drops_removed_results_even_when_the_last_recording_goes(cx: &mut TestAppContext) {
+    let (app, sent, cx) = start(cx, Page::Mixer);
+    cx.simulate_keystrokes("ctrl-k");
+    cx.simulate_input("point");
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    let query = requests(&sent).into_iter().find_map(|r| match r { Request::FindSaid(q) => Some(q), _ => None }).unwrap();
+    let result = Event::FoundSaid(find(query, |dir| dir.ends_with("one").then(|| sentences(&transcript()).into())));
+    tell(&app, cx, result.clone());
+    assert!(on_screen(cx, "find-0"));
+    cx.simulate_keystrokes("down");
+    tell(&app, cx, Event::Recordings(vec![]));
+    tell(&app, cx, result);
+    assert!(!on_screen(cx, "find-0"));
+    cx.simulate_keystrokes("enter");
+    assert!(!requests(&sent).iter().any(|r| matches!(r, Request::PlayRecording(_))));
+}
+
+#[gpui::test]
 fn words_that_were_said_open_the_recording_there(cx: &mut TestAppContext) {
     let (app, sent, cx) = start(cx, Page::Mixer);
     cx.simulate_keystrokes("ctrl-k");

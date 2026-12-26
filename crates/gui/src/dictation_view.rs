@@ -452,7 +452,7 @@ fn dictate(app: &MicApp, width: Width, low: bool, cx: &mut Context<MicApp>) -> D
         .child(line.flex_none().flex_grow_1())
         .map(|s| {
             if app.muted() {
-                s.child(muted_warning("You are muted, so nothing you say is heard.", cx))
+                s.child(muted_warning("Unmute the XDM-100 to dictate.", cx))
             } else if !app.connected || app.state.mic.is_none() {
                 s.child(warning("no-mic", "The mic is not connected.".into()))
             } else { s }
@@ -463,13 +463,20 @@ fn dictate(app: &MicApp, width: Width, low: bool, cx: &mut Context<MicApp>) -> D
 /// Who hears what is dictated, right under the button that starts and stops it, and the way to keep it from them.
 /// PipeWire tells who listens, but it cannot press an app's own mute button.
 fn audience(app: &MicApp, on: bool, cx: &mut Context<MicApp>) -> Option<Div> {
-    if app.muted() || !app.connected || app.state.mic.is_none() {
+    // Privacy and the hardware button apply to this microphone only. A call
+    // on a webcam can still pick up the speaker, even with the XDM-100 unplugged.
+    let other = app.other_mic_in_use();
+    if !app.connected || (!other && (app.muted() || app.state.mic.is_none())) {
         return None;
     }
     let apps = app.hearing();
     let names = apps.join(" and ");
-    let (id, glyph, colour, words) = if app.private() {
-        ("dictate-private", "unlink", theme::cream(), "Private, other apps hear silence".to_owned())
+    let (id, glyph, colour, words) = if other {
+        ("dictate-other-mic", "triangle-alert", theme::amber(), "Another mic is live. Apps may hear what you dictate.".to_owned())
+    } else if app.private() {
+        ("dictate-private", "unlink", theme::cream(), "Private. Apps hear no XDM-100 audio.".to_owned())
+    } else if let Some(warning) = app.listener_warning() {
+        ("dictate-checking", "triangle-alert", theme::amber(), format!("{warning}. Apps may hear what you dictate."))
     } else if apps.is_empty() {
         return None;
     } else if on {
@@ -481,7 +488,7 @@ fn audience(app: &MicApp, on: bool, cx: &mut Context<MicApp>) -> Option<Div> {
         .bg(theme::mix(theme::well(), colour, 0.12)).border_1().border_color(colour.opacity(0.6))
         .child(icon(glyph, 20., colour).flex_none())
         .child(div().debug_selector(move || id.into()).min_w_0().font_weight(FontWeight::SEMIBOLD).text_color(colour).child(words))
-        .children(crate::aside_view::either("private-dictation", false, app, cx)))
+        .when(app.state.mic.is_some(), |s| s.children(crate::aside_view::either("private-dictation", false, app, cx))))
 }
 
 /// The voice of the last seconds, in the colour of the page while it is written down.

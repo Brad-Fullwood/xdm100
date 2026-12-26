@@ -7,6 +7,7 @@ mod calls_view;
 mod chart;
 mod compare_view;
 mod controls;
+mod copies;
 mod dictation_view;
 mod editors;
 mod effect_view;
