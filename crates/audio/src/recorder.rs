@@ -39,23 +39,52 @@ pub fn load(dir: &Path) -> Result<RecordingEntry> {
 enum RecMsg {
     Mix(Vec<[f32; 2]>),
     Track(String, Vec<[f32; 2]>),
-    Gap(usize),
+    Padding(usize),
+    Gap(usize, Sender<hound::Result<()>>),
     Stop,
 }
 
 struct ActiveSession {
     entry: RecordingEntry,
     /// Both normal recordings and call notes own their directory until finalisation.
-    _directory: File,
+    _directory: Arc<File>,
     tx: SyncSender<RecMsg>,
     /// Ends with the first thing that could not be written, such as a full disk.
     worker: JoinHandle<Option<String>>,
     frames_written: u64,
+    /// Only mix frames accepted from this capture can start a new transcription.
+    captured: bool,
+    /// Position of the first queue overrun, in mix frames.
+    dropped_at: Option<u64>,
     /// How many frames fit in the fullest of its files.
     room: u64,
 }
 
 type Wav = WavWriter<BufWriter<File>>;
+
+/// Hound appends at the declared data end, even if a crash left more PCM or a short file.
+/// Check both lengths without opening a writer, whose destructor would update the header.
+fn resume_frames(path: &Path) -> Result<u32> {
+    use std::{io::Seek, os::unix::fs::MetadataExt};
+
+    let meta = path.symlink_metadata()?;
+    anyhow::ensure!(meta.is_file() && meta.nlink() == 1, "Cannot resume a linked recording");
+    let mut file = File::open(path)?;
+    let riff = hound::read_wave_header(&mut file)?;
+    file.rewind()?;
+    let wav = hound::WavReader::new(file)?;
+    let spec = wav.spec();
+    anyhow::ensure!(
+        spec.sample_rate == SAMPLE_RATE as u32 && spec.sample_format == SampleFormat::Int
+            && matches!(spec.channels, 1 | 2) && matches!(spec.bits_per_sample, 16 | 24),
+        "Unsupported recording format"
+    );
+    let frames = wav.duration();
+    let bytes = u64::from(wav.len()) * u64::from(spec.bits_per_sample / 8);
+    let start = wav.into_inner().stream_position()?;
+    anyhow::ensure!(riff == meta.len() && start + bytes == meta.len(), "The WAV length disagrees with its header");
+    Ok(frames)
+}
 
 impl ActiveSession {
     fn new(entry: RecordingEntry, directory: File, mut mix: Wav, mut tracks: BTreeMap<String, Wav>, most: u64) -> Self {
@@ -63,7 +92,11 @@ impl ActiveSession {
         let frame = |w: &Wav| u64::from(w.spec().channels) * u64::from(w.spec().bits_per_sample / 8);
         let room = most / tracks.values().chain([&mix]).map(frame).max().unwrap_or(1);
         let (tx, rx) = sync_channel::<RecMsg>(256);
+        // Dropping the recorder disconnects the queue. The writer may still be draining it.
+        let directory = Arc::new(directory);
+        let writing = directory.clone();
         let worker = thread::spawn(move || {
+            let _directory = writing;
             let mut failed: Option<String> = None;
             let mut note = |done: hound::Result<()>| {
                 if let Err(e) = done {
@@ -92,18 +125,30 @@ impl ActiveSession {
                             note(write_frames(w, &frames));
                         }
                     }
-                    RecMsg::Gap(mut left) => {
+                    RecMsg::Padding(count) => {
+                        let silence = vec![[0.0; 2]; count];
+                        for w in tracks.values_mut().chain([&mut mix]) {
+                            note(write_frames(w, &silence));
+                        }
+                        unsaved += count;
+                    }
+                    RecMsg::Gap(mut left, done) => {
                         // One command keeps all files in step. Sending every slot separately
                         // can overflow the live audio queue during a long restart.
                         let silence = vec![[0.0; 2]; SAMPLE_RATE as usize];
                         while left > 0 {
                             let frames = &silence[..left.min(silence.len())];
                             for w in tracks.values_mut().chain([&mut mix]) {
-                                note(write_frames(w, frames).and_then(|_| w.flush()));
+                                if let Err(e) = write_frames(w, frames).and_then(|_| w.flush()) {
+                                    let why = e.to_string();
+                                    let _ = done.send(Err(e));
+                                    return Some(why);
+                                }
                             }
                             left -= frames.len();
                         }
                         unsaved = 0;
+                        let _ = done.send(Ok(()));
                     }
                     RecMsg::Stop => break,
                 }
@@ -120,7 +165,15 @@ impl ActiveSession {
             }
             failed
         });
-        Self { entry, _directory: directory, tx, worker, frames_written, room }
+        Self { entry, _directory: directory, tx, worker, frames_written, captured: false, dropped_at: None, room }
+    }
+
+    fn enqueue(&mut self, msg: RecMsg) -> bool {
+        if self.tx.try_send(msg).is_err() {
+            self.dropped_at.get_or_insert(self.frames_written);
+            return false;
+        }
+        true
     }
 
     /// Finalises the files. See [`Recorder::stop`].
@@ -136,16 +189,22 @@ impl ActiveSession {
         // looked at.
         let counted = self.frames_written as f64 / SAMPLE_RATE as f64;
         self.entry.duration_secs = if failed.is_some() { 0.0 } else { counted };
+        if let Some(at) = self.dropped_at {
+            self.entry.markers.push(Marker {
+                time_secs: at as f64 / SAMPLE_RATE as f64,
+                label: "Audio missing · the recording writer could not keep up".into(),
+            });
+        }
         let saved = save_recording_meta(&self.entry);
         // On a full disk this fails too, and the reason below says more.
         if failed.is_none() {
             saved?;
         }
         let entry = self.entry.clone();
-        let complete = failed.is_none() && self.frames_written > 0;
+        let complete = failed.is_none() && self.dropped_at.is_none() && self.captured;
         thread::spawn(move || {
             let dir = self.entry.dir.clone();
-            if analyse_recording(self.entry, auto_level).is_ok() {
+            if analyse_recording(self.entry, auto_level && complete).is_ok() {
                 if complete && let Some(tx) = FINISHED.lock().unwrap().as_ref() {
                     let _ = tx.send(dir);
                 }
@@ -155,6 +214,10 @@ impl ActiveSession {
         if let Some(why) = failed {
             anyhow::bail!("Not all of this recording could be saved: {why}. Is the disk full? What was saved is in the Library.");
         }
+        anyhow::ensure!(
+            self.dropped_at.is_none(),
+            "Audio was dropped because the recording writer could not keep up. What was saved is in the Library."
+        );
         Ok(Some(entry))
     }
 }
@@ -322,25 +385,30 @@ impl Recorder {
 
     /// Go on with a recording that was cut off, for example by a restart.
     pub fn resume(&mut self, dir: &Path) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
-
         let directory = lock_recording(dir)?;
         let entry = load(dir)?;
         // As in library(), a copied entry cannot speak for the original.
         // Check every target before opening even the first WAV for writing.
         anyhow::ensure!(
             entry.dir == dir && entry.mix_file == dir.join("mix.wav")
-                && entry.track_files.iter().all(|path| path.parent() == Some(dir)),
+                && entry.track_files.iter().all(|path| path.parent() == Some(dir))
+                && entry.voice_file.as_ref().is_none_or(|path| *path == dir.join("voice.wav")),
             "The recording metadata points to another folder. Its audio was left untouched."
         );
-        for path in entry.track_files.iter().chain([&entry.mix_file]) {
-            let meta = path.symlink_metadata()?;
-            anyhow::ensure!(meta.is_file() && meta.nlink() == 1, "Cannot resume a linked recording");
+        let length = resume_frames(&entry.mix_file)?;
+        let mut keys = BTreeMap::new();
+        for path in entry.track_files.iter().chain(&entry.voice_file) {
+            let key = if Some(path) == entry.voice_file.as_ref() {
+                VOICE.into()
+            } else {
+                path.file_stem().context("name of a track")?.to_string_lossy().into_owned()
+            };
+            anyhow::ensure!(path != &entry.mix_file && keys.insert(key, path).is_none(), "Repeated recording track");
+            anyhow::ensure!(resume_frames(path)? == length, "Recording tracks have different lengths");
         }
         let mix_writer = WavWriter::append(&entry.mix_file)?;
         let mut track_writers = BTreeMap::new();
-        for path in &entry.track_files {
-            let key = path.file_stem().context("name of a track")?.to_string_lossy().into_owned();
+        for (key, path) in keys {
             track_writers.insert(key, WavWriter::append(path)?);
         }
         self.active = Some(ActiveSession::new(entry, directory, mix_writer, track_writers, self.most));
@@ -351,19 +419,20 @@ impl Recorder {
     /// placeholder is known. Save the warning before allowing any more writes.
     pub fn restart_gap(&mut self, frames: usize) -> Result<()> {
         let session = self.active.as_mut().context("Nothing is being recorded")?;
-        anyhow::ensure!(session.frames_written + frames as u64 <= session.room, "No room for the restart gap");
         let time_secs = session.frames_written as f64 / SAMPLE_RATE as f64;
-        let label = if frames == 0 {
-            "Recording interrupted · gap unknown".into()
-        } else {
-            let seconds = frames as f64 / SAMPLE_RATE as f64;
-            format!("Audio missing at restart · {seconds} s of placeholder silence")
-        };
-        session.entry.markers.push(Marker { time_secs, label });
+        let marker = session.entry.markers.len();
+        session.entry.markers.push(Marker { time_secs, label: "Recording interrupted · gap unknown".into() });
         save_recording_meta(&session.entry).context("Could not mark the interruption")?;
         if frames > 0 {
-            session.tx.send(RecMsg::Gap(frames)).context("The recorder stopped")?;
+            anyhow::ensure!(frames as u64 <= session.room.saturating_sub(session.frames_written), "No room for the restart gap");
+            // Only the restart thread waits. A second interruption leaves the warning above intact.
+            let (done, written) = channel();
+            session.tx.send(RecMsg::Gap(frames, done)).context("The recorder stopped")?;
+            written.recv().context("The recorder stopped")?.context("Could not fill the restart gap")?;
             session.frames_written += frames as u64;
+            let seconds = frames as f64 / SAMPLE_RATE as f64;
+            session.entry.markers[marker].label = format!("Audio missing at restart · {seconds} s of placeholder silence");
+            save_recording_meta(&session.entry).context("Could not confirm the restart gap")?;
         }
         Ok(())
     }
@@ -422,9 +491,18 @@ impl Recorder {
 
     /// Non-blocking push from the audio processing cycle.
     pub fn push_mix(&mut self, frames: &[[f32; 2]]) {
-        if let Some(session) = &mut self.active {
+        if let Some(session) = &mut self.active
+            && !frames.is_empty() && session.enqueue(RecMsg::Mix(frames.to_vec()))
+        {
             session.frames_written += frames.len() as u64;
-            let _ = session.tx.try_send(RecMsg::Mix(frames.to_vec()));
+            session.captured = true;
+        }
+    }
+
+    /// Keep the tracks in step while waiting for call audio. No new sound was captured.
+    pub fn push_padding(&mut self, frames: usize) {
+        if let Some(session) = &mut self.active && session.enqueue(RecMsg::Padding(frames)) {
+            session.frames_written += frames as u64;
         }
     }
 
@@ -432,9 +510,7 @@ impl Recorder {
         if let Some(session) = &mut self.active
             && session.entry.tracks == Tracks::Multi
         {
-            let _ = session
-                .tx
-                .try_send(RecMsg::Track(key.to_owned(), frames.to_vec()));
+            session.enqueue(RecMsg::Track(key.to_owned(), frames.to_vec()));
         }
     }
 
@@ -443,7 +519,7 @@ impl Recorder {
         if let Some(session) = &mut self.active
             && session.entry.voice_file.is_some()
         {
-            let _ = session.tx.try_send(RecMsg::Track(VOICE.into(), sound.iter().map(|s| [*s; 2]).collect()));
+            session.enqueue(RecMsg::Track(VOICE.into(), sound.iter().map(|s| [*s; 2]).collect()));
         }
     }
 
@@ -1016,8 +1092,12 @@ mod tests {
         save_recording_meta(&saved).unwrap();
         rec.push_mix(&tone(0.1, 1));
         rec.mark().unwrap();
-        // No stop: the service is gone.
-        drop(rec);
+        // Disconnect without stop. Do not reopen a take until its last writer has exited.
+        let session = rec.active.take().unwrap();
+        drop(session._directory);
+        assert!(lock_recording(dir).is_err());
+        drop(session.tx);
+        assert_eq!(session.worker.join().unwrap(), None);
         let saved = load(dir).unwrap();
         assert_eq!(saved.name, "Warehouse");
         let marks: Vec<_> = saved.markers.iter().map(|m| (m.time_secs, m.label.as_str())).collect();

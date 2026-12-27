@@ -11,6 +11,146 @@ use xdm100_core::recording::{ExportFormat, ExportPreset};
 
 const RATE: usize = SAMPLE_RATE as usize;
 
+fn take(root: &Path) -> Result<RecordingEntry> {
+    let mut rec = Recorder::new();
+    rec.start_in(root, Tracks::Multi, Some("Synthetic".into()), &["you".into()])?;
+    let frames = vec![[0.25; 2]; RATE];
+    rec.push_mix(&frames);
+    rec.push_track("you", &frames);
+    let session = rec.active.take().unwrap();
+    session.tx.send(RecMsg::Stop).unwrap();
+    assert_eq!(session.worker.join().unwrap(), None);
+    Ok(session.entry)
+}
+
+fn refused_unchanged(entry: &RecordingEntry) -> Result<()> {
+    let snapshot = || {
+        [
+            &entry.mix_file,
+            &entry.track_files[0],
+            &entry.dir.join("recording.json"),
+        ]
+        .map(|p| fs::read(p).unwrap())
+    };
+    let original = snapshot();
+    let mut rec = Recorder::new();
+    let refused = rec.resume(&entry.dir).is_err();
+    if !refused {
+        rec.restart_gap(RATE)?;
+        rec.stop(false)?;
+    }
+    assert!(snapshot() == original, "resume changed the original take");
+    assert!(refused);
+    Ok(())
+}
+
+#[test]
+fn resume_rejects_pcm_after_the_last_header() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let entry = take(root.path())?;
+    let file = File::options().write(true).open(&entry.mix_file)?;
+    file.write_all_at(&vec![123; RATE / 2 * 6], file.metadata()?.len())?;
+    refused_unchanged(&entry)
+}
+
+#[test]
+fn resume_rejects_short_pcm_even_with_a_matching_riff_size() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let entry = take(root.path())?;
+    let file = File::options().write(true).open(&entry.track_files[0])?;
+    let len = file.metadata()?.len() - 6;
+    file.set_len(len)?;
+    file.write_all_at(&(len as u32 - 8).to_le_bytes(), 4)?;
+    refused_unchanged(&entry)
+}
+
+#[test]
+fn resume_rejects_a_crash_between_track_flushes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let entry = take(root.path())?;
+    let mut track = WavWriter::append(&entry.track_files[0])?;
+    for _ in 0..2 * RATE {
+        track.write_sample(0i32)?;
+    }
+    track.finalize()?;
+    refused_unchanged(&entry)
+}
+
+#[test]
+fn interrupted_gap_never_promises_unwritten_silence() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let entry = take(root.path())?;
+    let mut rec = Recorder::new();
+    rec.resume(&entry.dir)?;
+    // Let the real writer flush just the first second, then lose the acknowledgement.
+    let (tx, rx) = sync_channel(1);
+    let writer = std::mem::replace(&mut rec.active.as_mut().unwrap().tx, tx);
+    let interrupt = thread::spawn(move || {
+        let RecMsg::Gap(count, reply) = rx.recv().unwrap() else {
+            panic!("expected restart gap")
+        };
+        assert_eq!(count, 30 * RATE);
+        let (done, written) = channel();
+        writer.send(RecMsg::Gap(RATE, done)).unwrap();
+        written.recv().unwrap().unwrap();
+        drop(reply);
+    });
+    assert!(rec.restart_gap(30 * RATE).is_err());
+    interrupt.join().unwrap();
+    let saved = load(&entry.dir)?;
+    for file in [&entry.mix_file, &entry.track_files[0]] {
+        assert_eq!(WavFrames::open(file)?.len(), 2 * RATE);
+    }
+    assert!(saved.markers[0].label.contains("unknown"), "{:?}", saved.markers);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the private small disk in tests/recordings.sh"]
+fn full_disk_during_gap() -> Result<()> {
+    let root = tempfile::tempdir_in(std::env::var_os("XDM_SMALL_DISK").unwrap())?;
+    let entry = take(root.path())?;
+    let mut rec = Recorder::new();
+    rec.resume(&entry.dir)?;
+    let result = rec.restart_gap(30 * RATE);
+    let saved = load(&entry.dir)?;
+    assert!(
+        result.is_err() && saved.markers[0].label.contains("unknown"),
+        "{result:?} {:?}",
+        saved.markers
+    );
+    let len = WavFrames::open(&entry.mix_file)?.len();
+    assert!((2 * RATE..31 * RATE).contains(&len), "{len}");
+    Ok(())
+}
+
+#[test]
+fn stalled_writer_does_not_count_dropped_audio() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut rec = Recorder::new();
+    rec.start_in(root.path(), Tracks::Stereo, Some("Synthetic".into()), &[])?;
+    let dir = rec.dir().unwrap().to_owned();
+    // Hold the queue still until after the 257th non-blocking push, then drain it into the real writer.
+    let (tx, rx) = sync_channel(256);
+    let writer = std::mem::replace(&mut rec.active.as_mut().unwrap().tx, tx);
+    for _ in 0..257 {
+        rec.push_mix(&[[0.25; 2]; 48]);
+    }
+    rec.active.as_mut().unwrap().tx = writer;
+    for msg in rx {
+        rec.active.as_ref().unwrap().tx.send(msg).unwrap();
+    }
+    let elapsed = rec.state().elapsed_secs;
+    let result = rec.stop(false);
+    assert_eq!(WavFrames::open(&dir.join("mix.wav"))?.len(), 256 * 48);
+    assert_eq!(elapsed, 0.256);
+    assert!(result.is_err());
+    let saved = load(&dir)?;
+    assert_eq!(saved.duration_secs, elapsed);
+    assert!(saved.markers.iter().any(|m| m.label.contains("missing")));
+    Ok(())
+}
+
 #[test]
 fn interrupted_save_keeps_the_last_complete_header_and_metadata() -> Result<()> {
     // A normal drop would finalise the WAV on the worker. Exit a separate test process instead.

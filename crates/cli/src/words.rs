@@ -356,28 +356,47 @@ mod tests {
         let dir = root.path();
         let mut words = Words::start_in(&WordsSettings { transcribe_new: true, ..Default::default() }, dir.join("absent"))?;
         // Disconnect the speech worker. Inspect the queue without starting a model.
-        words.queue = channel().0;
+        let (queue, queued) = channel();
+        words.queue = queue;
         words.shared.state().model = Model::Ready;
-        let mix = dir.join("mix.wav");
-        xdm100_audio::export::write_wav_stereo(&mix, &[[0.2; 2]; 4800], 48000, 24)?;
-        let meta = serde_json::json!({
-            "id": "rec-1", "name": "Synthetic", "dir": dir, "mix_file": mix, "track_files": [],
-            "created_unix": 1, "duration_secs": 0.0, "tracks": "stereo", "sample_rate": 48000,
-        });
-        fs::write(dir.join("recording.json"), meta.to_string())?;
-        words.tick(false);
-        let mut rec = Recorder::new();
-        rec.resume(dir)?;
-        rec.stop(false)?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !words.state().waiting.contains(&dir.to_owned()) {
+        for (name, original, gap, capture) in [
+            ("fresh", 0, 0, true), ("stale", 4800, 0, false),
+            ("padding", 4800, 4800, false), ("continued", 4800, 4800, true),
+        ] {
+            let dir = dir.join(name);
+            let mix = dir.join("mix.wav");
+            xdm100_audio::export::write_wav_stereo(&mix, &vec![[0.2; 2]; original], 48000, 24)?;
+            let meta = serde_json::json!({
+                "id": "rec-1", "name": "Synthetic", "dir": dir, "mix_file": mix, "track_files": [],
+                "created_unix": 1, "duration_secs": 0.0, "tracks": "stereo", "sample_rate": 48000,
+            });
+            fs::write(dir.join("recording.json"), meta.to_string())?;
             words.tick(false);
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(5));
+            let mut rec = Recorder::new();
+            rec.resume(&dir)?;
+            if original > 0 {
+                rec.restart_gap(gap)?;
+            }
+            if gap > 0 {
+                rec.push_padding(4800);
+            }
+            if capture {
+                rec.push_mix(&[[0.2; 2]; 4800]);
+            }
+            let generation = xdm100_audio::recorder::analysis_generation();
+            rec.stop(false)?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while generation == xdm100_audio::recorder::analysis_generation() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            words.tick(false);
+            assert_eq!(words.state().waiting.contains(&dir), capture, "{name}");
+            words.forget_recording(&dir);
+            words.tick(false);
+            assert_eq!(queued.try_iter().count(), usize::from(capture), "{name}");
+            assert!(!words.state().waiting.contains(&dir));
         }
-        words.forget_recording(dir);
-        words.tick(false);
-        assert!(!words.state().waiting.contains(&dir.to_owned()));
         Ok(())
     }
 }

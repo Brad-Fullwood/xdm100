@@ -195,6 +195,23 @@ impl Live {
         saved.kept.as_ref().is_some_and(|(dir, _)| dir.join("recording.json").is_file())
     }
 
+    fn resume_notes(&mut self, missed: usize) -> Result<Option<PathBuf>> {
+        let Some(dir) = self.saved.notes.take() else { return Ok(None) };
+        let mut recorder = Recorder::new();
+        recorder.voices = true;
+        recorder.resume(&dir)?;
+        let previous = recorder.state().elapsed_secs;
+        if let Err(e) = recorder.restart_gap(missed * FRAMES) {
+            // Only a validated take can become the history link, even if the disk filled at restart.
+            self.saved.kept = Some((dir, previous));
+            self.kept_available = Self::has_kept_notes(&self.saved);
+            return Err(e);
+        }
+        self.saved.notes = Some(dir.clone());
+        self.recorder = Some(recorder);
+        Ok(Some(dir))
+    }
+
     fn is_over(&self) -> bool {
         let pause = if self.found.is_some() || self.restarted { LONG_PAUSE } else { PAUSE };
         self.lost.is_some_and(|since| !self.is_call || since.elapsed() >= pause)
@@ -277,7 +294,9 @@ impl Live {
             add(&mut their_sound, &sound, 1.0);
         }
         self.slots += 1;
-        if let Some(recorder) = &mut self.recorder {
+        if let Some(recorder) = &mut self.recorder && your_sound.is_empty() && their_sound.is_empty() {
+            recorder.push_padding(FRAMES);
+        } else if let Some(recorder) = &mut self.recorder {
             let gain = match self.saved.usual {
                 [Some(you), Some(them)] => 10f32.powf((them - you) / 20.0).clamp(1.0, 16.0),
                 _ => 1.0,
@@ -327,14 +346,6 @@ fn write(recorder: &mut Recorder, tracks: &[Vec<f32>; 2]) {
     recorder.push_track("you", &stereo(&tracks[0]));
     recorder.push_track("them", &stereo(&tracks[1]));
     recorder.push_mix(&stereo(&mix));
-}
-
-fn resume_notes(dir: &Path, missed: usize) -> Result<Recorder> {
-    let mut recorder = Recorder::new();
-    recorder.voices = true;
-    recorder.resume(dir)?;
-    recorder.restart_gap(missed * FRAMES)?;
-    Ok(recorder)
 }
 
 struct Calls {
@@ -397,20 +408,14 @@ impl Calls {
             eprintln!("read the call from before: {e:#}");
             None
         });
-        let Some(mut saved) = saved else { return self.tell(News::Ended) };
+        let Some(saved) = saved else { return self.tell(News::Ended) };
         let _ = self.desktop.send(Ask::Paused(saved.paused.clone()));
         let away = Duration::from_secs(now_unix().saturating_sub(saved.saved_unix));
-        let notes = saved.notes.take();
         let (mut live, missed) = taken_up(saved, away);
-        if let Some(dir) = notes {
-            match resume_notes(&dir, missed) {
-                Ok(recorder) => {
-                    live.saved.notes = Some(dir.clone());
-                    live.recorder = Some(recorder);
-                    self.tell(News::Recording(Some(dir)));
-                }
-                Err(e) => self.tell(News::Error(format!("The notes of this call stopped: {e:#}"))),
-            }
+        match live.resume_notes(missed) {
+            Ok(Some(dir)) => self.tell(News::Recording(Some(dir))),
+            Ok(None) => {}
+            Err(e) => self.tell(News::Error(format!("The notes of this call stopped: {e:#}"))),
         }
         self.live = Some(live);
         if away > STALE {
@@ -899,11 +904,8 @@ mod tests {
         assert_eq!(read.iter().map(|c| c.started_unix).collect::<Vec<_>>(), [7]);
     }
 
-    #[test]
-    fn restart_marks_the_gap_and_keeps_the_tracks_in_step() -> Result<()> {
-        use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
-        let root = tempfile::tempdir()?;
-        let dir = root.path();
+    fn synthetic_notes(dir: &Path) -> Result<[PathBuf; 3]> {
+        use hound::{SampleFormat, WavSpec, WavWriter};
         let files = ["mix.wav", "you.wav", "them.wav"].map(|name| dir.join(name));
         for file in &files {
             let spec = WavSpec { channels: 1, sample_rate: 48000, bits_per_sample: 16, sample_format: SampleFormat::Int };
@@ -918,22 +920,52 @@ mod tests {
             "created_unix": 1, "duration_secs": 0.0, "tracks": "multi", "sample_rate": 48000,
         });
         fs::write(dir.join("recording.json"), meta.to_string())?;
-        let (_, missed) = taken_up(Saved::default(), Duration::from_secs(90));
-        let mut rec = resume_notes(dir, missed)?;
+        Ok(files)
+    }
+
+    #[test]
+    fn failed_restart_keeps_only_validated_notes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        synthetic_notes(dir)?;
+        let copy = tempfile::tempdir()?;
+        fs::copy(dir.join("recording.json"), copy.path().join("recording.json"))?;
+        fs::create_dir(dir.join("recording.part"))?;
+        for path in [copy.path(), dir] {
+            let mut live = Live::new(Saved { notes: Some(path.into()), ..Saved::default() });
+            assert!(live.resume_notes(10).is_err());
+            assert!(live.recorder.is_none() && live.saved.notes.is_none());
+            assert_eq!(live.kept_available, path == dir);
+            assert_eq!(live.saved.kept, (path == dir).then(|| (dir.into(), 0.1)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restart_marks_the_gap_and_keeps_the_tracks_in_step() -> Result<()> {
+        use hound::WavReader;
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let files = synthetic_notes(dir)?;
+        let (mut live, missed) = taken_up(Saved { notes: Some(dir.into()), ..Saved::default() }, Duration::from_secs(90));
+        assert_eq!(live.resume_notes(missed)?.as_deref(), Some(dir));
+        // One more slot waiting for the call sources, then one real slot.
+        live.slot(Muted::default());
+        let mut rec = live.recorder.take().unwrap();
         let saved = xdm100_audio::recorder::load(dir)?;
         write(&mut rec, &[vec![0.5; FRAMES], vec![0.5; FRAMES]]);
         let entry = rec.stop(false)?.unwrap();
         let lengths = files.each_ref().map(|f| WavReader::open(f).unwrap().duration() as usize);
         eprintln!("reported {} s, saved {lengths:?} frames, marks {:?}", entry.duration_secs, saved.markers);
-        assert_eq!(lengths, [302 * FRAMES; 3]);
-        assert_eq!(entry.duration_secs, 30.2);
+        assert_eq!(lengths, [303 * FRAMES; 3]);
+        assert_eq!(entry.duration_secs, 30.3);
         assert_eq!(saved.markers[0].time_secs, 0.1);
         assert!(saved.markers[0].label.contains("30 s") && saved.markers[0].label.contains("missing"));
         for file in files {
             let mut wav = WavReader::open(file)?;
             let mut samples = wav.samples::<i16>();
             assert!(samples.by_ref().take(FRAMES).all(|s| s.unwrap() == 123));
-            assert!(samples.by_ref().take(300 * FRAMES).all(|s| s.unwrap() == 0));
+            assert!(samples.by_ref().take(301 * FRAMES).all(|s| s.unwrap() == 0));
             assert!(samples.all(|s| s.unwrap() > 0));
         }
         Ok(())

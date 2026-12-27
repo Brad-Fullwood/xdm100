@@ -21,5 +21,8 @@ isolated() {
 
 isolated "$audio" recorder:: export::
 isolated "$audio" --ignored --exact recorder::tests::a_full_disk_is_told --nocapture
+isolated "$audio" --ignored --exact recorder::lab::full_disk_during_gap --nocapture
 isolated "$audio" --ignored --exact recorder::lab::long_recording_pipeline --nocapture
-isolated "$cli" calls::tests:: words::tests:: words::transcribe::tests::
+isolated "$cli" calls::tests:: calls::hear::tests:: words::transcribe::tests::
+# Give the process-wide finished-recording queue and analysis counter a single producer.
+isolated "$cli" words::tests::
