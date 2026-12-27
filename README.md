@@ -45,6 +45,10 @@ This builds the programs, puts them in `~/.local/bin`, adds a menu entry and sta
 
 Running `./install.sh` again on an existing installation replaces the programs and restarts `xdm100.service`, interrupting the live audio service. Wait until any call has ended and its notes have finished saving, and any manual recording has been stopped and finished saving, before updating.
 
+The installer uses `socat`, `jq` and `lslocks` (util-linux) to check the running service before replacing files and again just before restarting. If it reports **busy** or **unknown**, it stops and tells you whether it copied the new files. Run it again when idle. Avoid starting a call or recording during the update, as the last check and the restart are separate operations.
+
+If an older service cannot report its activity, verify that calls and saves have finished before stopping it. If a socket remains, use `./install.sh --confirm-stopped` only after checking that no separate `xdm100d service` is running. This accepts a leftover socket only when systemd confirms the service is inactive.
+
 ## Firmware 1.1.0
 
 Microphones shipped with 1.0.0 work. Version 1.1.0 makes the noise gate dials take effect inside the microphone and lets you hear yourself in headphones plugged into it. The Settings page installs it.

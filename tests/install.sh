@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Run the real installer with only the commands below in its PATH.
+set -euo pipefail
+source_dir=$(cd "$(dirname "$0")/.." && pwd)
+tree=$(mktemp -d)
+trap 'rm -rf -- "$tree"' EXIT
+mkdir -p "$tree/bin" "$tree/src" "$tree/run" "$tree/home/.local/bin"
+cp "$source_dir/install.sh" "$tree/src/"
+for cmd in bash dirname timeout jq; do
+    ln -s "$(command -v "$cmd")" "$tree/bin/$cmd"
+done
+
+cat > "$tree/bin/mock" <<'MOCK'
+#!/bin/bash
+set -eu
+cmd=${0##*/}
+echo "$cmd $*" >> "$HOME/log"
+case $cmd in
+    cargo) [[ $* == "build --release" ]] ;;
+    install)
+        if [[ $* == *xdm100d* ]]; then echo new > "$HOME/.local/bin/xdm100d"; fi ;;
+    cmp) exit 0 ;;
+    sudo) exit 1 ;;
+    systemctl)
+        case $2 in
+            show)
+                case $(<"$HOME/phase") in
+                    fresh|stale) printf 'ActiveState=inactive\nMainPID=0\n' ;;
+                    unavailable) exit 1 ;;
+                    starting) printf 'ActiveState=activating\nMainPID=42\n' ;;
+                    no-pid) echo ActiveState=active ;;
+                    replaced) printf 'MainPID=43\nActiveState=active\n' ;;
+                    *) printf 'MainPID=42\nActiveState=active\n' ;;
+                esac ;;
+            enable)
+                case $scenario in
+                    late-call) echo call > "$HOME/phase" ;;
+                    late-unknown) echo missing > "$HOME/phase" ;;
+                    late-lock) echo locked > "$HOME/phase" ;;
+                    interrupted) kill -TERM "$PPID" ;;
+                esac ;;
+            daemon-reload|restart) ;;
+            *) exit 1 ;;
+        esac ;;
+    lslocks)
+        [[ $1 == --pid && $2 == 42 ]] || exit 1
+        case $(<"$HOME/phase") in
+            locked) printf 'POSIX READ\nFLOCK WRITE\n' ;;
+            lock-error) exit 1 ;;
+        esac ;;
+    socat)
+        [[ $PWD == "$XDG_RUNTIME_DIR" && $* == "-t1 - UNIX-CONNECT:xdm100.sock,shut-none" ]] || exit 1
+        read -r first && read -r second
+        [[ $first == '"get"' && $second == '"list_calls"' ]] || exit 1
+        state='{"state":{"library_version":1,"recorder":{"recording":false,"dir":null}}}'
+        call='{"call":null}'
+        case $(<"$HOME/phase") in
+            recording) state='{"state":{"library_version":1,"recorder":{"recording":true,"dir":"take"}}}' ;;
+            saving) state='{"state":{"library_version":1,"recorder":{"recording":false,"dir":"take"}}}' ;;
+            call) call='{"call":{"app":"Example","notes":false}}' ;;
+            notes) call='{"call":{"app":"Example","notes":true}}' ;;
+            changed) echo '{"call":{"app":"Example","notes":true}}' ;;
+            new-pid) echo replaced > "$HOME/phase" ;;
+            old) state='{"state":{"recorder":{"recording":false,"dir":null}}}' ;;
+            future) state='{"state":{"library_version":2,"recorder":{"recording":false,"dir":null}}}' ;;
+            no-state) echo "$call"; exit 0 ;;
+            missing) echo "$state"; exit 0 ;;
+            no-service) exit 1 ;;
+            no-dir) state='{"state":{"library_version":1,"recorder":{"recording":false}}}' ;;
+            wrong-type) state='{"state":{"library_version":1,"recorder":{"recording":"false","dir":null}}}' ;;
+            wrong-call) call='{"call":false}' ;;
+            error) call='{"call_history_error":"unavailable"}' ;;
+            malformed) echo 'invalid private text' ;;
+            partial) echo "$state"; printf '%s' "$call"; exit 0 ;;
+            timeout) echo "$state"; echo "$call"; exit 124 ;;
+        esac
+        echo "$state"
+        echo "$call"
+        echo '{"past_calls":[]}' ;;
+    *) exit 1 ;;
+esac
+MOCK
+chmod +x "$tree/bin/mock"
+for cmd in cargo install cmp sudo systemctl socat lslocks; do
+    ln -s mock "$tree/bin/$cmd"
+done
+
+count=0
+check() {
+    local name=$1 expected=$2 installed=${3:-old} status=0 home="$tree/home"
+    echo old > "$home/.local/bin/xdm100d"
+    echo "$name" > "$home/phase"
+    : > "$home/log"
+    { env -i HOME="$home" PATH="$tree/bin" XDG_RUNTIME_DIR="$tree/run" scenario="$name" \
+        bash "$tree/src/install.sh" "${@:4}" || status=$?; } > "$tree/out" 2>&1
+    if [[ $expected == idle ]]; then
+        [[ $status == 0 && $(grep -c '^systemctl --user restart xdm100.service$' "$home/log") == 1 ]] || return 1
+    else
+        [[ $status != 0 ]] && ! grep -q ' restart ' "$home/log" || return 1
+    fi
+    if [[ $installed == old ]]; then
+        ! grep -Eq '^(install |sudo |systemctl --user (daemon-reload|enable))' "$home/log" || return 1
+    elif [[ $name == late-* ]]; then
+        grep -q 'new files are installed' "$tree/out" || return 1
+    fi
+    [[ $(<"$home/.local/bin/xdm100d") == "$installed" ]] || return 1
+    [[ $expected == interrupted ]] || grep -iq "$expected" "$tree/out" || return 1
+    ! grep -Eq 'private text|notes off' "$tree/out" || return 1
+    count=$((count+1))
+}
+test_case() {
+    check "$@" || { echo "FAILED $1"; cat "$tree/home/log" "$tree/out"; exit 1; }
+}
+for name in recording saving locked call notes changed; do test_case "$name" busy; done
+for name in unavailable starting no-pid new-pid no-service old future missing no-state no-dir \
+            wrong-type wrong-call error malformed partial timeout lock-error; do
+    test_case "$name" unknown
+done
+test_case late-call busy new
+test_case late-lock busy new
+test_case late-unknown unknown new
+test_case interrupted interrupted new
+test_case idle idle new
+test_case fresh idle new
+touch "$tree/run/xdm100.sock"
+test_case stale unknown
+test_case stale idle new --confirm-stopped
+test_case notes busy old --confirm-stopped
+test_case unavailable unknown old --confirm-stopped
+echo "$count installer cases passed"
