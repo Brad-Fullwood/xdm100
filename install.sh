@@ -27,7 +27,7 @@ daemon_activity() {
             def supported:
                 type == "object" and length == 1 and
                 (if has("state") then
-                    .state.library_version == 1 and
+                    (.state.library_version == 1 or .state.library_version == 2) and
                     (.state.recorder | (.recording | type == "boolean") and
                         has("dir") and (.dir == null or (.dir | type == "string")))
                  elif has("call") then .call == null or (.call.notes | type == "boolean")

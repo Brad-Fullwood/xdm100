@@ -2,6 +2,13 @@
 # Run the real installer with only the commands below in its PATH.
 set -euo pipefail
 source_dir=$(cd "$(dirname "$0")/.." && pwd)
+# This shell test does not build or start the service. Require a review of
+# the idle fixture and installer allowlist when its advertised version changes.
+if ! grep -Eq '^[[:space:]]*library_version: ipc::CLIP_VERSION,' "$source_dir/crates/cli/src/service.rs" ||
+   ! grep -q '^pub const CLIP_VERSION: u8 = 2;' "$source_dir/crates/core/src/ipc.rs"; then
+    echo "Check the service library version against the installer and its fixtures." >&2
+    exit 1
+fi
 tree=$(mktemp -d)
 trap 'rm -rf -- "$tree"' EXIT
 mkdir -p "$tree/bin" "$tree/src/target/release" "$tree/run" "$tree/home/.local/bin"
@@ -66,11 +73,11 @@ case $cmd in
         [[ $PWD == "$XDG_RUNTIME_DIR" && $* == "-t1 - UNIX-CONNECT:xdm100.sock,shut-none" ]] || exit 1
         read -r first && read -r second
         [[ $first == '"get"' && $second == '"list_calls"' ]] || exit 1
-        state='{"state":{"library_version":1,"call_activity":"idle","recorder":{"recording":false,"dir":null}}}'
+        state='{"state":{"library_version":2,"call_activity":"idle","recorder":{"recording":false,"dir":null,"playing_clip":false}}}'
         call='{"call":null}'
         case $(<"$HOME/phase") in
-            recording) state='{"state":{"library_version":1,"recorder":{"recording":true,"dir":"take"}}}' ;;
-            saving) state='{"state":{"library_version":1,"recorder":{"recording":false,"dir":"take"}}}' ;;
+            recording) state=$(jq -c '.state.recorder.recording = true' <<< "$state") ;;
+            saving) state=$(jq -c '.state.recorder.dir = "take"' <<< "$state") ;;
             call) call='{"call":{"app":"Example","notes":false}}' ;;
             notes) call='{"call":{"app":"Example","notes":true}}' ;;
             changed) echo '{"call":{"app":"Example","notes":true}}' ;;
@@ -79,15 +86,20 @@ case $cmd in
             blind) state=${state/idle/unavailable} ;;
             unknown-activity) state=${state/idle/unrecognised} ;;
             mid-probe) echo "${state/idle/pending}" ;;
+            v1-idle) state='{"state":{"library_version":1,"call_activity":"idle","recorder":{"recording":false,"dir":null}}}' ;;
             legacy) state='{"state":{"library_version":1,"listener_status":"ready","recorder":{"recording":false,"dir":null}}}' ;;
+            missing-activity) state=$(jq -c 'del(.state.call_activity)' <<< "$state") ;;
+            wrong-activity) state=$(jq -c '.state.call_activity = false' <<< "$state") ;;
             new-pid) echo replaced > "$HOME/phase" ;;
-            old) state='{"state":{"recorder":{"recording":false,"dir":null}}}' ;;
-            future) state='{"state":{"library_version":2,"recorder":{"recording":false,"dir":null}}}' ;;
+            old) state=$(jq -c 'del(.state.library_version)' <<< "$state") ;;
+            zero) state=$(jq -c '.state.library_version = 0' <<< "$state") ;;
+            future) state=$(jq -c '.state.library_version = 3' <<< "$state") ;;
+            wrong-version) state=$(jq -c '.state.library_version = "2"' <<< "$state") ;;
             no-state) echo "$call"; exit 0 ;;
             missing) echo "$state"; exit 0 ;;
             no-service) exit 1 ;;
-            no-dir) state='{"state":{"library_version":1,"recorder":{"recording":false}}}' ;;
-            wrong-type) state='{"state":{"library_version":1,"recorder":{"recording":"false","dir":null}}}' ;;
+            no-dir) state=$(jq -c 'del(.state.recorder.dir)' <<< "$state") ;;
+            wrong-type) state=$(jq -c '.state.recorder.recording = "false"' <<< "$state") ;;
             wrong-call) call='{"call":false}' ;;
             error) call='{"call_history_error":"unavailable"}' ;;
             malformed) echo 'invalid private text' ;;
@@ -132,8 +144,11 @@ check() {
 test_case() {
     check "$@" || { echo "FAILED $1"; cat "$tree/home/log" "$tree/out"; exit 1; }
 }
+test_case idle idle new
+test_case v1-idle idle new
 for name in recording saving locked call notes changed pending active mid-probe; do test_case "$name" busy; done
-for name in unavailable starting no-pid new-pid no-service old future missing no-state no-dir \
+for name in unavailable starting no-pid new-pid no-service old zero future wrong-version missing no-state no-dir \
+            missing-activity wrong-activity \
             wrong-type wrong-call error malformed partial timeout lock-error blind legacy unknown-activity; do
     test_case "$name" unknown
 done
@@ -144,7 +159,6 @@ test_case late-legacy unknown new
 test_case late-lock busy new
 test_case late-unknown unknown new
 test_case interrupted interrupted new
-test_case idle idle new
 test_case fresh idle new
 touch "$tree/run/xdm100.sock"
 test_case stale unknown
