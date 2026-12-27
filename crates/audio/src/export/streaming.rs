@@ -6,32 +6,13 @@ use anyhow::{Context, Result, ensure};
 use hound::WavWriter;
 use std::{
     io::{BufWriter, Write},
-    ops::Range,
     path::Path,
     process::{Command, Stdio},
 };
 use tempfile::NamedTempFile;
-use xdm100_core::{recording::{ExportFormat, ExportPreset}, transcript::leave_out};
+use xdm100_core::{recording::{ExportFormat, ExportPreset}, transcript::{edited_len, leave_out, retained_frames}};
 
 const CHUNK: usize = 16_384;
-
-fn pieces(len: usize, rate: u32, cuts: &[[f64; 2]]) -> impl Iterator<Item = Range<usize>> {
-    let at = move |secs: f64| ((secs.max(0.0) * f64::from(rate)) as usize).min(len);
-    let mut from = 0;
-    cuts.iter().map(Some).chain([None]).filter_map(move |cut| {
-        let end = cut.map_or(len, |c| at(c[0])).max(from);
-        let range = from..end;
-        from = cut.map_or(len, |c| at(c[1])).max(end);
-        (!range.is_empty()).then_some(range)
-    })
-}
-
-fn edited_len(len: usize, rate: u32, cuts: &[[f64; 2]]) -> usize {
-    let fade = (rate / 100) as usize;
-    pieces(len, rate, cuts).fold(0usize, |total, range| {
-        total + (range.len() - fade.min(total).min(range.len()))
-    })
-}
 
 fn check_wav_size(frames: usize, bits: u16) -> Result<()> {
     // RIFF has 32-bit lengths. A mono call that fits in its own file may not fit in stereo.
@@ -47,7 +28,7 @@ fn edited(wav: &mut WavFrames, cuts: &[[f64; 2]], mut emit: impl FnMut(&mut [[f3
     let rate = wav.spec().sample_rate;
     let fade = (rate / 100) as usize;
     let mut tail = Vec::with_capacity(CHUNK + fade);
-    for range in pieces(wav.len(), rate, cuts) {
+    for range in retained_frames(wav.len(), rate, cuts) {
         wav.seek(range.start)?;
         let mut left = range.len();
         while left > 0 {
@@ -207,6 +188,30 @@ mod tests {
             let kept = edited_len(hours, 48_000, &[[0.0, 3.0 * 3600.0]]);
             assert!(check_wav_size(kept, bits).is_ok());
         }
+    }
+
+    #[test]
+    fn a_word_cut_at_its_midpoint_keeps_sound_on_both_sides() {
+        let cuts = leave_out(&[[1.8, 2.2]], &[[0., 1.], [3., f64::from(u32::MAX)]]);
+        assert_eq!(edited_len(4 * 48_000, 48_000, &cuts), 76_320);
+    }
+
+    #[test]
+    fn a_clip_copy_stays_inside_the_selection_and_keeps_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.wav");
+        let output = dir.path().join("clip.wav");
+        let mut frames = vec![[-0.25; 2]; 48_000];
+        frames[12_000..18_000].fill([0.25; 2]);
+        frames[24_000..36_000].fill([0.25; 2]);
+        crate::export::write_wav_stereo(&input, &frames, 48_000, 24).unwrap();
+        let original = std::fs::read(&input).unwrap();
+        let cuts = leave_out(&[[0.375, 0.5]], &[[0., 0.25], [0.75, f64::from(u32::MAX)]]);
+        export_recording(&input, &output, ExportPreset::Broadcast, ExportFormat::Wav24, &cuts).unwrap();
+        let (copy, _) = read_wav_stereo(&output).unwrap();
+        assert_eq!(copy.len(), 18_000 - 480, "one 10 ms join");
+        assert!(copy.iter().all(|frame| frame[0] > 0.));
+        assert_eq!(std::fs::read(&input).unwrap(), original);
     }
 
     #[test]

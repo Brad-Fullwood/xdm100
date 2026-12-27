@@ -168,6 +168,7 @@ pub enum InputField {
     CallName,
     PadName,
     MarkerLabel,
+    Bookmark,
     RecordingName,
     CallApp,
     Search,
@@ -850,7 +851,7 @@ impl MicApp {
                     self.openings.remove(&dir);
                     self.to_do.remove(&dir);
                 }
-                self.receive_transcript(dir, transcript);
+                self.receive_transcript(dir, transcript, cx);
             }
             Update::Service(Event::FoundSaid(found)) => {
                 self.find_hears(&found);
@@ -1374,13 +1375,17 @@ impl MicApp {
     pub(crate) fn ask_where(
         &mut self,
         extension: &str,
+        label: Option<&str>,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Result<PathBuf, String>) + 'static,
     ) {
         let Some(entry) = self.recording() else { return };
-        let suggested = format!("{}.{extension}", entry.name.replace(['/', ':'], "-"));
+        let suggested = format!("{}.{extension}", label.unwrap_or(&entry.name).replace(['/', ':'], "-"));
         let home = std::env::var_os("HOME").map_or_else(|| entry.dir.clone(), PathBuf::from);
         let folder = Some(home.join("Music")).filter(|m| m.is_dir()).unwrap_or(home);
+        // GPUI's test picker retains only the directory.
+        #[cfg(test)]
+        { self.copies.suggested = Some(suggested.clone()); }
         let answer = cx.prompt_for_new_path(&folder, Some(&suggested));
         cx.spawn(async move |this, cx| {
             let result = answer.await;
@@ -1457,11 +1462,15 @@ impl MicApp {
     }
 
     pub(crate) fn export(&mut self, cx: &mut Context<Self>) {
+        self.export_audio(None, cx);
+    }
+
+    pub(crate) fn export_audio(&mut self, span: Option<[f64; 2]>, cx: &mut Context<Self>) {
         let Some(entry) = self.recording() else { return };
         let source = xdm100_core::ipc::CopySource::Audio {
             file: entry.mix_file.clone(), preset: self.export_target(), format: self.export_format,
         };
-        self.save_copy(source, cx);
+        self.save_copy(source, span, cx);
     }
 
     pub(crate) fn edit_sample(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Sample)) {
@@ -1656,6 +1665,7 @@ impl MicApp {
                 .map(|p| p.name.clone())
                 .unwrap_or_default(),
             InputField::MarkerLabel => self.marker_label.clone(),
+            InputField::Bookmark => self.bookmark_text(),
             InputField::RecordingName => self.renaming.clone().unwrap_or_default(),
             InputField::CallApp => self.call_app.clone(),
             InputField::Search => self.reading.search.clone(),
@@ -1684,6 +1694,7 @@ impl MicApp {
             }
             InputField::PadName => self.edit_pad(cx, |pad| pad.name = value),
             InputField::MarkerLabel => self.marker_label = value,
+            InputField::Bookmark => self.edit_bookmark(value),
             InputField::RecordingName => self.renaming = Some(value),
             InputField::CallApp => self.call_app = value,
             InputField::Search => {
@@ -1772,6 +1783,10 @@ impl MicApp {
                     }
                     self.send(Request::NameCall { started, name: text });
                 }
+            }
+            InputField::Bookmark => {
+                self.active_input = None;
+                self.save_bookmark(text, cx);
             }
             InputField::MarkerLabel => {
                 self.marker_label.clear();
@@ -1865,6 +1880,8 @@ impl MicApp {
                 val.pop();
                 self.set_field_value(field, val, cx);
             }
+            "enter" if field == InputField::Search && control => self.reading.choose_hit(),
+            "enter" if field == InputField::Search && held.shift => self.reading.next_hit(true),
             "enter" => self.accept(field, cx),
             "v" if control => {
                 if let Some(item) = cx.read_from_clipboard()

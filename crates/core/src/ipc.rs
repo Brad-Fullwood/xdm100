@@ -23,6 +23,8 @@ use std::{
 /// Version 1 adds reversible Trash, acknowledged transcript edits and versioned copy requests.
 /// A missing field on an older service must never enable destructive fallback requests.
 pub const LIBRARY_VERSION: u8 = 1;
+/// Version 2 adds playback bounded by original word times.
+pub const CLIP_VERSION: u8 = 2;
 
 /// Replies are broadcast. Two windows can both be saving their first edit to the same recording.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +88,8 @@ pub enum Request {
     ListRecordings,
     /// Start or stop auditioning a recording through the Monitor mix.
     PlayRecording(Option<PathBuf>),
+    /// Play the original sound from start up to (but excluding) end, in seconds.
+    PlayClip { file: PathBuf, span: [f64; 2] },
     /// Turn the mic check on or off: it plays back what you say, over and over. It ends by itself
     /// when no client has meters on.
     MicCheck(bool),
@@ -340,6 +344,17 @@ pub enum ListenerStatus {
     Unavailable,
 }
 
+/// The call detector runs even when no window is reading the meters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallActivity {
+    #[default]
+    Unavailable,
+    Idle,
+    Pending,
+    Active,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -371,6 +386,7 @@ pub struct State {
     pub tune: Option<Tune>,
     pub compare: CompareState,
     pub calls: CallSettings,
+    pub call_activity: CallActivity,
     pub words_settings: WordsSettings,
     pub words: WordsState,
     /// Why the last attempt to reach the mic or audio engine failed.

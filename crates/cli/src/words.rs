@@ -70,16 +70,17 @@ pub struct Words {
     queue: Sender<()>,
     stop_download: Arc<AtomicBool>,
     dictation: Option<dictation::Session>,
-    was_recording: bool,
-    /// The newest recording when the one that needs a transcript was started.
-    before: Option<Option<String>>,
-    newest: Option<String>,
+    finished: Receiver<PathBuf>,
 }
 
 impl Words {
     pub fn start(settings: &WordsSettings) -> Result<Self> {
         let recordings = recordings_dir()?;
         let model = recordings.parent().context("no data folder")?.join("models").join(download::NAME);
+        Self::start_in(settings, model)
+    }
+
+    fn start_in(settings: &WordsSettings, model: PathBuf) -> Result<Self> {
         let (events_tx, events) = channel();
         let shared = Arc::new(Shared {
             state: Mutex::new(WordsState { model: download::found(&model), ..WordsState::default() }),
@@ -112,9 +113,7 @@ impl Words {
             queue,
             stop_download: Arc::default(),
             dictation: None,
-            was_recording: false,
-            before: None,
-            newest: None,
+            finished: xdm100_audio::recorder::finished_recordings(),
         })
     }
 
@@ -130,30 +129,15 @@ impl Words {
         *self.shared.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
     }
 
-    pub fn tick(&mut self, muted: bool, recording: bool) {
+    pub fn tick(&mut self, muted: bool) {
         self.shared.muted.store(muted, Ordering::Relaxed);
         self.shared.speech.rest();
-        if recording && !self.was_recording {
-            self.before = Some(self.newest.clone());
-        }
-        self.was_recording = recording;
-    }
-
-    /// Queues the recording that was just finished. Its files are final once it has peaks.
-    pub fn new_recordings(&mut self, list: &[RecordingEntry]) {
-        let newest = list.first();
-        if let (Some(before), Some(entry)) = (&self.before, newest)
-            && !self.was_recording
-            // Still behind it, or the newest was only deleted.
-            && before.as_ref().is_none_or(|old| list[1..].iter().any(|e| e.id == *old))
-            && !entry.peaks.is_empty()
-        {
-            self.before = None;
+        // A short take can start and finish between two service polls.
+        while let Ok(dir) = self.finished.try_recv() {
             if self.shared.settings().transcribe_new && self.shared.state().model == Model::Ready {
-                self.handle(Request::Transcribe(entry.dir.clone()));
+                self.handle(Request::Transcribe(dir));
             }
         }
-        self.newest = newest.map(|entry| entry.id.clone());
     }
 
     pub fn forget_recording(&mut self, dir: &Path) {
@@ -358,4 +342,61 @@ fn save_text(shared: &Shared, dir: &Path, output: &Path, format: TextFormat, cut
     let entry: RecordingEntry =
         serde_json::from_slice(&fs::read(checked_recording_dir(dir)?.join("recording.json"))?)?;
     xdm100_audio::export::export_text(&transcript_file(dir)?, output, &transcript.to_text(&entry.name, format))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use xdm100_audio::recorder::Recorder;
+
+    #[test]
+    fn auto_transcribe_a_take_between_two_polls_once() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let mut words = Words::start_in(&WordsSettings { transcribe_new: true, ..Default::default() }, dir.join("absent"))?;
+        // Disconnect the speech worker. Inspect the queue without starting a model.
+        let (queue, queued) = channel();
+        words.queue = queue;
+        words.shared.state().model = Model::Ready;
+        for (name, original, gap, capture) in [
+            ("fresh", 0, 0, true), ("stale", 4800, 0, false),
+            ("padding", 4800, 4800, false), ("continued", 4800, 4800, true),
+        ] {
+            let dir = dir.join(name);
+            let mix = dir.join("mix.wav");
+            xdm100_audio::export::write_wav_stereo(&mix, &vec![[0.2; 2]; original], 48000, 24)?;
+            let meta = serde_json::json!({
+                "id": "rec-1", "name": "Synthetic", "dir": dir, "mix_file": mix, "track_files": [],
+                "created_unix": 1, "duration_secs": 0.0, "tracks": "stereo", "sample_rate": 48000,
+            });
+            fs::write(dir.join("recording.json"), meta.to_string())?;
+            words.tick(false);
+            let mut rec = Recorder::new();
+            rec.resume(&dir)?;
+            if original > 0 {
+                rec.restart_gap(gap)?;
+            }
+            if gap > 0 {
+                rec.push_padding(4800);
+            }
+            if capture {
+                rec.push_mix(&[[0.2; 2]; 4800]);
+            }
+            let generation = xdm100_audio::recorder::analysis_generation();
+            rec.stop(false)?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while generation == xdm100_audio::recorder::analysis_generation() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            words.tick(false);
+            assert_eq!(words.state().waiting.contains(&dir), capture, "{name}");
+            words.forget_recording(&dir);
+            words.tick(false);
+            assert_eq!(queued.try_iter().count(), usize::from(capture), "{name}");
+            assert!(!words.state().waiting.contains(&dir));
+        }
+        Ok(())
+    }
 }

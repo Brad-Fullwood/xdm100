@@ -156,6 +156,7 @@ pub struct RecorderState {
     /// Where it is being saved.
     pub dir: Option<PathBuf>,
     pub playing: Option<String>,
+    pub playing_clip: bool,
     pub play_position_secs: f64,
     pub play_duration_secs: f64,
     /// Seconds of the recording in a second. A service from before it could change says 0, which means 1.

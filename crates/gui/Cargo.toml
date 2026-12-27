@@ -10,9 +10,11 @@ publish.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 xdm100-core.workspace = true
 futures = "0.3"
 gpui = "0.3.0"
+hound = "3.5"
 # Local dates and times. gpui brings it already.
 jiff = "0.2"
 # The version gpui draws pictures with.

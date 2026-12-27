@@ -26,7 +26,7 @@ use xdm100_audio::{
 };
 use xdm100_core::{
     calls::{Call, CallSettings, PastCall, SLOT, Talk, TalkLog},
-    ipc::Event,
+    ipc::{CallActivity, Event},
     mixer::Tracks,
     recording::data_dir,
     settings,
@@ -78,6 +78,7 @@ pub enum Do {
 }
 
 pub enum News {
+    Activity(CallActivity),
     /// `often` comes ten times a second.
     Tell { event: Box<Event>, often: bool },
     Started,
@@ -98,7 +99,15 @@ pub fn start(settings: CallSettings) -> Result<(Sender<Do>, Receiver<News>)> {
     })?;
     thread::spawn({
         let tx = tx.clone();
-        move || programs.into_iter().try_for_each(|p| tx.send(Do::Programs(p)))
+        move || {
+            for snapshot in programs {
+                if tx.send(Do::Programs(snapshot)).is_err() {
+                    return;
+                }
+            }
+            // Losing the watcher thread must invalidate its last good snapshot.
+            let _ = tx.send(Do::Programs(Programs::default()));
+        }
     });
     thread::Builder::new()
         .name("xdm100-calls".into())
@@ -186,6 +195,25 @@ impl Live {
         saved.kept.as_ref().is_some_and(|(dir, _)| dir.join("recording.json").is_file())
     }
 
+    fn resume_notes(&mut self, missed: usize) -> Result<Option<PathBuf>> {
+        let Some(dir) = self.saved.notes.take() else { return Ok(None) };
+        let mut recorder = Recorder::new();
+        recorder.voices = true;
+        let mut previous = None;
+        let resumed = recorder.resume_with_duration(&dir, |secs| previous = Some(secs))
+            .and_then(|()| recorder.restart_gap(missed * FRAMES));
+        if let Err(e) = resumed {
+            if let Some(secs) = previous {
+                self.saved.kept = Some((dir, secs));
+                self.kept_available = Self::has_kept_notes(&self.saved);
+            }
+            return Err(e);
+        }
+        self.saved.notes = Some(dir.clone());
+        self.recorder = Some(recorder);
+        Ok(Some(dir))
+    }
+
     fn is_over(&self) -> bool {
         let pause = if self.found.is_some() || self.restarted { LONG_PAUSE } else { PAUSE };
         self.lost.is_some_and(|since| !self.is_call || since.elapsed() >= pause)
@@ -268,7 +296,9 @@ impl Live {
             add(&mut their_sound, &sound, 1.0);
         }
         self.slots += 1;
-        if let Some(recorder) = &mut self.recorder {
+        if let Some(recorder) = &mut self.recorder && your_sound.is_empty() && their_sound.is_empty() {
+            recorder.push_padding(FRAMES);
+        } else if let Some(recorder) = &mut self.recorder {
             let gain = match self.saved.usual {
                 [Some(you), Some(them)] => 10f32.powf((them - you) / 20.0).clamp(1.0, 16.0),
                 _ => 1.0,
@@ -344,9 +374,24 @@ impl Calls {
         }
     }
 
+    fn activity(&self) -> CallActivity {
+        match &self.live {
+            Some(live) if live.is_call => CallActivity::Active,
+            Some(_) => CallActivity::Pending,
+            None if self.programs.checked => CallActivity::Idle,
+            None => CallActivity::Unavailable,
+        }
+    }
+
     fn run(mut self, todo: &Receiver<Do>) {
         self.go_on();
+        let mut last = CallActivity::Unavailable;
         loop {
+            let activity = self.activity();
+            if activity != last {
+                self.tell(News::Activity(activity));
+                last = activity;
+            }
             let wait = self.live.as_ref().map_or(Duration::from_secs(3600), |live| {
                 live.next_slot.saturating_duration_since(Instant::now())
             });
@@ -365,23 +410,14 @@ impl Calls {
             eprintln!("read the call from before: {e:#}");
             None
         });
-        let Some(mut saved) = saved else { return self.tell(News::Ended) };
+        let Some(saved) = saved else { return self.tell(News::Ended) };
         let _ = self.desktop.send(Ask::Paused(saved.paused.clone()));
         let away = Duration::from_secs(now_unix().saturating_sub(saved.saved_unix));
-        let notes = saved.notes.take();
         let (mut live, missed) = taken_up(saved, away);
-        if let Some(dir) = notes {
-            let mut recorder = Recorder::new();
-            recorder.voices = true;
-            match recorder.resume(&dir) {
-                Ok(()) => {
-                    (0..missed).for_each(|_| write(&mut recorder, &[vec![0.0; FRAMES], vec![0.0; FRAMES]]));
-                    live.saved.notes = Some(dir.clone());
-                    live.recorder = Some(recorder);
-                    self.tell(News::Recording(Some(dir)));
-                }
-                Err(e) => self.tell(News::Error(format!("The notes of this call stopped: {e:#}"))),
-            }
+        match live.resume_notes(missed) {
+            Ok(Some(dir)) => self.tell(News::Recording(Some(dir))),
+            Ok(None) => {}
+            Err(e) => self.tell(News::Error(format!("The notes of this call stopped: {e:#}"))),
         }
         self.live = Some(live);
         if away > STALE {
@@ -833,6 +869,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn update_activity_requires_a_checked_graph_and_counts_pending_calls() {
+        let ((news, told), (desktop, _asked)) = (channel(), channel());
+        let mut calls = Calls::new(CallSettings::default(), news, desktop);
+        let activity = |calls: &Calls| serde_json::to_value(calls.activity()).unwrap();
+        assert_eq!(activity(&calls), "unavailable");
+        calls.handle(Do::Programs(Programs { checked: true, ..Programs::default() }));
+        assert_eq!(activity(&calls), "idle");
+        calls.handle(Do::Programs(Programs::default()));
+        assert_eq!(activity(&calls), "unavailable");
+        calls.handle(Do::Programs(Programs { checked: true, ..Programs::default() }));
+        assert_eq!(activity(&calls), "idle");
+
+        // The UI deliberately hides a candidate for three seconds.
+        calls.live = Some(Live::new(Saved::default()));
+        calls.tell_call();
+        assert!(matches!(told.try_recv(), Ok(News::Tell { event, .. }) if matches!(*event, Event::Call(None))));
+        assert_eq!(activity(&calls), "pending");
+        calls.live.as_mut().unwrap().is_call = true;
+        calls.programs.checked = false;
+        assert_eq!(activity(&calls), "active");
+
+        let legacy: xdm100_core::ipc::State = serde_json::from_str(r#"{"listener_status":"ready"}"#).unwrap();
+        assert_eq!(legacy.call_activity, CallActivity::Unavailable);
+    }
+
+    #[test]
     fn a_call_after_a_line_that_was_cut_off_is_kept() {
         let path = std::env::temp_dir().join(format!("xdm100-calls-cut-{}.jsonl", std::process::id()));
         fs::write(&path, "{\"app\":\"Teams\",\"started_un").unwrap();
@@ -842,6 +904,143 @@ mod tests {
         fs::remove_file(&path).unwrap();
         let read: Vec<PastCall> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
         assert_eq!(read.iter().map(|c| c.started_unix).collect::<Vec<_>>(), [7]);
+    }
+
+    fn synthetic_notes(dir: &Path) -> Result<[PathBuf; 3]> {
+        use hound::{SampleFormat, WavSpec, WavWriter};
+        let files = ["mix.wav", "you.wav", "them.wav"].map(|name| dir.join(name));
+        for file in &files {
+            let spec = WavSpec { channels: 1, sample_rate: 48000, bits_per_sample: 16, sample_format: SampleFormat::Int };
+            let mut wav = WavWriter::create(file, spec)?;
+            for _ in 0..FRAMES {
+                wav.write_sample(123i16)?;
+            }
+            wav.finalize()?;
+        }
+        let meta = serde_json::json!({
+            "id": "rec-1", "name": "Synthetic", "dir": dir, "mix_file": files[0], "track_files": files[1..],
+            "created_unix": 1, "duration_secs": 0.0, "tracks": "multi", "sample_rate": 48000,
+        });
+        fs::write(dir.join("recording.json"), meta.to_string())?;
+        Ok(files)
+    }
+
+    #[test]
+    fn read_only_notes_keep_one_history_link() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Run the real go_on/end path with private history and a private transcription queue.
+        let Some(name) = std::env::var_os("XDM_READ_ONLY_TRACK") else {
+            let mut failed = vec![];
+            // The writers open the mix first, then the tracks in key order.
+            for name in ["mix.wav", "you.wav"] {
+                let root = tempfile::tempdir()?;
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", "calls::tests::read_only_notes_keep_one_history_link"])
+                    .current_dir(root.path())
+                    .env("XDG_DATA_HOME", root.path())
+                    .env("XDM_READ_ONLY_TRACK", name)
+                    .status()?;
+                if !status.success() || !root.path().join("xdm100/calls.jsonl").is_file() {
+                    failed.push(name);
+                }
+            }
+            assert!(failed.is_empty(), "failed read-only cases: {failed:?}");
+            return Ok(());
+        };
+        assert_eq!(data_dir()?, std::env::current_dir()?.join("xdm100"));
+        fs::create_dir(data_dir()?)?;
+        let dir = tempfile::tempdir_in(data_dir()?)?;
+        let files = synthetic_notes(dir.path())?;
+        // Detect even identical header rewrites when a later track refuses append.
+        for path in &files {
+            fs::File::open(path)?.set_modified(UNIX_EPOCH)?;
+        }
+        let protected = files.iter().find(|path| path.file_name() == Some(&name)).unwrap();
+        fs::set_permissions(protected, fs::Permissions::from_mode(0o444))?;
+        let denied = fs::OpenOptions::new().write(true).open(protected).unwrap_err();
+        assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+        let snapshot = || {
+            let wavs = files.each_ref().map(|path| (fs::read(path).unwrap(), fs::metadata(path).unwrap().modified().unwrap()));
+            (wavs, fs::read(dir.path().join("recording.json")).unwrap())
+        };
+        let before = snapshot();
+        let mut saved = Saved { notes: Some(dir.path().into()), saved_unix: now_unix(), ..Saved::default() };
+        for _ in 0..600 {
+            saved.log.add(false, false);
+        }
+        settings::write(&file("call.json")?, &saved)?;
+        let finished = xdm100_audio::recorder::finished_recordings();
+        let (news, told) = channel();
+        let mut calls = Calls::new(CallSettings::default(), news, channel().0);
+        calls.go_on();
+        assert!(matches!(told.try_recv(), Ok(News::Error(_))));
+        let live = calls.live.as_ref().unwrap();
+        assert!(live.recorder.is_none() && live.saved.notes.is_none());
+        let kept = live.saved.kept.clone();
+        calls.end();
+        calls.end();
+        assert!(snapshot() == before);
+        assert!(finished.try_recv().is_err());
+        let history = past()?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].recording.as_deref(), Some(dir.path()));
+        assert_eq!(kept, Some((dir.path().into(), 0.1)));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_restart_keeps_only_validated_notes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        synthetic_notes(dir)?;
+        let locked = tempfile::tempdir()?;
+        synthetic_notes(locked.path())?;
+        let _lock = xdm100_core::recording::lock_recording(locked.path())?;
+        let damaged = tempfile::tempdir()?;
+        let tracks = synthetic_notes(damaged.path())?;
+        fs::write(&tracks[1], b"broken")?;
+        let copy = tempfile::tempdir()?;
+        fs::copy(dir.join("recording.json"), copy.path().join("recording.json"))?;
+        fs::create_dir(dir.join("recording.part"))?;
+        for path in [copy.path(), locked.path(), damaged.path(), dir] {
+            let mut live = Live::new(Saved { notes: Some(path.into()), ..Saved::default() });
+            assert!(live.resume_notes(10).is_err());
+            assert!(live.recorder.is_none() && live.saved.notes.is_none());
+            assert_eq!(live.kept_available, path == dir);
+            assert_eq!(live.saved.kept, (path == dir).then(|| (dir.into(), 0.1)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restart_marks_the_gap_and_keeps_the_tracks_in_step() -> Result<()> {
+        use hound::WavReader;
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let files = synthetic_notes(dir)?;
+        let (mut live, missed) = taken_up(Saved { notes: Some(dir.into()), ..Saved::default() }, Duration::from_secs(90));
+        assert_eq!(live.resume_notes(missed)?.as_deref(), Some(dir));
+        // One more slot waiting for the call sources, then one real slot.
+        live.slot(Muted::default());
+        let mut rec = live.recorder.take().unwrap();
+        let saved = xdm100_audio::recorder::load(dir)?;
+        write(&mut rec, &[vec![0.5; FRAMES], vec![0.5; FRAMES]]);
+        let entry = rec.stop(false)?.unwrap();
+        let lengths = files.each_ref().map(|f| WavReader::open(f).unwrap().duration() as usize);
+        eprintln!("reported {} s, saved {lengths:?} frames, marks {:?}", entry.duration_secs, saved.markers);
+        assert_eq!(lengths, [303 * FRAMES; 3]);
+        assert_eq!(entry.duration_secs, 30.3);
+        assert_eq!(saved.markers[0].time_secs, 0.1);
+        assert!(saved.markers[0].label.contains("30 s") && saved.markers[0].label.contains("missing"));
+        for file in files {
+            let mut wav = WavReader::open(file)?;
+            let mut samples = wav.samples::<i16>();
+            assert!(samples.by_ref().take(FRAMES).all(|s| s.unwrap() == 123));
+            assert!(samples.by_ref().take(301 * FRAMES).all(|s| s.unwrap() == 0));
+            assert!(samples.all(|s| s.unwrap() > 0));
+        }
+        Ok(())
     }
 
     #[test]

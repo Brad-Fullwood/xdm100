@@ -125,7 +125,8 @@ impl Queue {
         }
     }
 
-    /// Always `count` samples. `last` when no more is coming.
+    /// Only samples received. The caller pads both sides to a full slot, so it
+    /// can tell an absent source from a source that recorded silence.
     fn pull(&mut self, count: usize, last: bool) -> Vec<f32> {
         self.flowing |= last || self.sound.len() >= Self::CUSHION;
         let mut out = Vec::with_capacity(count);
@@ -133,7 +134,6 @@ impl Queue {
             out.extend(self.sound.drain(..count.min(self.sound.len())));
             self.flowing = out.len() == count;
         }
-        out.resize(count, 0.0);
         out
     }
 }
@@ -260,9 +260,10 @@ mod tests {
             }
         }
         (0..4).for_each(|_| out.extend(queue.pull(FRAMES, true)));
-        assert_eq!(out.len(), FRAMES * 14);
-        out.retain(|s| *s != 0.0);
         assert_eq!(out, ramp);
+        assert!(queue.pull(FRAMES, true).is_empty());
+        queue.push(&[0.0; 12]);
+        assert_eq!(queue.pull(FRAMES, true), [0.0; 12]);
     }
 
     #[test]

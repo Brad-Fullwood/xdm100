@@ -1,8 +1,9 @@
 //! What can be done with a transcript: cuts, spelling, and text for files.
 use crate::words::{Said, TextFormat, Transcript, Who, Word};
+use std::ops::Range;
 
 /// A longer silence between words counts as a long pause, in seconds.
-const LONG_PAUSE: f64 = 1.5;
+pub const LONG_PAUSE: f64 = 1.5;
 /// How much of a long pause stays on each side.
 const PAUSE_KEPT: f64 = 0.3;
 /// A cut reaches at most this far into the silence around its words.
@@ -145,6 +146,28 @@ pub fn leave_out(cuts: &[[f64; 2]], parts: &[[f64; 2]]) -> Vec<[f64; 2]> {
         }
     }
     joined
+}
+
+/// Number of frames after the streaming exporter overlaps the retained pieces.
+/// The overlap is bounded by both neighbours, even for cuts only a few frames apart.
+pub fn edited_len(len: usize, rate: u32, cuts: &[[f64; 2]]) -> usize {
+    let fade = (rate / 100) as usize;
+    retained_frames(len, rate, cuts).fold(0usize, |total, range| {
+        total + (range.len() - fade.min(total).min(range.len()))
+    })
+}
+
+/// Whole frames that an audio copy keeps before joining the pieces. The midpoint
+/// used to cross out a word cannot tell whether either side still has sound.
+pub fn retained_frames(len: usize, rate: u32, cuts: &[[f64; 2]]) -> impl Iterator<Item = Range<usize>> {
+    let at = move |secs: f64| ((secs.max(0.0) * f64::from(rate)) as usize).min(len);
+    let mut from = 0;
+    cuts.iter().map(Some).chain([None]).filter_map(move |cut| {
+        let end = cut.map_or(len, |c| at(c[0])).max(from);
+        let range = from..end;
+        from = cut.map_or(len, |c| at(c[1])).max(end);
+        (!range.is_empty()).then_some(range)
+    })
 }
 
 pub fn is_cut(cuts: &[[f64; 2]], word: &Word) -> bool {

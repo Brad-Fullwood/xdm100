@@ -8276,10 +8276,12 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
+ "hound",
  "image",
  "jiff",
  "serde",
  "serde_json",
+ "tempfile",
  "xdm100-core",
 ]
 

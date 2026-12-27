@@ -245,17 +245,18 @@ pub fn run() -> Result<()> {
     let send = apps_tx.clone();
     thread::spawn(move || watch_apps(wanted, send, read_apps));
 
+    // Listen for completed recordings before a restarted call can finish its notes.
+    let words = Words::start(&words_settings)?;
     let (calls_thread, calls_error) = match calls::start(calls.clone()) {
         Ok(started) => (Some(started), None),
         Err(e) => (None, Some(format!("calls: {e:#}"))),
     };
 
-    let words = Words::start(&words_settings)?;
     let mut service = Service {
         mic: None,
         audio,
         state: State {
-            library_version: ipc::LIBRARY_VERSION,
+            library_version: ipc::CLIP_VERSION,
             settings,
             mixer,
             pads,
@@ -511,9 +512,6 @@ impl Service {
         let active = self.audio.as_ref().and_then(|a| a.snapshot().recorder.dir);
         list.retain(|r| Some(&r.dir) != self.call_recording.as_ref() && Some(&r.dir) != active.as_ref());
         self.call(Do::LibraryChanged);
-        // First, or a recording that is levelled as soon as it stops is not seen as a new one.
-        self.sync_words();
-        self.words.new_recordings(&list);
         xdm100_audio::recorder::backfill_analysis(&list, self.state.recorder.recording);
         self.broadcast(&Event::Recordings(list), |_| true);
         if unreadable > 0 {
@@ -656,6 +654,10 @@ impl Service {
         let news: Vec<News> = self.calls.iter().flat_map(|(_, news)| news.try_iter()).collect();
         for news in news {
             match news {
+                News::Activity(activity) => {
+                    self.state.call_activity = activity;
+                    self.broadcast(&Event::State(self.state.clone()), |_| true);
+                }
                 News::Tell { event, often } => self.broadcast(&event, |p| p.meters || !often),
                 News::Started => {
                     self.call_started();
@@ -721,8 +723,7 @@ impl Service {
     /// Passes on what the speech threads did.
     fn sync_words(&mut self) {
         let muted = self.state.mic.as_ref().is_some_and(|m| m.muted);
-        let recording = self.state.recorder.recording || self.call_recording.is_some();
-        self.words.tick(muted, recording);
+        self.words.tick(muted);
         while let Some(event) = self.words.event() {
             self.broadcast(&event, |_| true);
         }
@@ -1033,7 +1034,12 @@ impl Service {
             }
             Request::PlayRecording(path) => {
                 if let Some(audio) = &self.audio {
-                    audio.play_recording(path);
+                    audio.play_recording(path, None);
+                }
+            }
+            Request::PlayClip { file, span } => {
+                if let Some(audio) = &self.audio {
+                    audio.play_recording(Some(file), Some(span));
                 }
             }
             Request::TrashRecording(dir) | Request::DeleteRecording(dir) => {
