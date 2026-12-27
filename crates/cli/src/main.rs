@@ -64,6 +64,10 @@ fn main() -> Result<()> {
     let strs: Vec<&str> = args.iter().map(String::as_str).collect();
     match strs.as_slice() {
         ["service"] => service::run(),
+        ["install-socket"] => {
+            println!("{}", install_socket(&xdm100_core::ipc::socket_path())?);
+            Ok(())
+        }
         ["status"] => print_state(&ask(Request::Get)?),
         ["set", path] => {
             let text = if *path == "-" {
@@ -175,6 +179,45 @@ fn main() -> Result<()> {
         ["firmware", command, flags @ ..] => firmware_command(command, flags),
         _ => bail!("{USAGE}"),
     }
+}
+
+/// socat returns the same exit code for permission denied and connection refused.
+/// Only a refused connection to an actual socket can confirm a leftover socket.
+fn install_socket(path: &Path) -> std::io::Result<&'static str> {
+    use std::{fs, io::ErrorKind, os::unix::{fs::FileTypeExt, net::UnixStream}};
+
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok("absent"),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.file_type().is_socket() => return Err(ErrorKind::InvalidInput.into()),
+        Ok(_) => {}
+    }
+    match UnixStream::connect(path) {
+        Ok(_) => Ok("listening"),
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => Ok("refused"),
+        Err(e) => Err(e),
+    }
+}
+
+#[test]
+fn install_socket_distinguishes_refusal_from_denied_access() {
+    use std::{fs, io::ErrorKind, os::unix::{fs::PermissionsExt, net::UnixListener}};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("xdm100.sock");
+    assert_eq!(install_socket(&path).unwrap(), "absent");
+    let listener = UnixListener::bind(&path).unwrap();
+    assert_eq!(install_socket(&path).unwrap(), "listening");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+    // A privileged test process may still connect despite mode 000.
+    match install_socket(&path) {
+        Err(e) => assert_eq!(e.kind(), ErrorKind::PermissionDenied),
+        Ok(status) => assert_eq!(status, "listening"),
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(listener);
+    assert_eq!(install_socket(&path).unwrap(), "refused");
+    assert_eq!(install_socket(dir.path()).unwrap_err().kind(), ErrorKind::InvalidInput);
 }
 
 /// The commands the window runs. They print their own errors, so a failure only sets the exit code.

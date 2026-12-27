@@ -49,7 +49,7 @@ service_state() {
 
 activity() {
     local runtime=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
-    local unit key value state= pid= result locks current
+    local unit key value state= pid= result locks current socket
     unit=$(service_state) || return 1
     while IFS='=' read -r key value; do
         case $key in
@@ -58,18 +58,9 @@ activity() {
         esac
     done <<< "$unit"
     if [[ $state == inactive && $pid == 0 ]]; then
-        # A stopped service can leave its socket behind. It could also belong
-        # to a manually started daemon, so require confirmation in that case.
-        if [[ -e $runtime/xdm100.sock ]]; then
-            [[ $confirm_stopped == true ]] || return 1
-            cd -- "$runtime" || return 1
-            # Never override a listening daemon, even outside the user unit.
-            if timeout 3s socat -u /dev/null UNIX-CONNECT:xdm100.sock; then
-                return 1
-            else
-                [[ $? == 1 ]] || return 1
-            fi
-        fi
+        # Use the new build even when the installed service predates this check.
+        socket=$(timeout 3s "$target_dir/release/xdm100d" install-socket) || return 1
+        [[ $socket == absent || ( $socket == refused && $confirm_stopped == true ) ]] || return 1
         echo idle
         return
     fi

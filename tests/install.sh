@@ -4,7 +4,7 @@ set -euo pipefail
 source_dir=$(cd "$(dirname "$0")/.." && pwd)
 tree=$(mktemp -d)
 trap 'rm -rf -- "$tree"' EXIT
-mkdir -p "$tree/bin" "$tree/src" "$tree/run" "$tree/home/.local/bin"
+mkdir -p "$tree/bin" "$tree/src/target/release" "$tree/run" "$tree/home/.local/bin"
 cp "$source_dir/install.sh" "$tree/src/"
 for cmd in bash dirname timeout jq; do
     ln -s "$(command -v "$cmd")" "$tree/bin/$cmd"
@@ -25,7 +25,7 @@ case $cmd in
         case $2 in
             show)
                 case $(<"$HOME/phase") in
-                    fresh|stale|standalone) printf 'ActiveState=inactive\nMainPID=0\n' ;;
+                    fresh|stale|probe-*|late-probe-*) printf 'ActiveState=inactive\nMainPID=0\n' ;;
                     unavailable) exit 1 ;;
                     starting) printf 'ActiveState=activating\nMainPID=42\n' ;;
                     no-pid) echo ActiveState=active ;;
@@ -35,8 +35,9 @@ case $cmd in
             enable)
                 case $scenario in
                     late-call) echo call > "$HOME/phase" ;;
-                    late-pending|late-blind|late-legacy) echo "${scenario#late-}" > "$HOME/phase" ;;
+                    late-pending|late-blind|late-legacy|late-probe-*) echo "${scenario#late-}" > "$HOME/phase" ;;
                     late-unknown) echo missing > "$HOME/phase" ;;
+                    late-missing-helper) echo probe-missing > "$HOME/phase" ;;
                     late-lock) echo locked > "$HOME/phase" ;;
                     interrupted) kill -TERM "$PPID" ;;
                 esac ;;
@@ -49,11 +50,19 @@ case $cmd in
             locked) printf 'POSIX READ\nFLOCK WRITE\n' ;;
             lock-error) exit 1 ;;
         esac ;;
+    xdm100d)
+        [[ $* == install-socket ]] || exit 1
+        case $(<"$HOME/phase") in
+            fresh) echo absent ;;
+            stale|late-probe-*) echo refused ;;
+            probe-listening) echo listening ;;
+            probe-denied) echo "Permission denied" >&2; exit 1 ;;
+            probe-timeout) exit 124 ;;
+            probe-invalid) echo unexpected ;;
+            probe-error) echo refused; exit 1 ;;
+            *) exit 1 ;;
+        esac ;;
     socat)
-        if [[ $* == "-u /dev/null UNIX-CONNECT:xdm100.sock" ]]; then
-            [[ $scenario == standalone ]]
-            exit
-        fi
         [[ $PWD == "$XDG_RUNTIME_DIR" && $* == "-t1 - UNIX-CONNECT:xdm100.sock,shut-none" ]] || exit 1
         read -r first && read -r second
         [[ $first == '"get"' && $second == '"list_calls"' ]] || exit 1
@@ -92,6 +101,7 @@ case $cmd in
 esac
 MOCK
 chmod +x "$tree/bin/mock"
+ln -s "$tree/bin/mock" "$tree/src/target/release/xdm100d"
 for cmd in cargo install cmp sudo systemctl socat lslocks; do
     ln -s mock "$tree/bin/$cmd"
 done
@@ -139,9 +149,15 @@ test_case fresh idle new
 touch "$tree/run/xdm100.sock"
 test_case stale unknown
 test_case stale idle new --confirm-stopped
-test_case standalone unknown old --confirm-stopped
+for failure in denied timeout invalid error listening; do
+    test_case "probe-$failure" unknown old --confirm-stopped
+    test_case "late-probe-$failure" unknown new --confirm-stopped
+done
 test_case legacy unknown old --confirm-stopped
 test_case pending busy old --confirm-stopped
 test_case notes busy old --confirm-stopped
 test_case unavailable unknown old --confirm-stopped
+unlink "$tree/src/target/release/xdm100d"
+test_case probe-missing unknown old --confirm-stopped
+test_case late-missing-helper unknown new --confirm-stopped
 echo "$count installer cases passed"
