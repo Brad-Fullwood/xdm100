@@ -199,12 +199,14 @@ impl Live {
         let Some(dir) = self.saved.notes.take() else { return Ok(None) };
         let mut recorder = Recorder::new();
         recorder.voices = true;
-        recorder.resume(&dir)?;
-        let previous = recorder.state().elapsed_secs;
-        if let Err(e) = recorder.restart_gap(missed * FRAMES) {
-            // Only a validated take can become the history link, even if the disk filled at restart.
-            self.saved.kept = Some((dir, previous));
-            self.kept_available = Self::has_kept_notes(&self.saved);
+        let mut previous = None;
+        let resumed = recorder.resume_with_duration(&dir, |secs| previous = Some(secs))
+            .and_then(|()| recorder.restart_gap(missed * FRAMES));
+        if let Err(e) = resumed {
+            if let Some(secs) = previous {
+                self.saved.kept = Some((dir, secs));
+                self.kept_available = Self::has_kept_notes(&self.saved);
+            }
             return Err(e);
         }
         self.saved.notes = Some(dir.clone());
@@ -924,14 +926,84 @@ mod tests {
     }
 
     #[test]
+    fn read_only_notes_keep_one_history_link() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Run the real go_on/end path with private history and a private transcription queue.
+        let Some(name) = std::env::var_os("XDM_READ_ONLY_TRACK") else {
+            let mut failed = vec![];
+            // The writers open the mix first, then the tracks in key order.
+            for name in ["mix.wav", "you.wav"] {
+                let root = tempfile::tempdir()?;
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", "calls::tests::read_only_notes_keep_one_history_link"])
+                    .current_dir(root.path())
+                    .env("XDG_DATA_HOME", root.path())
+                    .env("XDM_READ_ONLY_TRACK", name)
+                    .status()?;
+                if !status.success() || !root.path().join("xdm100/calls.jsonl").is_file() {
+                    failed.push(name);
+                }
+            }
+            assert!(failed.is_empty(), "failed read-only cases: {failed:?}");
+            return Ok(());
+        };
+        assert_eq!(data_dir()?, std::env::current_dir()?.join("xdm100"));
+        fs::create_dir(data_dir()?)?;
+        let dir = tempfile::tempdir_in(data_dir()?)?;
+        let files = synthetic_notes(dir.path())?;
+        // Detect even identical header rewrites when a later track refuses append.
+        for path in &files {
+            fs::File::open(path)?.set_modified(UNIX_EPOCH)?;
+        }
+        let protected = files.iter().find(|path| path.file_name() == Some(&name)).unwrap();
+        fs::set_permissions(protected, fs::Permissions::from_mode(0o444))?;
+        let denied = fs::OpenOptions::new().write(true).open(protected).unwrap_err();
+        assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+        let snapshot = || {
+            let wavs = files.each_ref().map(|path| (fs::read(path).unwrap(), fs::metadata(path).unwrap().modified().unwrap()));
+            (wavs, fs::read(dir.path().join("recording.json")).unwrap())
+        };
+        let before = snapshot();
+        let mut saved = Saved { notes: Some(dir.path().into()), saved_unix: now_unix(), ..Saved::default() };
+        for _ in 0..600 {
+            saved.log.add(false, false);
+        }
+        settings::write(&file("call.json")?, &saved)?;
+        let finished = xdm100_audio::recorder::finished_recordings();
+        let (news, told) = channel();
+        let mut calls = Calls::new(CallSettings::default(), news, channel().0);
+        calls.go_on();
+        assert!(matches!(told.try_recv(), Ok(News::Error(_))));
+        let live = calls.live.as_ref().unwrap();
+        assert!(live.recorder.is_none() && live.saved.notes.is_none());
+        let kept = live.saved.kept.clone();
+        calls.end();
+        calls.end();
+        assert!(snapshot() == before);
+        assert!(finished.try_recv().is_err());
+        let history = past()?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].recording.as_deref(), Some(dir.path()));
+        assert_eq!(kept, Some((dir.path().into(), 0.1)));
+        Ok(())
+    }
+
+    #[test]
     fn failed_restart_keeps_only_validated_notes() -> Result<()> {
         let root = tempfile::tempdir()?;
         let dir = root.path();
         synthetic_notes(dir)?;
+        let locked = tempfile::tempdir()?;
+        synthetic_notes(locked.path())?;
+        let _lock = xdm100_core::recording::lock_recording(locked.path())?;
+        let damaged = tempfile::tempdir()?;
+        let tracks = synthetic_notes(damaged.path())?;
+        fs::write(&tracks[1], b"broken")?;
         let copy = tempfile::tempdir()?;
         fs::copy(dir.join("recording.json"), copy.path().join("recording.json"))?;
         fs::create_dir(dir.join("recording.part"))?;
-        for path in [copy.path(), dir] {
+        for path in [copy.path(), locked.path(), damaged.path(), dir] {
             let mut live = Live::new(Saved { notes: Some(path.into()), ..Saved::default() });
             assert!(live.resume_notes(10).is_err());
             assert!(live.recorder.is_none() && live.saved.notes.is_none());

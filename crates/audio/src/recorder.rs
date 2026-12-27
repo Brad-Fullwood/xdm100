@@ -385,6 +385,11 @@ impl Recorder {
 
     /// Go on with a recording that was cut off, for example by a restart.
     pub fn resume(&mut self, dir: &Path) -> Result<()> {
+        self.resume_with_duration(dir, |_| {})
+    }
+
+    /// Report the original duration once the entire take is validated, even if it cannot be opened for writing.
+    pub fn resume_with_duration(&mut self, dir: &Path, validated: impl FnOnce(f64)) -> Result<()> {
         let directory = lock_recording(dir)?;
         let entry = load(dir)?;
         // As in library(), a copied entry cannot speak for the original.
@@ -405,6 +410,11 @@ impl Recorder {
             };
             anyhow::ensure!(path != &entry.mix_file && keys.insert(key, path).is_none(), "Repeated recording track");
             anyhow::ensure!(resume_frames(path)? == length, "Recording tracks have different lengths");
+        }
+        validated(f64::from(length) / SAMPLE_RATE as f64);
+        // Hound rewrites the header on drop. Check write access to every file before opening the first writer.
+        for path in std::iter::once(&entry.mix_file).chain(keys.values().copied()) {
+            File::options().read(true).write(true).open(path)?;
         }
         let mix_writer = WavWriter::append(&entry.mix_file)?;
         let mut track_writers = BTreeMap::new();
