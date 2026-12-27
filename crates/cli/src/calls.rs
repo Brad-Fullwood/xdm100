@@ -329,6 +329,14 @@ fn write(recorder: &mut Recorder, tracks: &[Vec<f32>; 2]) {
     recorder.push_mix(&stereo(&mix));
 }
 
+fn resume_notes(dir: &Path, missed: usize) -> Result<Recorder> {
+    let mut recorder = Recorder::new();
+    recorder.voices = true;
+    recorder.resume(dir)?;
+    recorder.restart_gap(missed * FRAMES)?;
+    Ok(recorder)
+}
+
 struct Calls {
     settings: CallSettings,
     muted: Muted,
@@ -395,11 +403,8 @@ impl Calls {
         let notes = saved.notes.take();
         let (mut live, missed) = taken_up(saved, away);
         if let Some(dir) = notes {
-            let mut recorder = Recorder::new();
-            recorder.voices = true;
-            match recorder.resume(&dir) {
-                Ok(()) => {
-                    (0..missed).for_each(|_| write(&mut recorder, &[vec![0.0; FRAMES], vec![0.0; FRAMES]]));
+            match resume_notes(&dir, missed) {
+                Ok(recorder) => {
                     live.saved.notes = Some(dir.clone());
                     live.recorder = Some(recorder);
                     self.tell(News::Recording(Some(dir)));
@@ -892,6 +897,46 @@ mod tests {
         fs::remove_file(&path).unwrap();
         let read: Vec<PastCall> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
         assert_eq!(read.iter().map(|c| c.started_unix).collect::<Vec<_>>(), [7]);
+    }
+
+    #[test]
+    fn restart_marks_the_gap_and_keeps_the_tracks_in_step() -> Result<()> {
+        use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let files = ["mix.wav", "you.wav", "them.wav"].map(|name| dir.join(name));
+        for file in &files {
+            let spec = WavSpec { channels: 1, sample_rate: 48000, bits_per_sample: 16, sample_format: SampleFormat::Int };
+            let mut wav = WavWriter::create(file, spec)?;
+            for _ in 0..FRAMES {
+                wav.write_sample(123i16)?;
+            }
+            wav.finalize()?;
+        }
+        let meta = serde_json::json!({
+            "id": "rec-1", "name": "Synthetic", "dir": dir, "mix_file": files[0], "track_files": files[1..],
+            "created_unix": 1, "duration_secs": 0.0, "tracks": "multi", "sample_rate": 48000,
+        });
+        fs::write(dir.join("recording.json"), meta.to_string())?;
+        let (_, missed) = taken_up(Saved::default(), Duration::from_secs(90));
+        let mut rec = resume_notes(dir, missed)?;
+        let saved = xdm100_audio::recorder::load(dir)?;
+        write(&mut rec, &[vec![0.5; FRAMES], vec![0.5; FRAMES]]);
+        let entry = rec.stop(false)?.unwrap();
+        let lengths = files.each_ref().map(|f| WavReader::open(f).unwrap().duration() as usize);
+        eprintln!("reported {} s, saved {lengths:?} frames, marks {:?}", entry.duration_secs, saved.markers);
+        assert_eq!(lengths, [302 * FRAMES; 3]);
+        assert_eq!(entry.duration_secs, 30.2);
+        assert_eq!(saved.markers[0].time_secs, 0.1);
+        assert!(saved.markers[0].label.contains("30 s") && saved.markers[0].label.contains("missing"));
+        for file in files {
+            let mut wav = WavReader::open(file)?;
+            let mut samples = wav.samples::<i16>();
+            assert!(samples.by_ref().take(FRAMES).all(|s| s.unwrap() == 123));
+            assert!(samples.by_ref().take(300 * FRAMES).all(|s| s.unwrap() == 0));
+            assert!(samples.all(|s| s.unwrap() > 0));
+        }
+        Ok(())
     }
 
     #[test]

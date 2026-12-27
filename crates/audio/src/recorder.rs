@@ -1,4 +1,7 @@
 //! Non-blocking stereo and multitrack WAV recorder + built-in audition player.
+#[cfg(test)]
+mod lab;
+
 use crate::{
     dsp::SAMPLE_RATE,
     export::{Limiter, Loudness, gain_towards},
@@ -12,7 +15,7 @@ use std::{
     fs::File,
     io::BufWriter,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel}},
+    sync::{Arc, Mutex, mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel}},
     thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -36,6 +39,7 @@ pub fn load(dir: &Path) -> Result<RecordingEntry> {
 enum RecMsg {
     Mix(Vec<[f32; 2]>),
     Track(String, Vec<[f32; 2]>),
+    Gap(usize),
     Stop,
 }
 
@@ -88,6 +92,19 @@ impl ActiveSession {
                             note(write_frames(w, &frames));
                         }
                     }
+                    RecMsg::Gap(mut left) => {
+                        // One command keeps all files in step. Sending every slot separately
+                        // can overflow the live audio queue during a long restart.
+                        let silence = vec![[0.0; 2]; SAMPLE_RATE as usize];
+                        while left > 0 {
+                            let frames = &silence[..left.min(silence.len())];
+                            for w in tracks.values_mut().chain([&mut mix]) {
+                                note(write_frames(w, frames).and_then(|_| w.flush()));
+                            }
+                            left -= frames.len();
+                        }
+                        unsaved = 0;
+                    }
                     RecMsg::Stop => break,
                 }
                 // A crash loses no more than the last second.
@@ -109,7 +126,7 @@ impl ActiveSession {
     /// Finalises the files. See [`Recorder::stop`].
     fn finish(mut self, auto_level: bool) -> Result<Option<RecordingEntry>> {
         let _ = self.tx.send(RecMsg::Stop);
-        let failed = self.worker.join().ok().flatten();
+        let failed = self.worker.join().unwrap_or_else(|_| Some("The recording writer stopped unexpectedly".into()));
         // Deleted while it was made: saving the entry would put an empty folder back.
         if !self.entry.dir.join("recording.json").exists() {
             return Ok(None);
@@ -125,8 +142,13 @@ impl ActiveSession {
             saved?;
         }
         let entry = self.entry.clone();
+        let complete = failed.is_none() && self.frames_written > 0;
         thread::spawn(move || {
+            let dir = self.entry.dir.clone();
             if analyse_recording(self.entry, auto_level).is_ok() {
+                if complete && let Some(tx) = FINISHED.lock().unwrap().as_ref() {
+                    let _ = tx.send(dir);
+                }
                 recordings_changed();
             }
         });
@@ -300,8 +322,21 @@ impl Recorder {
 
     /// Go on with a recording that was cut off, for example by a restart.
     pub fn resume(&mut self, dir: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
         let directory = lock_recording(dir)?;
         let entry = load(dir)?;
+        // As in library(), a copied entry cannot speak for the original.
+        // Check every target before opening even the first WAV for writing.
+        anyhow::ensure!(
+            entry.dir == dir && entry.mix_file == dir.join("mix.wav")
+                && entry.track_files.iter().all(|path| path.parent() == Some(dir)),
+            "The recording metadata points to another folder. Its audio was left untouched."
+        );
+        for path in entry.track_files.iter().chain([&entry.mix_file]) {
+            let meta = path.symlink_metadata()?;
+            anyhow::ensure!(meta.is_file() && meta.nlink() == 1, "Cannot resume a linked recording");
+        }
         let mix_writer = WavWriter::append(&entry.mix_file)?;
         let mut track_writers = BTreeMap::new();
         for path in &entry.track_files {
@@ -309,6 +344,27 @@ impl Recorder {
             track_writers.insert(key, WavWriter::append(path)?);
         }
         self.active = Some(ActiveSession::new(entry, directory, mix_writer, track_writers, self.most));
+        Ok(())
+    }
+
+    /// The last call checkpoint can be older than the WAV. Only the length of the
+    /// placeholder is known. Save the warning before allowing any more writes.
+    pub fn restart_gap(&mut self, frames: usize) -> Result<()> {
+        let session = self.active.as_mut().context("Nothing is being recorded")?;
+        anyhow::ensure!(session.frames_written + frames as u64 <= session.room, "No room for the restart gap");
+        let time_secs = session.frames_written as f64 / SAMPLE_RATE as f64;
+        let label = if frames == 0 {
+            "Recording interrupted · gap unknown".into()
+        } else {
+            let seconds = frames as f64 / SAMPLE_RATE as f64;
+            format!("Audio missing at restart · {seconds} s of placeholder silence")
+        };
+        session.entry.markers.push(Marker { time_secs, label });
+        save_recording_meta(&session.entry).context("Could not mark the interruption")?;
+        if frames > 0 {
+            session.tx.send(RecMsg::Gap(frames)).context("The recorder stopped")?;
+            session.frames_written += frames as u64;
+        }
         Ok(())
     }
 
@@ -583,6 +639,16 @@ impl AuditionPlayer {
 /// decide when to send the recordings list again.
 static ANALYSIS_GENERATION: AtomicU64 = AtomicU64::new(0);
 static BACKFILL_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// The service has one transcription queue. Only finalising a new recording
+/// reports its path here, never a Library scan or analysis of an older file.
+static FINISHED: Mutex<Option<Sender<PathBuf>>> = Mutex::new(None);
+
+pub fn finished_recordings() -> Receiver<PathBuf> {
+    let (tx, rx) = channel();
+    *FINISHED.lock().unwrap() = Some(tx);
+    rx
+}
 
 pub fn analysis_generation() -> u64 {
     ANALYSIS_GENERATION.load(Ordering::SeqCst)
@@ -974,6 +1040,39 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_restart_gap_does_not_invent_a_duration() {
+        let wav = Temp::new("unknown-gap", &tone(0.1, 1));
+        let entry = proof_entry(&wav, "Interrupted");
+        let mut rec = Recorder::new();
+        rec.resume(&entry.dir).unwrap();
+        rec.restart_gap(0).unwrap();
+        let saved = load(&entry.dir).unwrap();
+        assert_eq!(saved.markers[0].time_secs, 1.0);
+        assert!(saved.markers[0].label.contains("unknown"));
+        assert_eq!(rec.state().elapsed_secs, 1.0);
+    }
+
+    #[test]
+    fn a_copied_entry_cannot_resume_over_the_original() {
+        let wav = Temp::new("original", &tone(0.1, 1));
+        let entry = proof_entry(&wav, "Original");
+        let copy = tempfile::tempdir().unwrap();
+        let meta = copy.path().join("recording.json");
+        std::fs::copy(entry.dir.join("recording.json"), &meta).unwrap();
+        let mut rec = Recorder::new();
+        assert!(rec.resume(copy.path()).is_err());
+        // Correcting only the directory would still append to the other take.
+        let copy_entry = RecordingEntry { dir: copy.path().into(), ..entry };
+        save_recording_meta(&copy_entry).unwrap();
+        assert!(rec.resume(copy.path()).is_err());
+        let mix_file = copy.path().join("mix.wav");
+        std::fs::hard_link(&copy_entry.mix_file, &mix_file).unwrap();
+        save_recording_meta(&RecordingEntry { mix_file, ..copy_entry }).unwrap();
+        assert!(rec.resume(copy.path()).is_err());
+        assert!(!rec.is_recording());
+    }
+
+    #[test]
     fn a_recording_that_was_cut_off_gets_its_length_back() {
         let wav = Temp::new("proof-cut", &tone(0.1, 3));
         let entry = proof_entry(&wav, "Cut off");
@@ -1046,13 +1145,12 @@ mod tests {
         assert_eq!((secs(&entry.mix_file), secs(&second.0)), (3.0, 2.0));
     }
 
-    // Run it with XDM_SMALL_DISK set to a folder on a disk of 2 MB, for example inside
-    // `bwrap --dev-bind / / --size 2097152 --tmpfs /tmp/xdm-small`.
+    // tests/recordings.sh supplies a private 2 MiB filesystem.
     #[test]
     #[ignore = "needs a small disk"]
     fn a_full_disk_is_told() {
-        let dir = PathBuf::from(std::env::var_os("XDM_SMALL_DISK").unwrap()).join("rec-1");
-        let wav = Temp(dir.join("mix.wav"));
+        let root = tempfile::tempdir_in(std::env::var_os("XDM_SMALL_DISK").unwrap()).unwrap();
+        let wav = Temp(root.path().join("rec-1/mix.wav"));
         write_wav_stereo(&wav.0, &tone(0.1, 1), 48_000, 24).unwrap();
         let entry = proof_entry(&wav, "Full");
         let mut rec = Recorder::new();
@@ -1070,11 +1168,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes a file of an hour"]
+    #[ignore = "writes an hour of audio, set TMPDIR to a disk with 2 GiB free"]
     fn an_hour_long_call_needs_little_memory() {
-        let dir = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/xdm100-long");
-        std::fs::create_dir_all(&dir).unwrap();
-        let mix = dir.join("mix.wav");
+        let dir = tempfile::tempdir().unwrap();
+        let mix = dir.path().join("mix.wav");
         let spec = WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 24, sample_format: SampleFormat::Int };
         let mut out = WavWriter::create(&mix, spec).unwrap();
         for [s, _] in std::iter::repeat_n(tone(0.01, 1), 3600).flatten() {
@@ -1095,7 +1192,6 @@ mod tests {
         rec.seek(3000.0);
         play(&mut rec, 48_000);
         println!("50 minutes in and a second played after {:?}, {}", started.elapsed(), memory());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
