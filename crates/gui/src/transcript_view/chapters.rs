@@ -4,7 +4,14 @@ use super::{InputField, Look, MicApp, Place, Reading, RecordingEntry, Shown, Tra
 use anyhow::{Result, ensure};
 use gpui::{Context, Div, ListOffset, Window, div, prelude::*, px};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::Path, rc::Rc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Seek,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Instant,
+};
 use xdm100_core::{
     recording::{lock_recording, recordings_dir},
     transcript::{LONG_PAUSE, edited_len, retained_frames},
@@ -26,8 +33,7 @@ pub(crate) struct Chapters {
     pending: Option<Rc<()>>,
     draft: Option<(String, String)>,
     message: Option<String>,
-    #[cfg(test)]
-    pub root: Option<std::path::PathBuf>,
+    audio: Option<Audio>,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -74,12 +80,52 @@ fn bookmarks(root: &Path, entry: &RecordingEntry, change: Option<(Bookmarks, Str
     Ok(saved)
 }
 
-fn frames(entry: &RecordingEntry, span: [f64; 2]) -> Option<[usize; 2]> {
-    let [a, b] = span.map(|t| (t * f64::from(entry.sample_rate)) as usize);
-    (a < b && b <= u32::MAX as usize).then_some([a, b])
+/// A transcript can extend beyond the last sample. Use the same header and
+/// frame rounding as WavFrames and the streaming exporter, not recording.json.
+struct Audio {
+    id: String,
+    mix_file: PathBuf,
+    sample_rate: u32,
+    len: usize,
 }
 
-fn link(entry: &RecordingEntry, span: [f64; 2], ((r, i), (s, j)): Selection) -> Option<String> {
+impl Audio {
+    fn read(root: &Path, entry: &RecordingEntry) -> Result<Self> {
+        let path = &entry.mix_file;
+        ensure!(entry.dir.parent() == Some(root) && fs::symlink_metadata(&entry.dir)?.is_dir());
+        ensure!(path.parent() == Some(&entry.dir) && fs::symlink_metadata(path)?.is_file());
+        let wav = hound::WavReader::open(path)?;
+        let spec = wav.spec();
+        ensure!((1..=768_000).contains(&spec.sample_rate) && matches!(spec.channels, 1 | 2));
+        ensure!(matches!(
+            (spec.sample_format, spec.bits_per_sample),
+            (hound::SampleFormat::Float, 32) | (hound::SampleFormat::Int, 16 | 24 | 32)
+        ));
+        let len = wav.duration() as usize;
+        let bytes = u64::from(wav.len()) * u64::from(spec.bits_per_sample / 8);
+        let mut file = wav.into_inner();
+        ensure!(file.stream_position()? + bytes <= file.get_ref().metadata()?.len());
+        Ok(Self { id: entry.id.clone(), mix_file: path.clone(), sample_rate: spec.sample_rate, len })
+    }
+
+    fn bound(&self, [start, end]: [f64; 2]) -> Option<[f64; 2]> {
+        frames(self, [start, end])?;
+        let rate = f64::from(self.sample_rate);
+        let mut eof = self.len as f64 / rate;
+        // The IPC takes seconds. Dividing and flooring again must not lose the last frame.
+        if (eof * rate) < self.len as f64 {
+            eof = eof.next_up();
+        }
+        Some([start, end.min(eof)])
+    }
+}
+
+fn frames(entry: &Audio, span: [f64; 2]) -> Option<[usize; 2]> {
+    let [a, b] = span.map(|t| ((t * f64::from(entry.sample_rate)) as usize).min(entry.len));
+    (a < b).then_some([a, b])
+}
+
+fn link(entry: &Audio, span: [f64; 2], ((r, i), (s, j)): Selection) -> Option<String> {
     let id = &entry.id;
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return None;
@@ -88,7 +134,7 @@ fn link(entry: &RecordingEntry, span: [f64; 2], ((r, i), (s, j)): Selection) -> 
     Some(format!("xdm100:{id}:{}:{a}:{b}:{r}:{i}:{s}:{j}", entry.sample_rate))
 }
 
-fn resolve(text: &Transcript, entry: &RecordingEntry, raw: &str) -> Option<Selection> {
+fn resolve(text: &Transcript, entry: &Audio, raw: &str) -> Option<Selection> {
     let mut fields = raw.rsplit(':');
     let mut index = || fields.next()?.parse::<usize>().ok();
     let (j, s, i, r) = (index()?, index()?, index()?, index()?);
@@ -104,7 +150,7 @@ fn resolve(text: &Transcript, entry: &RecordingEntry, raw: &str) -> Option<Selec
 
 /// A second speaker's paragraph can start before the first has finished. Split
 /// only when *all* later words start after the pause. Edited pauses still count.
-fn timeline(text: &Transcript, entry: &RecordingEntry) -> Vec<Chapter> {
+fn timeline(text: &Transcript, entry: &Audio) -> Vec<Chapter> {
     let words: Vec<_> =
         text.said.iter().enumerate().flat_map(|(r, row)| row.words.iter().enumerate().map(move |(i, word)| ((r, i), word))).collect();
     let mut earliest = f64::INFINITY;
@@ -134,12 +180,27 @@ fn timeline(text: &Transcript, entry: &RecordingEntry) -> Vec<Chapter> {
 }
 
 impl MicApp {
+    fn clip_audio(&self) -> Option<&Audio> {
+        let audio = self.reading.chapters.audio.as_ref()?;
+        let entry = self.recording()?;
+        (entry.id == audio.id && entry.mix_file == audio.mix_file).then_some(audio)
+    }
+
+    pub(crate) fn clip_span(&self) -> Option<[f64; 2]> {
+        self.clip_audio()?.bound(self.reading.selection()?)
+    }
+
+    pub(crate) fn clip_bounds(&self) -> Option<(usize, u32)> {
+        let audio = self.clip_audio()?;
+        Some((audio.len, audio.sample_rate))
+    }
+
     fn time_link(&self) -> Option<String> {
         let reading = &self.reading;
         if reading.shown != Shown::Everything {
             return None;
         }
-        link(self.recording()?, reading.selection()?, reading.chosen?)
+        link(self.clip_audio()?, reading.selection()?, reading.chosen?)
     }
 
     pub(crate) fn clip_label(&self) -> Option<String> {
@@ -167,7 +228,7 @@ impl MicApp {
     }
 
     fn follow_link(&mut self, raw: &str) {
-        let (Some(text), Some(entry)) = (&self.reading.transcript, self.recording()) else { return };
+        let (Some(text), Some(entry)) = (&self.reading.transcript, self.clip_audio()) else { return };
         let Some((from, to)) = resolve(text, entry, raw) else {
             self.reading.chapters.message = Some("This link does not match the open transcript.".into());
             return;
@@ -192,6 +253,13 @@ impl MicApp {
         self.bookmark_io(Some((saved, key, label)), cx);
     }
 
+    pub(super) fn load_chapters(&mut self, cx: &mut Context<Self>) {
+        self.reading.chapters = Chapters::default();
+        if self.reading.transcript.is_some() {
+            self.bookmark_io(None, cx);
+        }
+    }
+
     fn bookmark_io(&mut self, change: Option<(Bookmarks, String, String)>, cx: &mut Context<Self>) {
         let Some(entry) = self.recording().cloned() else { return };
         let state = &mut self.reading.chapters;
@@ -203,17 +271,51 @@ impl MicApp {
         state.message = None;
         let root = recordings_dir();
         #[cfg(test)]
-        let root = state.root.clone().map(Ok).unwrap_or(root);
+        let root = self.reading.library_root.clone().map(Ok).unwrap_or(root);
         let saving = change.is_some();
-        let work = cx.background_spawn(async move { bookmarks(&root?, &entry, change) });
+        #[cfg(test)]
+        let mock = self.reading.mock_frames;
+        let work = cx.background_spawn(async move {
+            let audio = if saving {
+                None
+            } else {
+                let read = || Audio::read(root.as_ref().ok()?, &entry).ok();
+                #[cfg(test)]
+                let read = || {
+                    mock.map(|len| Audio { id: entry.id.clone(), mix_file: entry.mix_file.clone(), sample_rate: entry.sample_rate, len })
+                        .or_else(read)
+                };
+                read()
+            };
+            let saved = root.and_then(|root| bookmarks(&root, &entry, change));
+            (audio, saved, entry)
+        });
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            let (audio, result, entry) = work.await;
             let _ = this.update(cx, |app, cx| {
+                let same = app.recording().is_some_and(|e| e.dir == entry.dir && e.id == entry.id && e.mix_file == entry.mix_file);
                 let state = &mut app.reading.chapters;
                 if !state.pending.as_ref().is_some_and(|n| Rc::ptr_eq(n, &token)) {
                     return;
                 }
+                if !same {
+                    *state = Chapters::default();
+                    cx.notify();
+                    return;
+                }
                 state.pending = None;
+                if !saving {
+                    state.audio = audio;
+                    if state.open {
+                        state.timeline = app
+                            .reading
+                            .transcript
+                            .as_ref()
+                            .zip(state.audio.as_ref())
+                            .map(|(text, audio)| timeline(text, audio))
+                            .unwrap_or_default();
+                    }
+                }
                 match result {
                     Ok(saved) => {
                         state.saved = Some(saved);
@@ -234,27 +336,30 @@ impl MicApp {
 
     pub(super) fn toggle_chapters(&mut self, cx: &mut Context<Self>) {
         self.reading.chapters.open ^= true;
-        if self.reading.chapters.open
-            && let (Some(text), Some(entry)) = (&self.reading.transcript, self.recording())
-        {
-            self.reading.chapters.timeline = timeline(text, entry);
-            self.bookmark_io(None, cx);
+        if self.reading.chapters.open {
+            if let (Some(text), Some(audio)) = (&self.reading.transcript, self.clip_audio()) {
+                self.reading.chapters.timeline = timeline(text, audio);
+            }
+            if self.reading.chapters.saved.is_none() || self.clip_audio().is_none() {
+                self.bookmark_io(None, cx);
+            }
         }
         cx.notify();
     }
 
     pub(crate) fn clip_preview(&self) -> Option<String> {
         let entry = self.recording()?;
-        let span = self.reading.selection()?;
-        let [a, b] = frames(entry, span)?;
-        let rate = entry.sample_rate;
+        let audio = self.clip_audio()?;
+        let span = self.clip_span()?;
+        let [a, b] = frames(audio, span)?;
+        let rate = audio.sample_rate;
         let label = self.clip_label().unwrap_or_else(|| entry.name.clone());
         let cuts = self.clip_cuts(span);
         let kept: usize = cuts.as_ref().map_or(0, |cuts| retained_frames(b, rate, cuts).map(|r| r.len()).sum());
         let output = cuts.as_ref().map_or(0, |cuts| edited_len(b, rate, cuts));
         // Intersect with the original selection. The two temporary trims are not user edits.
         let mut removed = self.reading.cuts().iter().filter_map(|cut| {
-            let [from, to] = frames(entry, [cut[0].max(span[0]), cut[1].min(span[1])])?;
+            let [from, to] = frames(audio, [cut[0].max(span[0]), cut[1].min(span[1])])?;
             Some(format!("{from}..{to}"))
         });
         let mut ranges = removed.by_ref().take(3).collect::<Vec<_>>();
@@ -325,6 +430,9 @@ pub(super) fn panel(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> 
     if state.pending.is_some() {
         panel = panel.child(note("Updating bookmarks…"));
     }
+    if state.pending.is_none() && app.clip_audio().is_none() {
+        return Some(panel.child(note("Could not read the recording’s WAV header. Reopen Chapters to retry.")));
+    }
     Some(panel.child(note(app.clip_preview().unwrap_or_else(|| "Pick a chapter or select words to preview a clip.".into()))))
 }
 
@@ -333,23 +441,8 @@ mod tests {
     use super::*;
     use xdm100_core::words::{Said, Word};
 
-    fn entry() -> RecordingEntry {
-        RecordingEntry {
-            id: "rec-42".into(),
-            name: "Orchard".into(),
-            dir: "/private/take".into(),
-            mix_file: "/private/mix.wav".into(),
-            track_files: vec![],
-            created_unix: 42,
-            duration_secs: 3600.,
-            tracks: Default::default(),
-            sample_rate: 48_000,
-            markers: vec![],
-            voice_file: None,
-            loudness: None,
-            levelled_db: None,
-            peaks: vec![],
-        }
+    fn entry() -> Audio {
+        Audio { id: "rec-42".into(), mix_file: "/private/mix.wav".into(), sample_rate: 48_000, len: 3600 * 48_000 }
     }
 
     fn word(start: f64, end: f64) -> Word {
@@ -373,6 +466,15 @@ mod tests {
         assert_eq!(chapters[1].link, "xdm100:rec-42:48000:960000:960001:2:0:2:0");
         assert_eq!(resolve(&text, &entry, &chapters[1].link), Some(((2, 0), (2, 0))));
         assert!(frames(&entry, [1., 1.000_001]).is_none());
+    }
+
+    #[test]
+    fn wav_bounds_preserve_the_last_frame_when_seconds_round_down() {
+        let mut audio = entry();
+        audio.len = 27;
+        let span = audio.bound([26.5 / 48_000., 0.1]).unwrap();
+        assert_eq!(frames(&audio, span), Some([26, 27]));
+        assert_eq!(edited_len(audio.len, audio.sample_rate, &[[0., span[0]], [span[1], 1.]]), 1);
     }
 
     #[test]

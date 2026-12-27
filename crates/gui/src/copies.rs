@@ -28,6 +28,8 @@ type Jobs = BTreeMap<PathBuf, Job>;
 pub(crate) struct Copies {
     pub text: Jobs,
     pub audio: Jobs,
+    #[cfg(test)]
+    pub suggested: Option<String>,
 }
 
 impl Copies {
@@ -63,12 +65,11 @@ impl Copies {
 }
 
 impl MicApp {
-    /// Only this copy trims the ends. A RIFF file has at most u32::MAX frames,
-    /// even when the saved duration is stale. The exporter clamps to the actual EOF.
+    /// Only this copy trims the ends. Use the same WAV bounds as the preview.
     pub(crate) fn clip_cuts(&self, [start, end]: [f64; 2]) -> Option<Vec<[f64; 2]>> {
-        let rate = self.recording()?.sample_rate;
+        let (len, rate) = self.clip_bounds()?;
         let cuts = leave_out(self.reading.cuts(), &[[0., start], [end, f64::from(u32::MAX)]]);
-        let any = rate > 0 && retained_frames(u32::MAX as usize, rate, &cuts).next().is_some();
+        let any = retained_frames(len, rate, &cuts).next().is_some();
         any.then_some(cuts)
     }
 
@@ -97,7 +98,7 @@ impl MicApp {
         };
         let cuts = self.reading.cuts().to_vec();
         if let Some(span) = span
-            && (self.reading.selection() != Some(span) || self.clip_cuts(span).is_none())
+            && (self.clip_span() != Some(span) || self.clip_cuts(span).is_none())
         {
             return;
         }
@@ -107,7 +108,7 @@ impl MicApp {
                 return;
             }
             let unchanged = app.copy_ready() && app.selected_recording.as_ref() == Some(&dir)
-                && (span.is_none() || (app.reading.selection() == span && app.clip_label() == label))
+                && (span.is_none() || (app.clip_span() == span && app.clip_label() == label))
                 && app.reading.cuts() == cuts && app.recording().is_some_and(|entry| match &source {
                     CopySource::Audio { file, .. } => &entry.mix_file == file,
                     CopySource::Text { dir, .. } => &entry.dir == dir,

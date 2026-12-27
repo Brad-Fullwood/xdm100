@@ -8276,6 +8276,7 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
+ "hound",
  "image",
  "jiff",
  "serde",

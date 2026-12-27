@@ -1649,6 +1649,7 @@ fn open_transcript(cx: &mut TestAppContext) -> (Entity<MicApp>, Sent, &mut Visua
     let (app, sent, cx) = open(cx, OLD, Page::Recordings);
     app.update(cx, |app, cx| {
         app.receive(Update::Service(Event::Recordings(vec![recording("one", 1)])), cx);
+        app.reading.mock_frames = Some(60 * 48_000);
         let answer = Event::Transcript { dir: "/recordings/one".into(), transcript: Some(transcript()) };
         app.receive(Update::Service(answer), cx);
     });

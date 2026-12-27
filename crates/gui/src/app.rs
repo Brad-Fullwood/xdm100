@@ -851,7 +851,7 @@ impl MicApp {
                     self.openings.remove(&dir);
                     self.to_do.remove(&dir);
                 }
-                self.receive_transcript(dir, transcript);
+                self.receive_transcript(dir, transcript, cx);
             }
             Update::Service(Event::FoundSaid(found)) => {
                 self.find_hears(&found);
@@ -1383,6 +1383,9 @@ impl MicApp {
         let suggested = format!("{}.{extension}", label.unwrap_or(&entry.name).replace(['/', ':'], "-"));
         let home = std::env::var_os("HOME").map_or_else(|| entry.dir.clone(), PathBuf::from);
         let folder = Some(home.join("Music")).filter(|m| m.is_dir()).unwrap_or(home);
+        // GPUI's test picker retains only the directory.
+        #[cfg(test)]
+        { self.copies.suggested = Some(suggested.clone()); }
         let answer = cx.prompt_for_new_path(&folder, Some(&suggested));
         cx.spawn(async move |this, cx| {
             let result = answer.await;

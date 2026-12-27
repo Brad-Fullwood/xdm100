@@ -33,13 +33,17 @@ fn fixture(root: &std::path::Path) -> RecordingEntry {
 }
 
 fn load(app: &Entity<MicApp>, cx: &mut VisualTestContext, entry: &RecordingEntry, text: Transcript) {
+    load_with_audio(app, cx, entry, text, Some(3600 * 48_000));
+}
+
+fn load_with_audio(app: &Entity<MicApp>, cx: &mut VisualTestContext, entry: &RecordingEntry, text: Transcript, mock: Option<usize>) {
     app.update(cx, |app, cx| {
         app.receive(Update::Service(Event::Recordings(vec![entry.clone()])), cx);
+        app.reading.library_root = Some(entry.dir.parent().unwrap().to_owned());
+        app.reading.mock_frames = mock;
         app.receive(Update::Service(Event::Transcript { dir: entry.dir.clone(), transcript: Some(text) }), cx);
-        app.reading.chapters.root = Some(entry.dir.parent().unwrap().to_owned());
     });
     cx.run_until_parked();
-    click(cx, "chapters");
 }
 
 #[gpui::test]
@@ -55,6 +59,7 @@ fn rename_reopen_and_export_the_last_word_at_its_original_frames(cx: &mut TestAp
     text.cuts = vec![[3., 9.], [3599.8, 3599.9]];
     let (app, sent, cx) = open(cx, OLD, Page::Recordings);
     load(&app, cx, &entry, text.clone());
+    click(cx, "chapters");
     requests(&sent);
     click(cx, "chapter-list");
     click(cx, "chapter-list-2");
@@ -75,6 +80,7 @@ fn rename_reopen_and_export_the_last_word_at_its_original_frames(cx: &mut TestAp
 
     app.update(cx, |app, cx| app.select_recording(None, cx));
     load(&app, cx, &entry, text);
+    click(cx, "chapters");
     requests(&sent);
     click(cx, "bookmarks");
     click(cx, "bookmarks-0");
@@ -111,6 +117,7 @@ fn stale_bookmarks_and_foreign_files_are_never_replaced(cx: &mut TestAppContext)
     let path = entry.dir.join("bookmarks.json");
     let (app, sent, cx) = open(cx, OLD, Page::Recordings);
     load(&app, cx, &entry, transcript());
+    click(cx, "chapters");
     requests(&sent);
     click(cx, "chapter-list");
     click(cx, "chapter-list-0");
@@ -137,6 +144,7 @@ fn bookmark_a_search_hit_and_reject_a_rename_during_export(cx: &mut TestAppConte
     let entry = fixture(root.path());
     let (app, sent, cx) = open(cx, OLD, Page::Recordings);
     load(&app, cx, &entry, transcript());
+    click(cx, "chapters");
     requests(&sent);
     click(cx, "search-words");
     cx.simulate_input("first point");
@@ -161,4 +169,148 @@ fn bookmark_a_search_hit_and_reject_a_rename_during_export(cx: &mut TestAppConte
     cx.run_until_parked();
     assert!(requests(&sent).is_empty());
     app.read_with(cx, |app, _| assert_eq!(app.clip_label().as_deref(), Some("Seedlings")));
+}
+
+fn two_seconds(root: &std::path::Path) -> RecordingEntry {
+    let mut entry = fixture(root);
+    entry.duration_secs = 0.5;
+    entry.sample_rate = 44_100;
+    xdm100_core::recording::save_recording_meta(&entry).unwrap();
+    let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut wav = hound::WavWriter::create(&entry.mix_file, spec).unwrap();
+    for _ in 0..192_000 {
+        wav.write_sample(0i16).unwrap();
+    }
+    wav.finalize().unwrap();
+    entry
+}
+
+fn ending(start: f64) -> Transcript {
+    let words = vec![Word { start, end: 2.2, text: "Pear".into() }];
+    Transcript { said: vec![Said { who: None, words }], cuts: vec![] }
+}
+
+#[gpui::test]
+fn wav_bounds_override_stale_rate_and_duration(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let entry = two_seconds(root.path());
+    let before = std::fs::read(&entry.mix_file).unwrap();
+    let (app, sent, cx) = open(cx, OLD, Page::Recordings);
+    load_with_audio(&app, cx, &entry, ending(1.9), None);
+    requests(&sent);
+    click(cx, "chapters");
+    click(cx, "chapter-list");
+    click(cx, "chapter-list-0");
+    app.read_with(cx, |app, _| {
+        let preview = app.clip_preview().unwrap();
+        assert!(preview.contains("frames 91200..96000 at 48000 Hz · Edited copy 4800 frames"), "{preview}");
+    });
+    click(cx, "copy-time-link");
+    assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "xdm100:rec-42:48000:91200:96000:0:0:0:0");
+    click(cx, "play-from");
+    assert_eq!(requests(&sent), [Request::PlayClip { file: entry.mix_file.clone(), span: [1.9, 2.] }]);
+    click(cx, "save-clip");
+    cx.simulate_new_path_selection(|_| Some("/copies/Ending.wav".into()));
+    cx.run_until_parked();
+    let [Request::SaveCopy { cuts, .. }] = &requests(&sent)[..] else { panic!("expected one copy") };
+    assert_eq!(xdm100_core::transcript::edited_len(96_000, 48_000, cuts), 4800);
+    assert_eq!(std::fs::read(&entry.mix_file).unwrap(), before);
+}
+
+#[gpui::test]
+fn wav_bounds_hide_words_beyond_eof(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let entry = two_seconds(root.path());
+    let (app, sent, cx) = open(cx, OLD, Page::Recordings);
+    load_with_audio(&app, cx, &entry, ending(2.1), None);
+    requests(&sent);
+    app.update(cx, |app, cx| {
+        app.reading.go_to([2.1, 2.2]);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!on_screen(cx, "save-clip") && !on_screen(cx, "play-from"));
+    click(cx, "chapters");
+    assert!(!on_screen(cx, "chapter-list") && !on_screen(cx, "copy-time-link"));
+    app.read_with(cx, |app, _| assert!(app.clip_preview().is_none()));
+    assert!(requests(&sent).is_empty());
+}
+
+#[gpui::test]
+fn reopened_search_proposes_saved_name_with_chapters_closed(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let entry = two_seconds(root.path());
+    let (app, sent, cx) = open(cx, OLD, Page::Recordings);
+    load_with_audio(&app, cx, &entry, ending(1.9), None);
+    click(cx, "chapters");
+    click(cx, "chapter-list");
+    click(cx, "chapter-list-0");
+    click(cx, "bookmark-label");
+    cx.simulate_input("Pear tree");
+    click(cx, "save-bookmark");
+    app.read_with(cx, |app, _| assert_eq!(app.clip_label().as_deref(), Some("Pear tree")));
+    app.update(cx, |app, cx| app.select_recording(None, cx));
+    load_with_audio(&app, cx, &entry, ending(1.9), None);
+    requests(&sent);
+    click(cx, "search-words");
+    cx.simulate_input("Pear");
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.run_until_parked();
+    assert!(!on_screen(cx, "chapter-list"));
+    click(cx, "save-clip");
+    assert!(cx.did_prompt_for_new_path());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.copies.suggested, Some(format!("Pear tree.{}", app.export_format.extension())));
+    });
+    cx.simulate_new_path_selection(|_| None);
+    cx.run_until_parked();
+    assert!(requests(&sent).is_empty());
+}
+
+#[gpui::test]
+fn wav_bounds_clamp_the_last_word_and_partial_cuts(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let mut entry = two_seconds(root.path());
+    entry.sample_rate = 48_000;
+    entry.duration_secs = 15.;
+    xdm100_core::recording::save_recording_meta(&entry).unwrap();
+    let (app, _, cx) = open(cx, OLD, Page::Recordings);
+    load_with_audio(&app, cx, &entry, ending(1.9), None);
+    app.update(cx, |app, _| {
+        app.reading.go_to([1.9, 2.2]);
+        let preview = app.clip_preview().unwrap();
+        assert!(preview.contains("Edited copy 4800 frames"), "{preview}");
+        app.reading.transcript.as_mut().unwrap().cuts = vec![[1.92, 1.95], [1.99, 2.1]];
+        let preview = app.clip_preview().unwrap();
+        assert!(preview.contains("Edited copy 2400 frames (1920 cut, 480 overlapped)"), "{preview}");
+        app.reading.transcript.as_mut().unwrap().cuts = vec![[1.9, 2.]];
+        assert!(app.clip_cuts([1.9, 2.2]).is_none());
+    });
+}
+
+#[gpui::test]
+fn wav_bounds_reject_a_truncated_mix_and_a_late_header(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let entry = two_seconds(root.path());
+    let (app, _, cx) = open(cx, OLD, Page::Recordings);
+    app.update(cx, |app, cx| {
+        app.receive(Update::Service(Event::Recordings(vec![entry.clone()])), cx);
+        app.reading.library_root = Some(root.path().to_owned());
+        app.receive(Update::Service(Event::Transcript { dir: entry.dir.clone(), transcript: Some(ending(1.9)) }), cx);
+        // A refreshed listing changed identity while the first read was in flight.
+        app.recordings[0].id = "rec-replaced".into();
+        app.reading.go_to([1.9, 2.2]);
+    });
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert!(app.clip_preview().is_none()));
+    app.update(cx, |app, cx| app.select_recording(None, cx));
+    std::fs::OpenOptions::new().write(true).open(&entry.mix_file).unwrap().set_len(80).unwrap();
+    load_with_audio(&app, cx, &entry, ending(1.9), None);
+    app.update(cx, |app, cx| {
+        app.reading.go_to([1.9, 2.2]);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!on_screen(cx, "save-clip") && !on_screen(cx, "play-from"));
+    app.read_with(cx, |app, _| assert!(app.clip_preview().is_none()));
 }

@@ -163,6 +163,10 @@ pub struct Reading {
     pub follow_up: FollowUp,
     pub shown: Shown,
     pub(crate) chapters: chapters::Chapters,
+    #[cfg(test)]
+    pub(crate) library_root: Option<PathBuf>,
+    #[cfg(test)]
+    pub(crate) mock_frames: Option<usize>,
     /// Where the lists beside the text are scrolled to.
     pub(crate) back: ScrollHandle,
     /// A named service or custom mix explicitly chosen for this recording, even if it is the default for music.
@@ -219,6 +223,10 @@ impl Reading {
             follow_up: FollowUp::default(),
             shown: Shown::Everything,
             chapters: Default::default(),
+            #[cfg(test)]
+            library_root: None,
+            #[cfg(test)]
+            mock_frames: None,
             back: ScrollHandle::new(),
             export_chosen: false,
             export_open: false,
@@ -438,7 +446,7 @@ impl MicApp {
             && self.reading.dir == self.selected_recording
     }
 
-    pub(crate) fn receive_transcript(&mut self, dir: PathBuf, mut transcript: Option<Transcript>) {
+    pub(crate) fn receive_transcript(&mut self, dir: PathBuf, mut transcript: Option<Transcript>, cx: &mut Context<Self>) {
         let reading = &mut self.reading;
         if reading.dir.as_ref() != Some(&dir) {
             return;
@@ -455,7 +463,6 @@ impl MicApp {
         let same = transcript.as_ref().map(|t| &t.said) == reading.transcript.as_ref().map(|t| &t.said);
         reading.transcript = transcript;
         if !same {
-            reading.chapters = Default::default();
             reading.follow_up = reading.transcript.as_ref().map(crate::followup_view::follow_up).unwrap_or_default();
             reading.rows.clear();
             reading.undo.clear();
@@ -465,6 +472,9 @@ impl MicApp {
         }
         reading.count_edits();
         reading.show_wanted();
+        if !same {
+            self.load_chapters(cx);
+        }
     }
 
     fn set_cuts(&mut self, cuts: Vec<[f64; 2]>, cx: &mut Context<Self>) {
@@ -924,11 +934,11 @@ fn pane(
 
 // With Chapters open these controls stay at the top, even for a long selection.
 fn clip_actions(bar: Div, app: &MicApp, cx: &mut Context<MicApp>) -> Div {
-    bar.when_some(app.reading.selection(), |s, span| {
+    bar.when_some(app.clip_span(), |s, span| {
         s.when(!app.state.recorder.recording && app.state.library_version >= xdm100_core::ipc::CLIP_VERSION, |s| {
             s.child(button("play-from", Some("play"), "Play original", Look::Quiet, cx, |app, _, _| {
                 if app.state.recorder.recording || app.state.library_version < xdm100_core::ipc::CLIP_VERSION { return; }
-                let (Some(span), Some(entry)) = (app.reading.selection(), app.recording()) else { return };
+                let (Some(span), Some(entry)) = (app.clip_span(), app.recording()) else { return };
                 let file = entry.mix_file.clone();
                 app.reading.start = None;
                 app.reading.jumped = None;
@@ -937,7 +947,7 @@ fn clip_actions(bar: Div, app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         })
         .when(app.copy_ready() && app.clip_cuts(span).is_some(), |s| {
             s.child(button("save-clip", Some("upload"), "Save clip", Look::Quiet, cx, |app, _, cx| {
-                if let Some(span) = app.reading.selection() {
+                if let Some(span) = app.clip_span() {
                     app.export_audio(Some(span), cx);
                 }
             }).tooltip(tip("Save the selected audio with your edits and current copy settings")))
