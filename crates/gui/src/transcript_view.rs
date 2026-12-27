@@ -1,5 +1,7 @@
 //! The transcript of the open recording: read along while it plays, search, and choose words that
 //! copies leave out.
+pub(crate) mod chapters;
+
 use crate::{
     app::{InputField, MicApp, Page},
     controls::{
@@ -160,6 +162,7 @@ pub struct Reading {
     pub transcript: Option<Transcript>,
     pub follow_up: FollowUp,
     pub shown: Shown,
+    pub(crate) chapters: chapters::Chapters,
     /// Where the lists beside the text are scrolled to.
     pub(crate) back: ScrollHandle,
     /// A named service or custom mix explicitly chosen for this recording, even if it is the default for music.
@@ -215,6 +218,7 @@ impl Reading {
             transcript: None,
             follow_up: FollowUp::default(),
             shown: Shown::Everything,
+            chapters: Default::default(),
             back: ScrollHandle::new(),
             export_chosen: false,
             export_open: false,
@@ -341,9 +345,13 @@ impl Reading {
     /// Original word times, including any overlap between speakers. Subtitle and
     /// edit boundaries extend into pauses and would include unselected sound.
     pub(crate) fn selection(&self) -> Option<[f64; 2]> {
+        Self::word_span(self.chosen_words().into_iter().flatten())
+    }
+
+    fn word_span<'a>(words: impl Iterator<Item = &'a Word>) -> Option<[f64; 2]> {
         let mut start = f64::INFINITY;
         let mut end = 0_f64;
-        for word in self.chosen_words().into_iter().flatten() {
+        for word in words {
             if !word.start.is_finite() || !word.end.is_finite() || word.start < 0. || word.start > word.end {
                 return None;
             }
@@ -447,6 +455,7 @@ impl MicApp {
         let same = transcript.as_ref().map(|t| &t.said) == reading.transcript.as_ref().map(|t| &t.said);
         reading.transcript = transcript;
         if !same {
+            reading.chapters = Default::default();
             reading.follow_up = reading.transcript.as_ref().map(crate::followup_view::follow_up).unwrap_or_default();
             reading.rows.clear();
             reading.undo.clear();
@@ -847,6 +856,7 @@ fn pane(
         .child(title("What was said", 21.))
         .child(
             div().flex().flex_wrap().items_center().gap_2()
+                .child(button("chapters", None, if reading.chapters.open { "Hide chapters" } else { "Chapters" }, Look::Quiet, cx, |app, _, cx| app.toggle_chapters(cx)))
                 .child(icon("search", 18., theme::dim()))
                 .child(app.text_field("search-words", InputField::Search, "Find a word", px(200.), window, cx))
                 .when(searching, |s| s.child(div().debug_selector(|| "hits".into()).text_color(theme::dim()).child(found)))
@@ -908,8 +918,31 @@ fn pane(
         .child(crate::bar::of_list("transcript", &reading.list));
     tools(app, entry, transcript, length, cx)
         .into_iter()
-        .fold(div().flex().flex_col().gap_3().child(top).children(followup_view::row(app, window, cx)).child(text), |s, row| s.child(row))
+        .fold(div().flex().flex_col().gap_3().child(top).children(chapters::panel(app, window, cx)).children(followup_view::row(app, window, cx)).child(text), |s, row| s.child(row))
         .children(app.copies.text.get(&entry.dir).and_then(|job| job.result()).map(result_line))
+}
+
+// With Chapters open these controls stay at the top, even for a long selection.
+fn clip_actions(bar: Div, app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    bar.when_some(app.reading.selection(), |s, span| {
+        s.when(!app.state.recorder.recording && app.state.library_version >= xdm100_core::ipc::CLIP_VERSION, |s| {
+            s.child(button("play-from", Some("play"), "Play original", Look::Quiet, cx, |app, _, _| {
+                if app.state.recorder.recording || app.state.library_version < xdm100_core::ipc::CLIP_VERSION { return; }
+                let (Some(span), Some(entry)) = (app.reading.selection(), app.recording()) else { return };
+                let file = entry.mix_file.clone();
+                app.reading.start = None;
+                app.reading.jumped = None;
+                app.send(Request::PlayClip { file, span });
+            }).tooltip(tip("Hear just this selection, including crossed-out words")))
+        })
+        .when(app.copy_ready() && app.clip_cuts(span).is_some(), |s| {
+            s.child(button("save-clip", Some("upload"), "Save clip", Look::Quiet, cx, |app, _, cx| {
+                if let Some(span) = app.reading.selection() {
+                    app.export_audio(Some(span), cx);
+                }
+            }).tooltip(tip("Save the selected audio with your edits and current copy settings")))
+        })
+    })
 }
 
 /// What can be done with the chosen words. It stands under the last of them and covers nothing.
@@ -953,25 +986,7 @@ fn actions(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
             }))
         })
         .children(undo(reading, cx))
-        .when_some(reading.selection(), |s, span| {
-            s.when(!app.state.recorder.recording && app.state.library_version >= xdm100_core::ipc::CLIP_VERSION, |s| {
-                s.child(button("play-from", Some("play"), "Play original", Look::Quiet, cx, |app, _, _| {
-                    if app.state.recorder.recording || app.state.library_version < xdm100_core::ipc::CLIP_VERSION { return; }
-                    let (Some(span), Some(entry)) = (app.reading.selection(), app.recording()) else { return };
-                    let file = entry.mix_file.clone();
-                    app.reading.start = None;
-                    app.reading.jumped = None;
-                    app.send(Request::PlayClip { file, span });
-                }).tooltip(tip("Hear just this selection, including crossed-out words")))
-            })
-            .when(app.copy_ready() && app.clip_cuts(span).is_some(), |s| {
-                s.child(button("save-clip", Some("upload"), "Save clip", Look::Quiet, cx, |app, _, cx| {
-                    if let Some(span) = app.reading.selection() {
-                        app.export_audio(Some(span), cx);
-                    }
-                }).tooltip(tip("Save the selected audio with your edits and current copy settings")))
-            })
-        })
+        .when(!reading.chapters.open, |s| clip_actions(s, app, cx))
         .child(copy_button(app, "copy-words", "Copy", Look::Quiet, cx, |app| {
             app.reading.chosen_words().concat().iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
         }))

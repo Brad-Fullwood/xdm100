@@ -10,16 +10,9 @@ use std::{
     process::{Command, Stdio},
 };
 use tempfile::NamedTempFile;
-use xdm100_core::{recording::{ExportFormat, ExportPreset}, transcript::{leave_out, retained_frames}};
+use xdm100_core::{recording::{ExportFormat, ExportPreset}, transcript::{edited_len, leave_out, retained_frames}};
 
 const CHUNK: usize = 16_384;
-
-fn edited_len(len: usize, rate: u32, cuts: &[[f64; 2]]) -> usize {
-    let fade = (rate / 100) as usize;
-    retained_frames(len, rate, cuts).fold(0usize, |total, range| {
-        total + (range.len() - fade.min(total).min(range.len()))
-    })
-}
 
 fn check_wav_size(frames: usize, bits: u16) -> Result<()> {
     // RIFF has 32-bit lengths. A mono call that fits in its own file may not fit in stereo.

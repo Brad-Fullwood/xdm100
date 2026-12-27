@@ -31,6 +31,7 @@ use xdm100_core::{
 };
 
 mod buttons;
+mod chapters;
 mod clips;
 mod dictate_settings;
 mod find;

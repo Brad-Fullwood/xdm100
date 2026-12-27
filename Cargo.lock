@@ -8280,6 +8280,7 @@ dependencies = [
  "jiff",
  "serde",
  "serde_json",
+ "tempfile",
  "xdm100-core",
 ]
 

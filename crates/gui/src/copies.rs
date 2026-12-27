@@ -101,12 +101,13 @@ impl MicApp {
         {
             return;
         }
-        self.ask_where(extension, cx, move |app, answer| {
+        let label = span.and_then(|_| self.clip_label());
+        self.ask_where(extension, label.clone().as_deref(), cx, move |app, answer| {
             if app.copies.jobs(&source).get(&dir).is_some_and(Job::saving) {
                 return;
             }
             let unchanged = app.copy_ready() && app.selected_recording.as_ref() == Some(&dir)
-                && (span.is_none() || app.reading.selection() == span)
+                && (span.is_none() || (app.reading.selection() == span && app.clip_label() == label))
                 && app.reading.cuts() == cuts && app.recording().is_some_and(|entry| match &source {
                     CopySource::Audio { file, .. } => &entry.mix_file == file,
                     CopySource::Text { dir, .. } => &entry.dir == dir,

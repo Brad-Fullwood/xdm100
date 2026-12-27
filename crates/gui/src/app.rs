@@ -168,6 +168,7 @@ pub enum InputField {
     CallName,
     PadName,
     MarkerLabel,
+    Bookmark,
     RecordingName,
     CallApp,
     Search,
@@ -1374,11 +1375,12 @@ impl MicApp {
     pub(crate) fn ask_where(
         &mut self,
         extension: &str,
+        label: Option<&str>,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Result<PathBuf, String>) + 'static,
     ) {
         let Some(entry) = self.recording() else { return };
-        let suggested = format!("{}.{extension}", entry.name.replace(['/', ':'], "-"));
+        let suggested = format!("{}.{extension}", label.unwrap_or(&entry.name).replace(['/', ':'], "-"));
         let home = std::env::var_os("HOME").map_or_else(|| entry.dir.clone(), PathBuf::from);
         let folder = Some(home.join("Music")).filter(|m| m.is_dir()).unwrap_or(home);
         let answer = cx.prompt_for_new_path(&folder, Some(&suggested));
@@ -1660,6 +1662,7 @@ impl MicApp {
                 .map(|p| p.name.clone())
                 .unwrap_or_default(),
             InputField::MarkerLabel => self.marker_label.clone(),
+            InputField::Bookmark => self.bookmark_text(),
             InputField::RecordingName => self.renaming.clone().unwrap_or_default(),
             InputField::CallApp => self.call_app.clone(),
             InputField::Search => self.reading.search.clone(),
@@ -1688,6 +1691,7 @@ impl MicApp {
             }
             InputField::PadName => self.edit_pad(cx, |pad| pad.name = value),
             InputField::MarkerLabel => self.marker_label = value,
+            InputField::Bookmark => self.edit_bookmark(value),
             InputField::RecordingName => self.renaming = Some(value),
             InputField::CallApp => self.call_app = value,
             InputField::Search => {
@@ -1776,6 +1780,10 @@ impl MicApp {
                     }
                     self.send(Request::NameCall { started, name: text });
                 }
+            }
+            InputField::Bookmark => {
+                self.active_input = None;
+                self.save_bookmark(text, cx);
             }
             InputField::MarkerLabel => {
                 self.marker_label.clear();

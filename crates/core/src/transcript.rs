@@ -3,7 +3,7 @@ use crate::words::{Said, TextFormat, Transcript, Who, Word};
 use std::ops::Range;
 
 /// A longer silence between words counts as a long pause, in seconds.
-const LONG_PAUSE: f64 = 1.5;
+pub const LONG_PAUSE: f64 = 1.5;
 /// How much of a long pause stays on each side.
 const PAUSE_KEPT: f64 = 0.3;
 /// A cut reaches at most this far into the silence around its words.
@@ -146,6 +146,15 @@ pub fn leave_out(cuts: &[[f64; 2]], parts: &[[f64; 2]]) -> Vec<[f64; 2]> {
         }
     }
     joined
+}
+
+/// Number of frames after the streaming exporter overlaps the retained pieces.
+/// The overlap is bounded by both neighbours, even for cuts only a few frames apart.
+pub fn edited_len(len: usize, rate: u32, cuts: &[[f64; 2]]) -> usize {
+    let fade = (rate / 100) as usize;
+    retained_frames(len, rate, cuts).fold(0usize, |total, range| {
+        total + (range.len() - fade.min(total).min(range.len()))
+    })
 }
 
 /// Whole frames that an audio copy keeps before joining the pieces. The midpoint
