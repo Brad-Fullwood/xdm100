@@ -945,7 +945,7 @@ fn clip_actions(bar: Div, app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                 app.send(Request::PlayClip { file, span });
             }).tooltip(tip("Hear just this selection, including crossed-out words")))
         })
-        .when(app.copy_ready() && app.clip_cuts(span).is_some(), |s| {
+        .when(app.copy_ready() && app.clip_names_ready() && app.clip_cuts(span).is_some(), |s| {
             s.child(button("save-clip", Some("upload"), "Save clip", Look::Quiet, cx, |app, _, cx| {
                 if let Some(span) = app.clip_span() {
                     app.export_audio(Some(span), cx);

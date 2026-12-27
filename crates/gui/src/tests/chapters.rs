@@ -314,3 +314,81 @@ fn wav_bounds_reject_a_truncated_mix_and_a_late_header(cx: &mut TestAppContext) 
     assert!(!on_screen(cx, "save-clip") && !on_screen(cx, "play-from"));
     app.read_with(cx, |app, _| assert!(app.clip_preview().is_none()));
 }
+
+#[gpui::test]
+fn reopening_chapters_refreshes_another_windows_rename_and_keeps_the_draft(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let entry = two_seconds(root.path());
+    let (app, sent, cx) = open(cx, OLD, Page::Recordings);
+    load_with_audio(&app, cx, &entry, ending(1.9), None);
+    requests(&sent);
+    click(cx, "chapters");
+    click(cx, "chapter-list");
+    click(cx, "chapter-list-0");
+    click(cx, "bookmark-label");
+    cx.simulate_input("Pear tree");
+    click(cx, "save-bookmark");
+    click(cx, "bookmark-label");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Local draft");
+    click(cx, "chapters");
+
+    // A second Library window renames this exact selection while the panel is closed.
+    let path = entry.dir.join("bookmarks.json");
+    let other = std::fs::read_to_string(&path).unwrap().replace("Pear tree", "Orchard");
+    std::fs::write(&path, &other).unwrap();
+    click(cx, "chapters");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.clip_label().as_deref(), Some("Orchard"));
+        assert_eq!(app.bookmark_text(), "Local draft");
+        assert!(app.clip_preview().unwrap().starts_with("Orchard · "));
+    });
+    click(cx, "save-clip");
+    app.read_with(cx, |app, _| assert_eq!(app.copies.suggested, Some(format!("Orchard.{}", app.export_format.extension()))));
+    cx.simulate_new_path_selection(|_| None);
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
+    assert!(requests(&sent).is_empty());
+}
+
+#[gpui::test]
+fn reopening_chapters_blocks_clip_pickers_during_refresh_and_rejects_the_old_target(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let entry = two_seconds(root.path());
+    let path = entry.dir.join("bookmarks.json");
+    let names = r#"{"bookmarks_v1":{"xdm100:rec-42:48000:91200:96000:0:0:0:0":"Pear tree"}}"#;
+    std::fs::write(&path, names).unwrap();
+    let (app, sent, cx) = open(cx, OLD, Page::Recordings);
+    load_with_audio(&app, cx, &entry, ending(1.9), None);
+    requests(&sent);
+    app.update(cx, |app, cx| {
+        app.reading.go_to([1.9, 2.2]);
+        assert_eq!(app.clip_label().as_deref(), Some("Pear tree"));
+        app.toggle_chapters(cx);
+        // The background result cannot be applied until this update returns.
+        assert!(!app.clip_names_ready());
+        app.export_audio(app.clip_span(), cx);
+        assert!(app.copies.suggested.is_none());
+    });
+    cx.run_until_parked();
+    assert!(!cx.did_prompt_for_new_path());
+    click(cx, "save-clip");
+    assert!(cx.did_prompt_for_new_path());
+    std::fs::write(&path, names.replace("Pear tree", "Orchard")).unwrap();
+    app.update(cx, |app, cx| {
+        // Close and reopen twice before the first refresh can complete.
+        for _ in 0..2 {
+            app.toggle_chapters(cx);
+            app.toggle_chapters(cx);
+        }
+        assert!(!app.clip_names_ready());
+        assert_ne!(app.clip_label().as_deref(), Some("Pear tree"));
+    });
+    cx.simulate_new_path_selection(|_| Some("/copies/Pear tree.mp3".into()));
+    cx.run_until_parked();
+    assert!(requests(&sent).is_empty());
+    app.read_with(cx, |app, _| {
+        assert!(app.clip_names_ready());
+        assert_eq!(app.bookmark_text(), "Orchard");
+    });
+}

@@ -31,6 +31,7 @@ pub(crate) struct Chapters {
     timeline: Vec<Chapter>,
     saved: Option<Bookmarks>,
     pending: Option<Rc<()>>,
+    refresh_requested: bool,
     draft: Option<(String, String)>,
     message: Option<String>,
     audio: Option<Audio>,
@@ -190,6 +191,10 @@ impl MicApp {
         self.clip_audio()?.bound(self.reading.selection()?)
     }
 
+    pub(crate) fn clip_names_ready(&self) -> bool {
+        self.reading.chapters.pending.is_none()
+    }
+
     pub(crate) fn clip_bounds(&self) -> Option<(usize, u32)> {
         let audio = self.clip_audio()?;
         Some((audio.len, audio.sample_rate))
@@ -262,8 +267,16 @@ impl MicApp {
 
     fn bookmark_io(&mut self, change: Option<(Bookmarks, String, String)>, cx: &mut Context<Self>) {
         let Some(entry) = self.recording().cloned() else { return };
+        let saving = change.is_some();
+        let load_audio = !saving && self.clip_audio().is_none();
         let state = &mut self.reading.chapters;
+        if !saving {
+            // Another window may have renamed a bookmark. Keep any local draft.
+            state.saved = None;
+        }
         if state.pending.is_some() {
+            // A read already in flight may predate this opening. Serialize it with saves.
+            state.refresh_requested |= !saving;
             return;
         }
         let token = Rc::new(());
@@ -272,11 +285,10 @@ impl MicApp {
         let root = recordings_dir();
         #[cfg(test)]
         let root = self.reading.library_root.clone().map(Ok).unwrap_or(root);
-        let saving = change.is_some();
         #[cfg(test)]
         let mock = self.reading.mock_frames;
         let work = cx.background_spawn(async move {
-            let audio = if saving {
+            let audio = if !load_audio {
                 None
             } else {
                 let read = || Audio::read(root.as_ref().ok()?, &entry).ok();
@@ -304,7 +316,7 @@ impl MicApp {
                     return;
                 }
                 state.pending = None;
-                if !saving {
+                if load_audio {
                     state.audio = audio;
                     if state.open {
                         state.timeline = app
@@ -328,21 +340,22 @@ impl MicApp {
                         state.message = Some("Could not read or save bookmarks. Reopen Chapters to retry.".into());
                     }
                 }
+                if std::mem::take(&mut state.refresh_requested) {
+                    app.bookmark_io(None, cx);
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
-    pub(super) fn toggle_chapters(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_chapters(&mut self, cx: &mut Context<Self>) {
         self.reading.chapters.open ^= true;
         if self.reading.chapters.open {
             if let (Some(text), Some(audio)) = (&self.reading.transcript, self.clip_audio()) {
                 self.reading.chapters.timeline = timeline(text, audio);
             }
-            if self.reading.chapters.saved.is_none() || self.clip_audio().is_none() {
-                self.bookmark_io(None, cx);
-            }
+            self.bookmark_io(None, cx);
         }
         cx.notify();
     }

@@ -98,7 +98,7 @@ impl MicApp {
         };
         let cuts = self.reading.cuts().to_vec();
         if let Some(span) = span
-            && (self.clip_span() != Some(span) || self.clip_cuts(span).is_none())
+            && (!self.clip_names_ready() || self.clip_span() != Some(span) || self.clip_cuts(span).is_none())
         {
             return;
         }
@@ -108,7 +108,7 @@ impl MicApp {
                 return;
             }
             let unchanged = app.copy_ready() && app.selected_recording.as_ref() == Some(&dir)
-                && (span.is_none() || (app.clip_span() == span && app.clip_label() == label))
+                && (span.is_none() || (app.clip_names_ready() && app.clip_span() == span && app.clip_label() == label))
                 && app.reading.cuts() == cuts && app.recording().is_some_and(|entry| match &source {
                     CopySource::Audio { file, .. } => &entry.mix_file == file,
                     CopySource::Text { dir, .. } => &entry.dir == dir,
