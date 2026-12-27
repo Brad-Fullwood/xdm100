@@ -256,7 +256,7 @@ pub fn run() -> Result<()> {
         mic: None,
         audio,
         state: State {
-            library_version: ipc::LIBRARY_VERSION,
+            library_version: ipc::CLIP_VERSION,
             settings,
             mixer,
             pads,
@@ -1034,7 +1034,12 @@ impl Service {
             }
             Request::PlayRecording(path) => {
                 if let Some(audio) = &self.audio {
-                    audio.play_recording(path);
+                    audio.play_recording(path, None);
+                }
+            }
+            Request::PlayClip { file, span } => {
+                if let Some(audio) = &self.audio {
+                    audio.play_recording(Some(file), Some(span));
                 }
             }
             Request::TrashRecording(dir) | Request::DeleteRecording(dir) => {

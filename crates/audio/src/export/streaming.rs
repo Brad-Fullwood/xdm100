@@ -210,6 +210,24 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_copy_stays_inside_the_selection_and_keeps_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.wav");
+        let output = dir.path().join("clip.wav");
+        let mut frames = vec![[-0.25; 2]; 48_000];
+        frames[12_000..18_000].fill([0.25; 2]);
+        frames[24_000..36_000].fill([0.25; 2]);
+        crate::export::write_wav_stereo(&input, &frames, 48_000, 24).unwrap();
+        let original = std::fs::read(&input).unwrap();
+        let cuts = leave_out(&[[0.375, 0.5]], &[[0., 0.25], [0.75, f64::from(u32::MAX)]]);
+        export_recording(&input, &output, ExportPreset::Broadcast, ExportFormat::Wav24, &cuts).unwrap();
+        let (copy, _) = read_wav_stereo(&output).unwrap();
+        assert_eq!(copy.len(), 18_000 - 480, "one 10 ms join");
+        assert!(copy.iter().all(|frame| frame[0] > 0.));
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+    }
+
+    #[test]
     fn removing_everything_keeps_an_existing_destination() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("source.wav");

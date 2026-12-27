@@ -245,6 +245,18 @@ fn long_recording_pipeline() -> Result<()> {
         writer.write_sample((seed as i32) >> 12)?;
     }
     writer.finalize()?;
+    // A sub-millisecond selection at the hour, then a reopen at the end of the file.
+    for _ in 0..2 {
+        for end in [3600., 7208.] {
+            let mut rec = Recorder::new();
+            rec.play(Some(AuditionPlayer::clip(&mix, [end - 0.0005, end]).unwrap()));
+            assert_eq!(rec.audition.as_ref().unwrap().pos, end as usize * RATE - 24);
+            assert_eq!(super::tests::play(&mut rec, 24).len(), 24);
+            assert_eq!(rec.state().play_position_secs, end);
+            rec.mix_audition(&mut [[0.; 2]]);
+            assert!(rec.audition.is_none());
+        }
+    }
     let baseline = usage().1;
     measure("playback", frames, || {
         let mut player = AuditionPlayer::open(&mix)?;

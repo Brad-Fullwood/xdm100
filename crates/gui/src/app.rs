@@ -1457,11 +1457,15 @@ impl MicApp {
     }
 
     pub(crate) fn export(&mut self, cx: &mut Context<Self>) {
+        self.export_audio(None, cx);
+    }
+
+    pub(crate) fn export_audio(&mut self, span: Option<[f64; 2]>, cx: &mut Context<Self>) {
         let Some(entry) = self.recording() else { return };
         let source = xdm100_core::ipc::CopySource::Audio {
             file: entry.mix_file.clone(), preset: self.export_target(), format: self.export_format,
         };
-        self.save_copy(source, cx);
+        self.save_copy(source, span, cx);
     }
 
     pub(crate) fn edit_sample(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Sample)) {
@@ -1865,6 +1869,8 @@ impl MicApp {
                 val.pop();
                 self.set_field_value(field, val, cx);
             }
+            "enter" if field == InputField::Search && control => self.reading.choose_hit(),
+            "enter" if field == InputField::Search && held.shift => self.reading.next_hit(true),
             "enter" => self.accept(field, cx),
             "v" if control => {
                 if let Some(item) = cx.read_from_clipboard()

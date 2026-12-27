@@ -31,6 +31,7 @@ use xdm100_core::{
 };
 
 mod buttons;
+mod clips;
 mod dictate_settings;
 mod find;
 mod followup;
@@ -72,7 +73,7 @@ fn open(
     app.update(cx, |app, cx| {
         app.receive(Update::Connected(true), cx);
         let state = State {
-            library_version: xdm100_core::ipc::LIBRARY_VERSION,
+            library_version: xdm100_core::ipc::CLIP_VERSION,
             listener_status: xdm100_core::ipc::ListenerStatus::Ready,
             mic: Some(MicState {
                 firmware,

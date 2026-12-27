@@ -63,7 +63,7 @@ impl Copies {
 }
 
 impl MicApp {
-    pub(crate) fn save_copy(&mut self, source: CopySource, cx: &mut Context<Self>) {
+    pub(crate) fn save_copy(&mut self, source: CopySource, span: Option<[f64; 2]>, cx: &mut Context<Self>) {
         let Some(dir) = self.selected_recording.clone() else { return };
         if self.copies.jobs(&source).get(&dir).is_some_and(Job::saving) {
             return;
@@ -92,18 +92,25 @@ impl MicApp {
                 return;
             }
             let unchanged = app.copy_ready() && app.selected_recording.as_ref() == Some(&dir)
+                && (span.is_none() || app.reading.selection() == span)
                 && app.reading.cuts() == cuts && app.recording().is_some_and(|entry| match &source {
                     CopySource::Audio { file, .. } => &entry.mix_file == file,
                     CopySource::Text { dir, .. } => &entry.dir == dir,
                 });
             match answer {
                 Ok(output) if unchanged => {
+                    // Only this copy trims the ends. A RIFF file has at most u32::MAX frames,
+                    // even when the saved duration is stale. The exporter clamps to the actual EOF.
+                    let cuts = match span {
+                        Some([start, end]) => xdm100_core::transcript::leave_out(&cuts, &[[0., start], [end, f64::from(u32::MAX)]]),
+                        None => cuts,
+                    };
                     let id = app.edits.next_id();
                     app.copies.jobs(&source).insert(dir, Job::Saving(id));
                     app.send(Request::SaveCopy { id, source, output, cuts });
                 }
                 _ => {
-                    let why = answer.err().unwrap_or_else(|| "The recording or its edits changed. Choose Save again.".into());
+                    let why = answer.err().unwrap_or_else(|| "The recording, selection or edits changed. Choose Save again.".into());
                     app.copies.jobs(&source).insert(dir, Job::Done(Err(why)));
                 }
             }

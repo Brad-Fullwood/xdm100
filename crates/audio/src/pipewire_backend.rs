@@ -327,14 +327,17 @@ impl AudioHandle {
         let _ = self.tx.send(EngineCmd::RecordDiscard);
     }
 
-    pub fn play_recording(&self, path: Option<PathBuf>) {
+    pub fn play_recording(&self, path: Option<PathBuf>, span: Option<[f64; 2]>) {
         let request = path.map(Arc::new);
         let _ = self.tx.send(EngineCmd::Audition(request.clone()));
         let Some(request) = request else { return };
         // A long recording takes a while to read, and the audio thread must not wait for it.
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = AuditionPlayer::open(&request).map_err(|e| format!("{e:#}"));
+            let result = match span {
+                Some(span) => AuditionPlayer::clip(&request, span),
+                None => AuditionPlayer::open(&request),
+            }.map_err(|e| format!("{e:#}"));
             let _ = tx.send(EngineCmd::Opened(request, result));
         });
     }

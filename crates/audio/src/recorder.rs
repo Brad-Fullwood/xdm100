@@ -565,6 +565,7 @@ impl Recorder {
         }
         self.opening = None;
         match result {
+            Ok(player) if player.clip.is_some() && self.is_recording() => Some("Finish recording before playing a clip.".into()),
             Ok(player) => {
                 self.play(Some(player));
                 None
@@ -613,6 +614,7 @@ impl Recorder {
         st.play_speed = self.speed;
         if let Some(p) = &self.audition {
             st.playing = Some(p.path.display().to_string());
+            st.playing_clip = p.clip.is_some();
             st.play_position_secs = p.pos as f64 / p.sample_rate.max(1) as f64;
             st.play_duration_secs = p.len as f64 / p.sample_rate.max(1) as f64;
         }
@@ -626,6 +628,7 @@ pub struct AuditionPlayer {
     path: PathBuf,
     sample_rate: u32,
     len: usize,
+    clip: Option<std::ops::Range<usize>>,
     /// The frame of the file that is heard next.
     pos: usize,
     speed: f64,
@@ -652,24 +655,48 @@ const PIECE: usize = SAMPLE_RATE as usize / 5;
 
 impl AuditionPlayer {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::reader(WavFrames::open(path)?, path, None)
+    }
+
+    pub fn clip(path: &Path, [start, end]: [f64; 2]) -> Result<Self> {
         let mut wav = WavFrames::open(path)?;
-        let (sample_rate, len) = (wav.spec().sample_rate, wav.len());
+        // Use the exporter's half-open frame boundaries, without its fades or silence padding.
+        let at = |seconds: f64| ((seconds * f64::from(wav.spec().sample_rate)) as usize).min(wav.len());
+        let range = at(start)..at(end);
+        anyhow::ensure!(start >= 0. && end.is_finite() && !range.is_empty(), "No sound in this selection.");
+        wav.seek(range.start)?;
+        Self::reader(wav, path, Some(range))
+    }
+
+    fn reader(mut wav: WavFrames, path: &Path, clip: Option<std::ops::Range<usize>>) -> Result<Self> {
+        let sample_rate = wav.spec().sample_rate;
+        let first = clip.as_ref().map_or(0, |r| r.start);
+        let len = clip.as_ref().map_or(wav.len(), |r| r.end);
+        let total = wav.len();
         let (seeks, wanted) = channel();
         let (tx, pieces) = sync_channel(5);
         // Ends when the player goes away, or at a part of the file that cannot be read.
         thread::spawn(move || {
-            let (mut seek, mut start, mut speed, mut stretch) = (0, 0, 1.0, Stretch::default());
+            let (mut seek, mut start, mut speed, mut stretch) = (0, first, 1.0, Stretch::from(first));
+            let mut left = len - first;
             loop {
                 // At the end there is only something to do after a seek.
                 let next = if start < len { wanted.try_recv().ok() } else { wanted.recv().ok() };
                 if let Some((to, at)) = next {
                     (seek, start, speed, stretch) = (seek + 1, to, at, Stretch::from(to));
+                    left = len - to;
                     if wav.seek(to).is_err() {
                         return;
                     }
                     continue;
                 }
-                let frames = if speed == 1.0 { wav.read(PIECE) } else { stretch.read(PIECE, speed, |count| wav.read(count)) };
+                // Stretch reads ahead. Limit its input too, so nothing past the end can enter a blend.
+                let mut read = |count: usize| -> Result<_> {
+                    let frames = wav.read(count.min(left))?;
+                    left -= frames.len();
+                    Ok(frames)
+                };
+                let frames = if speed == 1.0 { read(PIECE) } else { stretch.read(PIECE, speed, read) };
                 let Ok(frames) = frames else { return };
                 // At another speed the last piece is a little shorter or longer than its part of the file.
                 let end = match frames.len() {
@@ -683,12 +710,13 @@ impl AuditionPlayer {
                 start = end;
             }
         });
-        Ok(Self { path: path.to_owned(), sample_rate, len, pos: 0, speed: 1.0, seeks, pieces, piece: Piece::default(), heard: 0, seek: 0 })
+        Ok(Self { path: path.to_owned(), sample_rate, len: total, clip, pos: first, speed: 1.0, seeks, pieces, piece: Piece::default(), heard: 0, seek: 0 })
     }
 
     fn seek(&mut self, seconds: f64) {
         let frame = (seconds.max(0.0) * f64::from(self.sample_rate)) as usize;
-        self.go_on_at(frame.min(self.len), self.speed);
+        let frame = self.clip.as_ref().map_or(frame.min(self.len), |r| frame.clamp(r.start, r.end));
+        self.go_on_at(frame, self.speed);
     }
 
     fn go_on_at(&mut self, frame: usize, speed: f64) {
@@ -699,8 +727,9 @@ impl AuditionPlayer {
 
     /// Adds the next sound to `out`. False at the end. Silent while the disk is behind.
     fn mix(&mut self, out: &mut [[f32; 2]]) -> bool {
+        let end = self.clip.as_ref().map_or(self.len, |r| r.end);
         for frame in out {
-            if self.pos >= self.len {
+            if self.pos >= end {
                 return false;
             }
             while self.piece.seek != self.seek || self.heard >= self.piece.frames.len() {
@@ -897,6 +926,7 @@ mod tests {
             path: path.to_owned(),
             sample_rate: 48_000,
             len: 1024,
+            clip: None,
             pos: 0,
             speed: 1.0,
             seeks: channel().0,
@@ -998,7 +1028,7 @@ mod tests {
     }
 
     /// The next `count` frames, however long the reading takes. Shorter at the end.
-    fn play(rec: &mut Recorder, count: usize) -> Vec<f32> {
+    pub(super) fn play(rec: &mut Recorder, count: usize) -> Vec<f32> {
         let mut heard = vec![];
         while heard.len() < count {
             let Some(before) = rec.audition.as_ref().map(|p| p.pos) else { break };
@@ -1030,6 +1060,41 @@ mod tests {
         let rest = at(&play(&mut rec, len));
         assert_eq!(rest[..len - from], (from..len).collect::<Vec<_>>());
         assert!(rec.audition.is_none(), "it ends");
+    }
+
+    #[test]
+    fn clip_reads_only_selected_frames_even_after_a_seek_or_speed_change() {
+        let mut frames = vec![[-0.75; 2]; 48_000];
+        frames[12_000..36_000].fill([0.25; 2]);
+        let wav = Temp::new("clip", &frames);
+        let mut rec = Recorder::new();
+        rec.play(Some(AuditionPlayer::clip(&wav.0, [0.25, 0.75]).unwrap()));
+        assert!(rec.state().playing_clip);
+        assert_eq!(rec.state().play_duration_secs, 1.);
+        assert_eq!(rec.state().play_position_secs, 0.25);
+        rec.seek(0.);
+        let heard = play(&mut rec, 24_001);
+        assert_eq!(heard.len(), 24_001);
+        let decoded = WavFrames::open(&wav.0).unwrap().read(48_000).unwrap();
+        assert!(heard[..24_000].iter().copied().eq(decoded[12_000..36_000].iter().map(|f| f[0])));
+        assert_eq!(heard[24_000], 0.);
+        assert!(rec.audition.is_none());
+
+        rec.play_at(1.5);
+        rec.play(Some(AuditionPlayer::clip(&wav.0, [0.25, 0.75]).unwrap()));
+        let mut heard = 0;
+        for _ in 0..2000 {
+            let mut out = [[0.; 2]; 256];
+            rec.mix_audition(&mut out);
+            assert!(out.iter().all(|f| f[0] >= 0.), "read ahead past the chosen words");
+            heard += out.iter().filter(|f| f[0] > 0.).count();
+            if rec.audition.is_none() { break; }
+            if out[0][0] == 0. { thread::sleep(Duration::from_millis(1)); }
+        }
+        assert!(rec.audition.is_none() && heard > 0 && heard < 24_000);
+        for span in [[-1., 0.2], [1., 2.], [0.5, 0.5], [0., f64::INFINITY], [f64::NAN, 0.5]] {
+            assert!(AuditionPlayer::clip(&wav.0, span).is_err());
+        }
     }
 
     #[test]

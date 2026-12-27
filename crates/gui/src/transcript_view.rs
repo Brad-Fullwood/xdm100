@@ -16,7 +16,7 @@ use gpui::{
     StyledText, TextLayout, Window, div, list, prelude::*, px, relative,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     collections::BTreeMap,
     ops::Range,
     path::PathBuf,
@@ -51,6 +51,8 @@ struct Row {
     words: Vec<Range<usize>>,
     /// What this short promise answers. It stands in `text` before the words, so that the search finds it too.
     answers: Option<Sentence>,
+    /// Built after any answer has been prefixed. Replacing the row discards the index.
+    search: OnceCell<(String, Vec<Range<usize>>)>,
 }
 
 impl Row {
@@ -63,7 +65,8 @@ impl Row {
             range
         });
         let words = words.collect();
-        Self { words, text: said.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ").into(), from, answers: None }
+        let text = said.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ").into();
+        Self { words, text, from, answers: None, search: OnceCell::new() }
     }
 
     fn with_answered(mut self, transcript: &Transcript) -> Self {
@@ -84,6 +87,9 @@ impl Row {
 /// length in lower case, so a place in the one is not the same place in the other, and a mark that does not begin at
 /// a letter makes GPUI panic. `str::to_lowercase` gives no places.
 fn lowered(text: &str) -> (String, Vec<Range<usize>>) {
+    if text.is_ascii() {
+        return (text.to_ascii_lowercase(), vec![]);
+    }
     let (mut lower, mut places) = (String::with_capacity(text.len()), Vec::with_capacity(text.len()));
     for (at, letter) in text.char_indices() {
         let before = lower.len();
@@ -310,10 +316,41 @@ impl Reading {
             return;
         }
         for (i, row) in self.rows.iter().enumerate() {
-            let (text, places) = lowered(&row.text);
-            self.hits.extend(text.match_indices(&wanted).map(|(at, s)| (i, places[at].start..places[at + s.len() - 1].end)));
+            let (text, places) = row.search.get_or_init(|| lowered(&row.text));
+            self.hits.extend(text.match_indices(&wanted).map(|(at, s)| {
+                let end = at + s.len();
+                let range = if places.is_empty() { at..end } else { places[at].start..places[end - 1].end };
+                (i, range)
+            }));
         }
         self.show_hit();
+    }
+
+    pub(crate) fn choose_hit(&mut self) {
+        if self.shown != Shown::Everything { return; }
+        let Some((row, range)) = self.hits.get(self.hit) else { return };
+        let words = &self.rows[*row].words;
+        let first = words.partition_point(|w| w.end <= range.start);
+        let end = words.partition_point(|w| w.start < range.end);
+        if first < end {
+            self.chosen = Some(((*row, first), (*row, end - 1)));
+            self.show_hit();
+        }
+    }
+
+    /// Original word times, including any overlap between speakers. Subtitle and
+    /// edit boundaries extend into pauses and would include unselected sound.
+    pub(crate) fn selection(&self) -> Option<[f64; 2]> {
+        let mut start = f64::INFINITY;
+        let mut end = 0_f64;
+        for word in self.chosen_words().into_iter().flatten() {
+            if !word.start.is_finite() || !word.end.is_finite() || word.start < 0. || word.start > word.end {
+                return None;
+            }
+            start = start.min(word.start);
+            end = end.max(word.end);
+        }
+        (end > start).then_some([start, end])
     }
 
     fn show_hit(&self) {
@@ -337,7 +374,8 @@ impl Reading {
         if self.shown != Shown::Everything {
             self.show(Shown::Everything);
         }
-        let same = |a: f64, b: f64| (a - b).abs() < 1e-3;
+        // Allow JSON rounding, but never mistake even neighbouring 48 kHz frames for one another.
+        let same = |a: f64, b: f64| (a - b).abs() < 1e-9;
         // Two people can talk at the same time, so the row is the one that has both ends.
         let found = (0..self.rows.len()).find_map(|row| {
             let words = self.words_of(row)?;
@@ -485,10 +523,11 @@ impl MicApp {
     pub(crate) fn play_from(&mut self, seconds: f64) {
         self.reading.heard_cut = None;
         // A recording that is being made would hear it.
-        if self.play_position().is_none() && self.state.recorder.recording {
+        let reopen = self.play_position().is_none() || self.state.recorder.playing_clip;
+        if reopen && self.state.recorder.recording {
             return;
         }
-        if self.play_position().is_none()
+        if reopen
             && let Some(entry) = self.recording()
         {
             let file = entry.mix_file.clone();
@@ -506,7 +545,8 @@ impl MicApp {
         if self.reading.jumped.is_none_or(|t| t.elapsed() > JUMP) {
             self.reading.at = playing.then(|| (recorder.play_position_secs, Instant::now()));
         }
-        if self.play_position().is_some()
+        // An update from the old clip may arrive while the full recording is opening.
+        if !recorder.playing_clip && self.play_position().is_some()
             && let Some(start) = self.reading.start.take()
         {
             self.jump(start);
@@ -548,7 +588,7 @@ impl MicApp {
                 self.reading.list.scroll_to_reveal_item(row);
             }
         }
-        if self.reading.as_edited
+        if self.reading.as_edited && !self.state.recorder.playing_clip
             && let Some([_, end]) = cut_at(self.reading.cuts(), at)
             && self.reading.heard_cut != Some(end)
         {
@@ -608,7 +648,7 @@ impl MicApp {
 
     fn save_transcript(&mut self, format: TextFormat, cx: &mut Context<Self>) {
         let Some(dir) = self.reading.dir.clone() else { return };
-        self.save_copy(xdm100_core::ipc::CopySource::Text { dir, format }, cx);
+        self.save_copy(xdm100_core::ipc::CopySource::Text { dir, format }, None, cx);
     }
 }
 
@@ -820,6 +860,12 @@ fn pane(
                         cx.notify();
                     }))
                 })
+                .when(searching && !reading.hits.is_empty() && reading.shown == Shown::Everything, |s| {
+                    s.child(button("choose-hit", None, "Select match", Look::Quiet, cx, |app, _, cx| {
+                        app.reading.choose_hit();
+                        cx.notify();
+                    }).tooltip(tip("Enter for next, Shift+Enter for previous, Ctrl+Enter to select the words")))
+                })
                 .child(copy_button(app, "copy-transcript", "Copy all", Look::Quiet, cx, move |app| {
                     app.reading.transcript.as_ref().map(|t| t.to_text(&name, TextFormat::Plain)).unwrap_or_default()
                 }))
@@ -907,11 +953,25 @@ fn actions(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
             }))
         })
         .children(undo(reading, cx))
-        .child(button("play-from", Some("play"), "Play", Look::Quiet, cx, |app, _, cx| {
-            if let Some((from, _)) = app.reading.chosen {
-                app.click_word(from, cx);
-            }
-        }))
+        .when(reading.selection().is_some(), |s| {
+            s.when(!app.state.recorder.recording && app.state.library_version >= xdm100_core::ipc::CLIP_VERSION, |s| {
+                s.child(button("play-from", Some("play"), "Play original", Look::Quiet, cx, |app, _, _| {
+                    if app.state.recorder.recording || app.state.library_version < xdm100_core::ipc::CLIP_VERSION { return; }
+                    let (Some(span), Some(entry)) = (app.reading.selection(), app.recording()) else { return };
+                    let file = entry.mix_file.clone();
+                    app.reading.start = None;
+                    app.reading.jumped = None;
+                    app.send(Request::PlayClip { file, span });
+                }).tooltip(tip("Hear just this selection, including crossed-out words")))
+            })
+            .when(any(false) && app.copy_ready(), |s| {
+                s.child(button("save-clip", Some("upload"), "Save clip", Look::Quiet, cx, |app, _, cx| {
+                    if let Some(span) = app.reading.selection() {
+                        app.export_audio(Some(span), cx);
+                    }
+                }).tooltip(tip("Save the selected audio with your edits and current copy settings")))
+            })
+        })
         .child(copy_button(app, "copy-words", "Copy", Look::Quiet, cx, |app| {
             app.reading.chosen_words().concat().iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
         }))
@@ -1138,6 +1198,75 @@ impl MicApp {
         let words = &self.reading.rows[row].words;
         words.partition_point(|w| w.end <= at).min(words.len().saturating_sub(1))
     }
+}
+
+#[test]
+fn matches_keep_original_bytes_and_times_after_pauses_and_overlapping_speech() {
+    use xdm100_core::words::Said;
+    let said = |who, start, end, text: &str| Said {
+        who: Some(who),
+        words: vec![Word { start, end, text: text.into() }],
+    };
+    let transcript = Transcript {
+        said: vec![
+            said(Who::You, 0., 0.5, "First"),
+            said(Who::Them, 1600., 1601., "Second"),
+            said(Who::You, 3599.999, 3599.9999, "Third"),
+            said(Who::Them, 3599.9995, 3600., "İzmir"),
+        ],
+        cuts: vec![[1., 1500.], [1602., 3500.]],
+    };
+    for _ in 0..2 {
+        let mut reading = Reading::new();
+        reading.transcript = Some(transcript.clone());
+        reading.show(Shown::Everything);
+        for (query, bytes) in [("i\u{307}", 0..2), ("zmi", 2..5), ("İZMIR", 0..6)] {
+            reading.search = query.into();
+            reading.find();
+            assert_eq!(reading.hits.last(), Some(&(3, bytes)));
+        }
+        reading.go_to([3599.9995, 3600.]);
+        assert_eq!(reading.chosen, Some(((3, 0), (3, 0))));
+        assert_eq!(reading.selection(), Some([3599.9995, 3600.]));
+        reading.chosen = Some(((2, 0), (3, 0)));
+        assert_eq!(reading.selection(), Some([3599.999, 3600.]));
+        reading.transcript.as_mut().unwrap().said[3].words[0].text = "Orchard".into();
+        reading.show(Shown::Everything);
+        assert!(reading.hits.is_empty(), "the replaced text must drop its index");
+    }
+}
+
+#[test]
+#[ignore = "measure repeated searches in an hour of synthetic speech"]
+fn search_an_hour_of_words() {
+    use xdm100_core::words::Said;
+    let mut reading = Reading::new();
+    let said = (0..360).map(|row| {
+        let words = (0..30).map(|i| {
+            let start = (row * 30 + i) as f64 / 3.;
+            let text = ["The", "orchard", "opens", "on", "Tuesday."][i % 5];
+            Word { start, end: start + 0.3, text: if i == 0 && row % 4 == 0 { "İzmir".into() } else { text.into() } }
+        }).collect();
+        Said { who: None, words }
+    }).collect();
+    reading.transcript = Some(Transcript { said, cuts: vec![] });
+    reading.show(Shown::Everything);
+    let mut search = |query: &str| {
+        reading.search = query.into();
+        reading.find();
+        reading.hits.len()
+    };
+    let start = Instant::now();
+    assert_eq!(search("orchard"), 2160);
+    let cold = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..25 {
+        assert_eq!(search("tue"), 2160);
+        assert_eq!(search("TUESDAY"), 2160);
+        assert_eq!(search("zmir"), 90);
+        assert_eq!(search("pear"), 0);
+    }
+    println!("10,800 words: first {cold:?}, 100 further searches {:?}", start.elapsed());
 }
 
 #[test]

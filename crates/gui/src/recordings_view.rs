@@ -610,12 +610,15 @@ pub fn listen(app: &MicApp, entry: &RecordingEntry, height: f32, landscape: bool
     for (i, marker) in entry.markers.iter().enumerate() {
         let at = marker.time_secs;
         let marks::Named { label, from } = marks::name(marker, i, app.reading.transcript.as_ref());
-        row = row.child(
-            button(format!("marker-{i}"), Some("flag"), format!("{label} {}", duration(at)), Look::Quiet, cx, move |app, _, _| {
-                app.play_from(from)
-            })
-            .tooltip(tip(if from < at { "Play the words before this mark" } else { "Play from here" })),
-        );
+        let name = if from < at { label } else { format!("{label} {}", duration(at)) };
+        let flag = button(format!("marker-{i}"), Some("flag"), name, Look::Quiet, cx, move |app, _, _| {
+            app.play_from(from)
+        }).tooltip(tip(if from < at { "Play the words before this mark" } else { "Play from here" }));
+        row = row.child(div().flex().flex_wrap().items_center().child(flag).when(from < at, |s| {
+            s.child(button(format!("marker-time-{i}"), None, duration(at), Look::Quiet, cx, move |app, _, _| {
+                app.play_from(at)
+            }).tooltip(tip("Play from the exact mark")))
+        }));
     }
     // Copies are saved in the Library, so only there it helps to know.
     let loudness = describe_loudness(entry).filter(|_| app.page != Page::Calls);
@@ -866,7 +869,8 @@ impl MicApp {
 fn shelf(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let wanted = app.library_search.trim().to_lowercase();
     let fits = |entry: &RecordingEntry| {
-        of_kind(app, entry) && (wanted.is_empty() || entry.name.to_lowercase().contains(&wanted))
+        of_kind(app, entry) && (wanted.is_empty() || entry.name.to_lowercase().contains(&wanted)
+            || entry.markers.iter().any(|m| m.label.to_lowercase().contains(&wanted)))
     };
     let found: Vec<(usize, &RecordingEntry)> = app.recordings.iter().enumerate().filter(|(_, r)| fits(r)).collect();
     let kinds = [(Kind::All, "All".into()), (Kind::Yours, "Yours".into()), (Kind::Calls, "Calls".into())];
@@ -917,6 +921,12 @@ fn shelf(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -
                         .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(entry.name.clone()))
                         .child(div().text_size(px(13.)).text_color(soft).child(format!("{}, {}", when::clock(entry.created_unix), duration(entry.duration_secs)))),
                 )
+                .when(!wanted.is_empty(), |s| {
+                    s.children(entry.markers.iter().filter(|m| m.label.to_lowercase().contains(&wanted)).map(|m| {
+                        div().w_full().truncate().text_size(px(13.5)).text_color(soft)
+                            .child(format!("{}  {}", duration(m.time_secs), m.label))
+                    }))
+                })
                 .children(app.openings.get(&entry.dir).filter(|_| !small).map(|words| {
                     div().w_full().truncate().text_size(px(13.5)).line_height(px(18.)).text_color(soft).child(words.clone())
                 }))
@@ -946,7 +956,7 @@ fn shelf(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>) -
                         cx.notify();
                     })),
             )
-            .child(app.text_field("library-search", InputField::Library, "Find a name or something said", if small { px(260.) } else { px(308.) }, window, cx))
+            .child(app.text_field("library-search", InputField::Library, "Name, marker or words", if small { px(260.) } else { px(308.) }, window, cx))
         })
         .when(!some, |s| s.child(title("Recordings", 22.)))
         .child(match found.len() {

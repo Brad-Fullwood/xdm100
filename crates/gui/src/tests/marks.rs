@@ -82,6 +82,8 @@ fn a_flag_from_a_call_plays_the_words_before_it(cx: &mut TestAppContext) {
     requests(&sent);
     click(cx, "marker-0");
     assert_eq!(requests(&sent), [Request::SeekRecording(11.5)]);
+    click(cx, "marker-time-0");
+    assert_eq!(requests(&sent), [Request::SeekRecording(13.0)]);
     click(cx, "marker-1");
     assert_eq!(requests(&sent), [Request::SeekRecording(20.0)], "one with a name plays from its place");
 }
