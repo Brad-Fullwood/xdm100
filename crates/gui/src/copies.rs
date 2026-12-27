@@ -2,7 +2,7 @@
 use crate::app::MicApp;
 use gpui::Context;
 use std::{collections::BTreeMap, path::PathBuf};
-use xdm100_core::{ipc::{CopySource, Request, RequestId}, words::TextFormat};
+use xdm100_core::{ipc::{CopySource, Request, RequestId}, transcript::{leave_out, retained_frames}, words::TextFormat};
 
 pub(crate) enum Job {
     Saving(RequestId),
@@ -63,6 +63,15 @@ impl Copies {
 }
 
 impl MicApp {
+    /// Only this copy trims the ends. A RIFF file has at most u32::MAX frames,
+    /// even when the saved duration is stale. The exporter clamps to the actual EOF.
+    pub(crate) fn clip_cuts(&self, [start, end]: [f64; 2]) -> Option<Vec<[f64; 2]>> {
+        let rate = self.recording()?.sample_rate;
+        let cuts = leave_out(self.reading.cuts(), &[[0., start], [end, f64::from(u32::MAX)]]);
+        let any = rate > 0 && retained_frames(u32::MAX as usize, rate, &cuts).next().is_some();
+        any.then_some(cuts)
+    }
+
     pub(crate) fn save_copy(&mut self, source: CopySource, span: Option<[f64; 2]>, cx: &mut Context<Self>) {
         let Some(dir) = self.selected_recording.clone() else { return };
         if self.copies.jobs(&source).get(&dir).is_some_and(Job::saving) {
@@ -87,6 +96,11 @@ impl MicApp {
             },
         };
         let cuts = self.reading.cuts().to_vec();
+        if let Some(span) = span
+            && (self.reading.selection() != Some(span) || self.clip_cuts(span).is_none())
+        {
+            return;
+        }
         self.ask_where(extension, cx, move |app, answer| {
             if app.copies.jobs(&source).get(&dir).is_some_and(Job::saving) {
                 return;
@@ -99,10 +113,11 @@ impl MicApp {
                 });
             match answer {
                 Ok(output) if unchanged => {
-                    // Only this copy trims the ends. A RIFF file has at most u32::MAX frames,
-                    // even when the saved duration is stale. The exporter clamps to the actual EOF.
                     let cuts = match span {
-                        Some([start, end]) => xdm100_core::transcript::leave_out(&cuts, &[[0., start], [end, f64::from(u32::MAX)]]),
+                        Some(span) => {
+                            let Some(cuts) = app.clip_cuts(span) else { return };
+                            cuts
+                        }
                         None => cuts,
                     };
                     let id = app.edits.next_id();

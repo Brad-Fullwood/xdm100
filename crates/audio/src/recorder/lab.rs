@@ -45,6 +45,68 @@ fn refused_unchanged(entry: &RecordingEntry) -> Result<()> {
 }
 
 #[test]
+fn clip_stops_only_after_a_successful_start_or_resume() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = take(root.path())?;
+    let other = take(root.path())?;
+    for resume in [false, true] {
+        let mut rec = Recorder::new();
+        rec.play(Some(AuditionPlayer::clip(&source.mix_file, [0., 0.5])?));
+        let begin = |rec: &mut Recorder, path: &Path| if resume {
+            rec.resume(path)
+        } else {
+            rec.start_in(path, Tracks::Stereo, Some("Synthetic".into()), &[])
+        };
+        assert!(begin(&mut rec, &source.mix_file).is_err());
+        assert!(rec.state().playing_clip);
+        begin(&mut rec, if resume { &other.dir } else { root.path() })?;
+        assert!(rec.is_recording() && !rec.is_auditioning(), "resume = {resume}");
+        let mut out = [[0.; 2]; 128];
+        rec.mix_audition(&mut out);
+        assert_eq!(out, [[0.; 2]; 128]);
+        rec.stop(false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn clip_open_cannot_outlive_a_take_or_start_during_one() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = take(root.path())?;
+    let clip = || AuditionPlayer::clip(&source.mix_file, [0., 0.5]);
+    let mut rec = Recorder::new();
+    let request = Arc::new(source.mix_file.clone());
+    rec.opening(request.clone());
+    rec.start_in(root.path(), Tracks::Stereo, Some("Synthetic".into()), &[])?;
+    rec.stop(false)?;
+    rec.opened(&request, Ok(clip()?));
+    assert!(!rec.is_auditioning(), "a late preview must stay cancelled");
+
+    rec.play(Some(AuditionPlayer::open(&source.mix_file)?));
+    rec.start_in(root.path(), Tracks::Stereo, Some("Synthetic".into()), &[])?;
+    assert!(rec.is_auditioning() && !rec.state().playing_clip);
+    rec.opening(request.clone());
+    assert!(rec.opened(&request, Ok(clip()?)).is_some());
+    rec.play(Some(clip()?));
+    assert!(rec.is_auditioning() && !rec.state().playing_clip);
+    rec.play(None);
+    rec.opening(request.clone());
+    rec.stop(false)?;
+    rec.opened(&request, Ok(clip()?));
+    assert!(!rec.is_auditioning());
+    rec.opening(request.clone());
+    rec.opened(&request, Ok(clip()?));
+    assert!(rec.state().playing_clip, "a fresh preview works after stop");
+
+    rec.opening(request.clone());
+    rec.start_in(root.path(), Tracks::Stereo, Some("Synthetic".into()), &[])?;
+    rec.opened(&request, Ok(AuditionPlayer::open(&source.mix_file)?));
+    assert!(rec.is_auditioning() && !rec.state().playing_clip, "ordinary playback can finish opening");
+    rec.stop(false)?;
+    Ok(())
+}
+
+#[test]
 fn resume_rejects_pcm_after_the_last_header() -> Result<()> {
     let root = tempfile::tempdir()?;
     let entry = take(root.path())?;

@@ -58,6 +58,44 @@ fn clip_copy_keeps_saved_edits_and_rechecks_the_selection(cx: &mut TestAppContex
     assert!(requests(&sent).is_empty());
 }
 
+fn select_edited_word(app: &Entity<MicApp>, cx: &mut VisualTestContext, cuts: Vec<[f64; 2]>) {
+    let word = Word { start: 1., end: 3., text: "Orchard".into() };
+    let text = Transcript { said: vec![Said { who: None, words: vec![word] }], cuts };
+    tell(app, cx, Event::Transcript { dir: "/recordings/one".into(), transcript: Some(text) });
+    app.update(cx, |app, cx| {
+        app.reading.go_to([1., 3.]);
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_clip_with_a_cut_through_the_middle_of_one_word_can_be_saved(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open_transcript(cx);
+    select_edited_word(&app, cx, vec![[1.8, 2.2]]);
+    assert!(on_screen(cx, "keep-words") && !on_screen(cx, "cut-words"));
+    assert!(on_screen(cx, "save-clip"));
+    click(cx, "save-clip");
+    cx.simulate_new_path_selection(|_| Some("/notes/partial.wav".into()));
+    cx.run_until_parked();
+    let [Request::SaveCopy { cuts, .. }] = &requests(&sent)[..] else { panic!("expected a copy only") };
+    assert_eq!(cuts, &[[0., 1.], [1.8, 2.2], [3., f64::from(u32::MAX)]]);
+    app.read_with(cx, |app, _| assert_eq!(app.reading.cuts(), &[[1.8, 2.2]]));
+}
+
+#[gpui::test]
+fn no_clip_picker_when_no_frames_remain(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open_transcript(cx);
+    for cuts in [vec![[1., 3.]], vec![[0., 2.], [2.000001, 4.]]] {
+        select_edited_word(&app, cx, cuts);
+        assert!(!on_screen(cx, "save-clip"));
+        assert!(on_screen(cx, "play-from"), "the original is still there");
+        app.update(cx, |app, cx| app.export_audio(Some([1., 3.]), cx));
+        assert!(!cx.did_prompt_for_new_path());
+        assert!(requests(&sent).is_empty());
+    }
+}
+
 #[gpui::test]
 fn switching_from_a_clip_waits_for_the_full_recording_before_seeking(cx: &mut TestAppContext) {
     let (app, sent, cx) = open_transcript(cx);

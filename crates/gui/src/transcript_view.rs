@@ -953,7 +953,7 @@ fn actions(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
             }))
         })
         .children(undo(reading, cx))
-        .when(reading.selection().is_some(), |s| {
+        .when_some(reading.selection(), |s, span| {
             s.when(!app.state.recorder.recording && app.state.library_version >= xdm100_core::ipc::CLIP_VERSION, |s| {
                 s.child(button("play-from", Some("play"), "Play original", Look::Quiet, cx, |app, _, _| {
                     if app.state.recorder.recording || app.state.library_version < xdm100_core::ipc::CLIP_VERSION { return; }
@@ -964,7 +964,7 @@ fn actions(app: &MicApp, cx: &mut Context<MicApp>) -> Option<Div> {
                     app.send(Request::PlayClip { file, span });
                 }).tooltip(tip("Hear just this selection, including crossed-out words")))
             })
-            .when(any(false) && app.copy_ready(), |s| {
+            .when(app.copy_ready() && app.clip_cuts(span).is_some(), |s| {
                 s.child(button("save-clip", Some("upload"), "Save clip", Look::Quiet, cx, |app, _, cx| {
                     if let Some(span) = app.reading.selection() {
                         app.export_audio(Some(span), cx);

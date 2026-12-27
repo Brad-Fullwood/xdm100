@@ -6,29 +6,17 @@ use anyhow::{Context, Result, ensure};
 use hound::WavWriter;
 use std::{
     io::{BufWriter, Write},
-    ops::Range,
     path::Path,
     process::{Command, Stdio},
 };
 use tempfile::NamedTempFile;
-use xdm100_core::{recording::{ExportFormat, ExportPreset}, transcript::leave_out};
+use xdm100_core::{recording::{ExportFormat, ExportPreset}, transcript::{leave_out, retained_frames}};
 
 const CHUNK: usize = 16_384;
 
-fn pieces(len: usize, rate: u32, cuts: &[[f64; 2]]) -> impl Iterator<Item = Range<usize>> {
-    let at = move |secs: f64| ((secs.max(0.0) * f64::from(rate)) as usize).min(len);
-    let mut from = 0;
-    cuts.iter().map(Some).chain([None]).filter_map(move |cut| {
-        let end = cut.map_or(len, |c| at(c[0])).max(from);
-        let range = from..end;
-        from = cut.map_or(len, |c| at(c[1])).max(end);
-        (!range.is_empty()).then_some(range)
-    })
-}
-
 fn edited_len(len: usize, rate: u32, cuts: &[[f64; 2]]) -> usize {
     let fade = (rate / 100) as usize;
-    pieces(len, rate, cuts).fold(0usize, |total, range| {
+    retained_frames(len, rate, cuts).fold(0usize, |total, range| {
         total + (range.len() - fade.min(total).min(range.len()))
     })
 }
@@ -47,7 +35,7 @@ fn edited(wav: &mut WavFrames, cuts: &[[f64; 2]], mut emit: impl FnMut(&mut [[f3
     let rate = wav.spec().sample_rate;
     let fade = (rate / 100) as usize;
     let mut tail = Vec::with_capacity(CHUNK + fade);
-    for range in pieces(wav.len(), rate, cuts) {
+    for range in retained_frames(wav.len(), rate, cuts) {
         wav.seek(range.start)?;
         let mut left = range.len();
         while left > 0 {
@@ -207,6 +195,12 @@ mod tests {
             let kept = edited_len(hours, 48_000, &[[0.0, 3.0 * 3600.0]]);
             assert!(check_wav_size(kept, bits).is_ok());
         }
+    }
+
+    #[test]
+    fn a_word_cut_at_its_midpoint_keeps_sound_on_both_sides() {
+        let cuts = leave_out(&[[1.8, 2.2]], &[[0., 1.], [3., f64::from(u32::MAX)]]);
+        assert_eq!(edited_len(4 * 48_000, 48_000, &cuts), 76_320);
     }
 
     #[test]

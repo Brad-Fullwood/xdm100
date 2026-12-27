@@ -236,13 +236,19 @@ fn keep_name(entry: &mut RecordingEntry) {
     }
 }
 
+struct Opening {
+    request: Arc<PathBuf>,
+    /// A take may start and finish before the disk replies.
+    allow_clip: bool,
+}
+
 pub struct Recorder {
     active: Option<ActiveSession>,
     /// Everything recorded is a voice: one channel, and tracks of 16 bits.
     pub voices: bool,
     pub audition: Option<AuditionPlayer>,
     /// Identity of the latest background open, including when the same file is requested twice.
-    opening: Option<Arc<PathBuf>>,
+    opening: Option<Opening>,
     /// How fast recordings play: 1 as they were spoken.
     speed: f64,
     /// The bytes of sound one file may hold.
@@ -351,8 +357,17 @@ impl Recorder {
             peaks: vec![],
         };
         save_recording_meta(&entry)?;
-        self.active = Some(ActiveSession::new(entry, directory, mix_writer, track_writers, self.most));
+        self.begin(ActiveSession::new(entry, directory, mix_writer, track_writers, self.most));
         Ok(())
+    }
+
+    /// Only a successful start or resume cancels previews. Full recordings can still play.
+    fn begin(&mut self, session: ActiveSession) {
+        self.audition.take_if(|player| player.clip.is_some());
+        if let Some(opening) = &mut self.opening {
+            opening.allow_clip = false;
+        }
+        self.active = Some(session);
     }
 
     /// No more fits in its files.
@@ -421,7 +436,7 @@ impl Recorder {
         for (key, path) in keys {
             track_writers.insert(key, WavWriter::append(path)?);
         }
-        self.active = Some(ActiveSession::new(entry, directory, mix_writer, track_writers, self.most));
+        self.begin(ActiveSession::new(entry, directory, mix_writer, track_writers, self.most));
         Ok(())
     }
 
@@ -549,6 +564,9 @@ impl Recorder {
     /// Plays this one, or nothing.
     pub fn play(&mut self, player: Option<AuditionPlayer>) {
         self.opening = None;
+        if self.is_recording() && player.as_ref().is_some_and(|p| p.clip.is_some()) {
+            return;
+        }
         self.audition = player;
         if self.speed != 1.0 {
             self.play_at(self.speed);
@@ -556,16 +574,15 @@ impl Recorder {
     }
 
     pub(crate) fn opening(&mut self, request: Arc<PathBuf>) {
-        self.opening = Some(request);
+        self.opening = Some(Opening { request, allow_clip: !self.is_recording() });
     }
 
     pub(crate) fn opened(&mut self, request: &Arc<PathBuf>, result: Result<AuditionPlayer, String>) -> Option<String> {
-        if !self.opening.as_ref().is_some_and(|latest| Arc::ptr_eq(latest, request)) {
-            return None;
-        }
-        self.opening = None;
+        let opening = self.opening.take_if(|latest| Arc::ptr_eq(&latest.request, request))?;
         match result {
-            Ok(player) if player.clip.is_some() && self.is_recording() => Some("Finish recording before playing a clip.".into()),
+            Ok(player) if player.clip.is_some() && !opening.allow_clip => {
+                self.is_recording().then(|| "Finish recording before playing a clip.".into())
+            }
             Ok(player) => {
                 self.play(Some(player));
                 None
@@ -578,7 +595,7 @@ impl Recorder {
     /// open here on the playback thread. The directory no longer exists on disk.
     pub(crate) fn stop_playback_in(&mut self, dir: &Path) {
         if !dir.as_os_str().is_empty() {
-            self.opening.take_if(|path| path.starts_with(dir));
+            self.opening.take_if(|opening| opening.request.starts_with(dir));
             self.audition.take_if(|player| player.path.starts_with(dir));
         }
     }

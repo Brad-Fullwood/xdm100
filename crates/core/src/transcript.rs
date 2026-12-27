@@ -1,5 +1,6 @@
 //! What can be done with a transcript: cuts, spelling, and text for files.
 use crate::words::{Said, TextFormat, Transcript, Who, Word};
+use std::ops::Range;
 
 /// A longer silence between words counts as a long pause, in seconds.
 const LONG_PAUSE: f64 = 1.5;
@@ -145,6 +146,19 @@ pub fn leave_out(cuts: &[[f64; 2]], parts: &[[f64; 2]]) -> Vec<[f64; 2]> {
         }
     }
     joined
+}
+
+/// Whole frames that an audio copy keeps before joining the pieces. The midpoint
+/// used to cross out a word cannot tell whether either side still has sound.
+pub fn retained_frames(len: usize, rate: u32, cuts: &[[f64; 2]]) -> impl Iterator<Item = Range<usize>> {
+    let at = move |secs: f64| ((secs.max(0.0) * f64::from(rate)) as usize).min(len);
+    let mut from = 0;
+    cuts.iter().map(Some).chain([None]).filter_map(move |cut| {
+        let end = cut.map_or(len, |c| at(c[0])).max(from);
+        let range = from..end;
+        from = cut.map_or(len, |c| at(c[1])).max(end);
+        (!range.is_empty()).then_some(range)
+    })
 }
 
 pub fn is_cut(cuts: &[[f64; 2]], word: &Word) -> bool {
