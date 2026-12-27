@@ -26,7 +26,7 @@ use xdm100_audio::{
 };
 use xdm100_core::{
     calls::{Call, CallSettings, PastCall, SLOT, Talk, TalkLog},
-    ipc::Event,
+    ipc::{CallActivity, Event},
     mixer::Tracks,
     recording::data_dir,
     settings,
@@ -78,6 +78,7 @@ pub enum Do {
 }
 
 pub enum News {
+    Activity(CallActivity),
     /// `often` comes ten times a second.
     Tell { event: Box<Event>, often: bool },
     Started,
@@ -98,7 +99,15 @@ pub fn start(settings: CallSettings) -> Result<(Sender<Do>, Receiver<News>)> {
     })?;
     thread::spawn({
         let tx = tx.clone();
-        move || programs.into_iter().try_for_each(|p| tx.send(Do::Programs(p)))
+        move || {
+            for snapshot in programs {
+                if tx.send(Do::Programs(snapshot)).is_err() {
+                    return;
+                }
+            }
+            // Losing the watcher thread must invalidate its last good snapshot.
+            let _ = tx.send(Do::Programs(Programs::default()));
+        }
     });
     thread::Builder::new()
         .name("xdm100-calls".into())
@@ -344,9 +353,24 @@ impl Calls {
         }
     }
 
+    fn activity(&self) -> CallActivity {
+        match &self.live {
+            Some(live) if live.is_call => CallActivity::Active,
+            Some(_) => CallActivity::Pending,
+            None if self.programs.checked => CallActivity::Idle,
+            None => CallActivity::Unavailable,
+        }
+    }
+
     fn run(mut self, todo: &Receiver<Do>) {
         self.go_on();
+        let mut last = CallActivity::Unavailable;
         loop {
+            let activity = self.activity();
+            if activity != last {
+                self.tell(News::Activity(activity));
+                last = activity;
+            }
             let wait = self.live.as_ref().map_or(Duration::from_secs(3600), |live| {
                 live.next_slot.saturating_duration_since(Instant::now())
             });
@@ -831,6 +855,32 @@ pub fn forget_before() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_activity_requires_a_checked_graph_and_counts_pending_calls() {
+        let ((news, told), (desktop, _asked)) = (channel(), channel());
+        let mut calls = Calls::new(CallSettings::default(), news, desktop);
+        let activity = |calls: &Calls| serde_json::to_value(calls.activity()).unwrap();
+        assert_eq!(activity(&calls), "unavailable");
+        calls.handle(Do::Programs(Programs { checked: true, ..Programs::default() }));
+        assert_eq!(activity(&calls), "idle");
+        calls.handle(Do::Programs(Programs::default()));
+        assert_eq!(activity(&calls), "unavailable");
+        calls.handle(Do::Programs(Programs { checked: true, ..Programs::default() }));
+        assert_eq!(activity(&calls), "idle");
+
+        // The UI deliberately hides a candidate for three seconds.
+        calls.live = Some(Live::new(Saved::default()));
+        calls.tell_call();
+        assert!(matches!(told.try_recv(), Ok(News::Tell { event, .. }) if matches!(*event, Event::Call(None))));
+        assert_eq!(activity(&calls), "pending");
+        calls.live.as_mut().unwrap().is_call = true;
+        calls.programs.checked = false;
+        assert_eq!(activity(&calls), "active");
+
+        let legacy: xdm100_core::ipc::State = serde_json::from_str(r#"{"listener_status":"ready"}"#).unwrap();
+        assert_eq!(legacy.call_activity, CallActivity::Unavailable);
+    }
 
     #[test]
     fn a_call_after_a_line_that_was_cut_off_is_kept() {

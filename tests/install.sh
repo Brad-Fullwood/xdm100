@@ -25,7 +25,7 @@ case $cmd in
         case $2 in
             show)
                 case $(<"$HOME/phase") in
-                    fresh|stale) printf 'ActiveState=inactive\nMainPID=0\n' ;;
+                    fresh|stale|standalone) printf 'ActiveState=inactive\nMainPID=0\n' ;;
                     unavailable) exit 1 ;;
                     starting) printf 'ActiveState=activating\nMainPID=42\n' ;;
                     no-pid) echo ActiveState=active ;;
@@ -35,6 +35,7 @@ case $cmd in
             enable)
                 case $scenario in
                     late-call) echo call > "$HOME/phase" ;;
+                    late-pending|late-blind|late-legacy) echo "${scenario#late-}" > "$HOME/phase" ;;
                     late-unknown) echo missing > "$HOME/phase" ;;
                     late-lock) echo locked > "$HOME/phase" ;;
                     interrupted) kill -TERM "$PPID" ;;
@@ -49,10 +50,14 @@ case $cmd in
             lock-error) exit 1 ;;
         esac ;;
     socat)
+        if [[ $* == "-u /dev/null UNIX-CONNECT:xdm100.sock" ]]; then
+            [[ $scenario == standalone ]]
+            exit
+        fi
         [[ $PWD == "$XDG_RUNTIME_DIR" && $* == "-t1 - UNIX-CONNECT:xdm100.sock,shut-none" ]] || exit 1
         read -r first && read -r second
         [[ $first == '"get"' && $second == '"list_calls"' ]] || exit 1
-        state='{"state":{"library_version":1,"recorder":{"recording":false,"dir":null}}}'
+        state='{"state":{"library_version":1,"call_activity":"idle","recorder":{"recording":false,"dir":null}}}'
         call='{"call":null}'
         case $(<"$HOME/phase") in
             recording) state='{"state":{"library_version":1,"recorder":{"recording":true,"dir":"take"}}}' ;;
@@ -60,6 +65,12 @@ case $cmd in
             call) call='{"call":{"app":"Example","notes":false}}' ;;
             notes) call='{"call":{"app":"Example","notes":true}}' ;;
             changed) echo '{"call":{"app":"Example","notes":true}}' ;;
+            pending) state=${state/idle/pending} ;;
+            active) state=${state/idle/active} ;;
+            blind) state=${state/idle/unavailable} ;;
+            unknown-activity) state=${state/idle/unrecognised} ;;
+            mid-probe) echo "${state/idle/pending}" ;;
+            legacy) state='{"state":{"library_version":1,"listener_status":"ready","recorder":{"recording":false,"dir":null}}}' ;;
             new-pid) echo replaced > "$HOME/phase" ;;
             old) state='{"state":{"recorder":{"recording":false,"dir":null}}}' ;;
             future) state='{"state":{"library_version":2,"recorder":{"recording":false,"dir":null}}}' ;;
@@ -111,12 +122,15 @@ check() {
 test_case() {
     check "$@" || { echo "FAILED $1"; cat "$tree/home/log" "$tree/out"; exit 1; }
 }
-for name in recording saving locked call notes changed; do test_case "$name" busy; done
+for name in recording saving locked call notes changed pending active mid-probe; do test_case "$name" busy; done
 for name in unavailable starting no-pid new-pid no-service old future missing no-state no-dir \
-            wrong-type wrong-call error malformed partial timeout lock-error; do
+            wrong-type wrong-call error malformed partial timeout lock-error blind legacy unknown-activity; do
     test_case "$name" unknown
 done
 test_case late-call busy new
+test_case late-pending busy new
+test_case late-blind unknown new
+test_case late-legacy unknown new
 test_case late-lock busy new
 test_case late-unknown unknown new
 test_case interrupted interrupted new
@@ -125,6 +139,9 @@ test_case fresh idle new
 touch "$tree/run/xdm100.sock"
 test_case stale unknown
 test_case stale idle new --confirm-stopped
+test_case standalone unknown old --confirm-stopped
+test_case legacy unknown old --confirm-stopped
+test_case pending busy old --confirm-stopped
 test_case notes busy old --confirm-stopped
 test_case unavailable unknown old --confirm-stopped
 echo "$count installer cases passed"

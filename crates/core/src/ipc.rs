@@ -340,6 +340,17 @@ pub enum ListenerStatus {
     Unavailable,
 }
 
+/// The call detector runs even when no window is reading the meters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallActivity {
+    #[default]
+    Unavailable,
+    Idle,
+    Pending,
+    Active,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -371,6 +382,7 @@ pub struct State {
     pub tune: Option<Tune>,
     pub compare: CompareState,
     pub calls: CallSettings,
+    pub call_activity: CallActivity,
     pub words_settings: WordsSettings,
     pub words: WordsState,
     /// Why the last attempt to reach the mic or audio engine failed.

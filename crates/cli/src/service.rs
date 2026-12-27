@@ -656,6 +656,10 @@ impl Service {
         let news: Vec<News> = self.calls.iter().flat_map(|(_, news)| news.try_iter()).collect();
         for news in news {
             match news {
+                News::Activity(activity) => {
+                    self.state.call_activity = activity;
+                    self.broadcast(&Event::State(self.state.clone()), |_| true);
+                }
                 News::Tell { event, often } => self.broadcast(&event, |p| p.meters || !often),
                 News::Started => {
                     self.call_started();

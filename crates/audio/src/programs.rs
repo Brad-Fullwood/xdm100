@@ -2,8 +2,8 @@
 use anyhow::{Context, Result};
 use pipewire::{self as pw, node::NodeState, types::ObjectType};
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
     sync::mpsc::Sender,
     thread,
@@ -37,6 +37,9 @@ impl Node {
 /// Every stream and device with sound in it, by PipeWire id.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Programs {
+    /// The registry has answered and all recording streams have reported their state.
+    /// False at startup and on the empty snapshot sent when PipeWire disconnects.
+    pub checked: bool,
     pub nodes: BTreeMap<u32, Node>,
     /// Link id to its output node and input node.
     pub links: BTreeMap<u32, [u32; 2]>,
@@ -58,7 +61,7 @@ pub fn follow(to: Sender<Programs>) -> Result<()> {
                 if let Err(e) = listen(&to) {
                     eprintln!("follow programs: {e:#}");
                 }
-                // PipeWire has gone, and every program with it.
+                // Lost visibility is different from a checked, empty graph.
                 if to.send(Programs::default()).is_err() {
                     return;
                 }
@@ -77,18 +80,35 @@ fn listen(to: &Sender<Programs>) -> Result<()> {
     let registry = core.get_registry_rc().context("follow PipeWire programs")?;
     let programs = Rc::new(RefCell::new(Programs::default()));
     let bound = Rc::new(RefCell::new(HashMap::new()));
+    let listed = Rc::new(Cell::new(false));
+    let waiting = Rc::new(RefCell::new(HashSet::new()));
     let send = {
         let (to, mainloop) = (to.clone(), mainloop.downgrade());
+        let (listed, waiting) = (listed.clone(), waiting.clone());
         Rc::new(move |programs: &Programs| {
-            if to.send(programs.clone()).is_err()
+            let mut snapshot = programs.clone();
+            snapshot.checked = listed.get() && waiting.borrow().is_empty();
+            if to.send(snapshot).is_err()
                 && let Some(mainloop) = mainloop.upgrade()
             {
                 mainloop.quit();
             }
         })
     };
+    // A registry round trip covers the initial list, but each node binding
+    // made during that round trip gets its running state separately.
+    let listing = core.sync(0).context("list PipeWire programs")?;
     let _core_listener = core
         .add_listener_local()
+        .done({
+            let (programs, send) = (programs.clone(), send.clone());
+            move |id, seq| {
+                if id == pw::core::PW_ID_CORE && seq == listing {
+                    listed.set(true);
+                    send(&programs.borrow());
+                }
+            }
+        })
         .error({
             let mainloop = mainloop.downgrade();
             move |id, _, _, _| {
@@ -104,6 +124,7 @@ fn listen(to: &Sender<Programs>) -> Result<()> {
         .add_listener_local()
         .global({
             let (programs, bound, send) = (programs.clone(), bound.clone(), send.clone());
+            let waiting = waiting.clone();
             let registry = registry.downgrade();
             move |global| {
                 let prop = |key| global.props.and_then(|p| p.get(key)).unwrap_or_default();
@@ -132,6 +153,10 @@ fn listen(to: &Sender<Programs>) -> Result<()> {
                         ..Default::default()
                     },
                 );
+                if class == "Stream/Input/Audio" {
+                    waiting.borrow_mut().insert(id);
+                    send(&programs.borrow());
+                }
                 // The program's binary and process come with the node's details only.
                 let Some(Ok(node)) = registry.upgrade().map(|r| r.bind::<pw::node::Node, _>(global)) else {
                     return;
@@ -140,6 +165,7 @@ fn listen(to: &Sender<Programs>) -> Result<()> {
                     .add_listener_local()
                     .info({
                         let (programs, send) = (programs.clone(), send.clone());
+                        let waiting = waiting.clone();
                         move |info| {
                             let mut programs = programs.borrow_mut();
                             let mut node = programs.nodes.get(&id).cloned().unwrap_or_default();
@@ -154,7 +180,8 @@ fn listen(to: &Sender<Programs>) -> Result<()> {
                                 node.pid = prop("application.process.id").parse().ok();
                             }
                             node.running = matches!(info.state(), NodeState::Running);
-                            if programs.nodes.get(&id) != Some(&node) {
+                            let first_input_state = waiting.borrow_mut().remove(&id);
+                            if first_input_state || programs.nodes.get(&id) != Some(&node) {
                                 programs.nodes.insert(id, node);
                                 send(&programs);
                             }
@@ -166,6 +193,7 @@ fn listen(to: &Sender<Programs>) -> Result<()> {
         })
         .global_remove(move |id| {
             bound.borrow_mut().remove(&id);
+            waiting.borrow_mut().remove(&id);
             let mut programs = programs.borrow_mut();
             if programs.nodes.remove(&id).is_some() | programs.links.remove(&id).is_some() {
                 send(&programs);

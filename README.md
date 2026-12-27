@@ -47,7 +47,7 @@ Running `./install.sh` again on an existing installation replaces the programs a
 
 The installer uses `socat`, `jq` and `lslocks` (util-linux) to check the running service before replacing files and again just before restarting. If it reports **busy** or **unknown**, it stops and tells you whether it copied the new files. Run it again when idle. Avoid starting a call or recording during the update, as the last check and the restart are separate operations.
 
-If an older service cannot report its activity, verify that calls and saves have finished before stopping it. If a socket remains, use `./install.sh --confirm-stopped` only after checking that no separate `xdm100d service` is running. This accepts a leftover socket only when systemd confirms the service is inactive.
+The check includes the three seconds before a new call appears in the window. If call detection is unavailable, wait for it to reconnect. Older services cannot confirm this state. For a one-time upgrade, verify that all calls and saves have finished, stop the old service with `systemctl --user stop xdm100.service`, then run `./install.sh --confirm-stopped`. This accepts a leftover socket only when systemd confirms the service is inactive and the socket refuses a connection. It cannot override a busy service.
 
 ## Firmware 1.1.0
 

@@ -112,6 +112,7 @@ mod tests {
 
     fn programs(nodes: Vec<Node>, links: &[[u32; 2]]) -> Programs {
         Programs {
+            checked: true,
             nodes: (0..).zip(nodes).collect(),
             links: (100..).zip(links.iter().copied()).collect(),
         }

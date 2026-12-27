@@ -35,7 +35,10 @@ daemon_activity() {
             # A partial last line can mean the probe ended mid-reply.
             if endswith("\n") then split("\n")[:-1] | map(fromjson) else [] end |
             if any(.[]; supported | not) then "unknown"
-            elif any(.[]; .state.recorder.recording or .state.recorder.dir != null or .call != null) then "busy"
+            elif any(.[]; .state.recorder.recording or .state.recorder.dir != null or .call != null or
+                     .state.call_activity == "pending" or .state.call_activity == "active") then "busy"
+            # call:null also covers the first three seconds and a lost watcher.
+            elif any(.[]; has("state") and .state.call_activity != "idle") then "unknown"
             elif any(.[]; has("state")) and any(.[]; has("call")) then "idle"
             else "unknown" end'
 }
@@ -57,7 +60,16 @@ activity() {
     if [[ $state == inactive && $pid == 0 ]]; then
         # A stopped service can leave its socket behind. It could also belong
         # to a manually started daemon, so require confirmation in that case.
-        [[ ! -e $runtime/xdm100.sock || $confirm_stopped == true ]] || return 1
+        if [[ -e $runtime/xdm100.sock ]]; then
+            [[ $confirm_stopped == true ]] || return 1
+            cd -- "$runtime" || return 1
+            # Never override a listening daemon, even outside the user unit.
+            if timeout 3s socat -u /dev/null UNIX-CONNECT:xdm100.sock; then
+                return 1
+            else
+                [[ $? == 1 ]] || return 1
+            fi
+        fi
         echo idle
         return
     fi
