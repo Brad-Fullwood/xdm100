@@ -54,7 +54,7 @@ fn rename_reopen_and_export_the_last_word_at_its_original_frames(cx: &mut TestAp
     let bytes = || originals.each_ref().map(|p| std::fs::read(p).unwrap());
     let before = bytes();
     let mut text = transcript();
-    let start = 3599.750_017;
+    let start = 3_599.750_017;
     text.said.push(Said { who: None, words: vec![Word { start, end: 3600., text: "Fin.".into() }] });
     text.cuts = vec![[3., 9.], [3599.8, 3599.9]];
     let (app, sent, cx) = open(cx, OLD, Page::Recordings);
