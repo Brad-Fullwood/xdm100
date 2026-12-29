@@ -3,6 +3,7 @@ mod app;
 mod aside_view;
 mod assets;
 mod bar;
+mod call_check;
 mod calls_view;
 mod chart;
 mod compare_view;

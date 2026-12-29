@@ -42,6 +42,7 @@ const RECENT: usize = 3;
 enum Act {
     Mute(bool),
     Hear(bool),
+    LevelCheck,
     Record(bool),
     Dictate(bool),
     Notes,
@@ -289,6 +290,7 @@ impl MicApp {
                 self.open_sound(cx);
                 self.send(Request::MicCheck(on));
             }
+            Act::LevelCheck => self.open_level_check(cx),
             Act::SetUp => {
                 self.open_sound(cx);
                 tune_view::start(self, window, cx);
@@ -333,7 +335,7 @@ impl MicApp {
     }
 
     /// The Sound page with the steps of the XDM-100 on it.
-    fn open_sound(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_sound(&mut self, cx: &mut Context<Self>) {
         self.close_compare(cx);
         self.sound_of = Source::Xdm100;
         self.open_page(Page::Mic, cx);
@@ -360,6 +362,12 @@ fn deeds(app: &MicApp) -> [Vec<Row>; 2] {
         later.push(
             Row::new(Act::Hear(true), "headphones", "Hear yourself back", "Mic", "mic check listen test play")
                 .detail("Say something, and it plays it to you"),
+        );
+    }
+    if app.call.is_none() && app.connected {
+        later.push(
+            Row::new(Act::LevelCheck, "audio-lines", "Check my level", "Calls", "before meeting test room noise soundcheck preflight")
+                .detail("Check the room and your voice in 8 seconds, without recording"),
         );
     }
     match state.words.dictation {

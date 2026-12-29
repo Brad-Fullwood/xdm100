@@ -1,0 +1,457 @@
+//! Feed the ordinary window events, without opening a microphone, changing gain or starting playback.
+use super::*;
+use xdm100_core::ipc::{Aside, CallActivity, ListenerStatus};
+
+fn idle(app: &Entity<MicApp>, cx: &mut VisualTestContext) -> State {
+    let mut state = app.read_with(cx, |app, _| app.state.clone());
+    state.call_activity = CallActivity::Idle;
+    tell(app, cx, Event::State(state.clone()));
+    state
+}
+
+fn past(app: &Entity<MicApp>, cx: &mut VisualTestContext) {
+    tell(
+        app,
+        cx,
+        Event::PastCalls(vec![PastCall {
+            app: "Teams".into(),
+            started_unix: 42,
+            name: "Monday catch-up".into(),
+            secs: 100.,
+            talk: talk(),
+            ..PastCall::default()
+        }]),
+    );
+}
+
+fn readings(app: &Entity<MicApp>, cx: &mut VisualTestContext, start: Instant, ticks: std::ops::RangeInclusive<u64>) {
+    speak(app, cx, start, ticks, 0.16);
+}
+
+fn speak(
+    app: &Entity<MicApp>,
+    cx: &mut VisualTestContext,
+    start: Instant,
+    ticks: std::ops::RangeInclusive<u64>,
+    high: f32,
+) {
+    app.update(cx, |app, cx| {
+        for i in ticks {
+            let output = if i < 40 {
+                0.001
+            } else if i % 12 < 4 {
+                0.01
+            } else if i % 30 >= 4 {
+                high * 0.7
+            } else {
+                high
+            };
+            let at = start + Duration::from_millis(i * 50);
+            app.receive(
+                Update::Meters(
+                    Box::new(Meters {
+                        output,
+                        ..Meters::default()
+                    }),
+                    at,
+                ),
+                cx,
+            );
+        }
+    });
+    cx.run_until_parked();
+}
+
+fn labels(cx: &mut VisualTestContext) -> String {
+    cx.update(|window, _| window.debug_a11y_tree_json().expect("screen reader tree"))
+}
+
+#[gpui::test]
+fn level_check_status_and_advice_are_accessible(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    cx.simulate_accessibility_activation();
+    let state = idle(&app, cx);
+    past(&app, cx);
+    let mut muted = state.clone();
+    muted.mic.as_mut().unwrap().muted = true;
+    tell(&app, cx, Event::State(muted));
+    let tree = labels(cx);
+    assert!(tree.contains("Mic muted") && !tree.contains("Ready for a call"));
+    click(cx, "level-check");
+    assert!(labels(cx).contains("Unmute it when"));
+    let mut joining = state.clone();
+    joining.mic.as_mut().unwrap().muted = true;
+    joining.call_activity = CallActivity::Pending;
+    tell(&app, cx, Event::State(joining));
+    let tree = labels(cx);
+    assert!(tree.contains("A call may be using the mic") && !tree.contains("Unmute it when"));
+    click(cx, "level-close");
+    tell(
+        &app,
+        cx,
+        Event::State(State {
+            mic: None,
+            ..state.clone()
+        }),
+    );
+    assert!(labels(cx).contains("No XDM-100"));
+    tell(&app, cx, Event::State(state));
+    click(cx, "level-check");
+    // AT-SPI gets a Label's accessible name from its value.
+    let tree: serde_json::Value = serde_json::from_str(&labels(cx)).unwrap();
+    assert!(tree["nodes"].as_object().unwrap().values().any(|node| {
+        let aria = &node["aria"];
+        aria["role"] == "Label"
+            && aria["value"]
+                .as_str()
+                .is_some_and(|text| text.contains("before Studio sound"))
+    }));
+    click(cx, "level-start");
+    assert!(labels(cx).contains("Stay quiet"));
+    let start = Instant::now();
+    speak(&app, cx, start, 1..=70, 0.96);
+    assert!(labels(cx).contains("Can you hear me clearly"));
+    speak(&app, cx, start, 71..=161, 0.96);
+    let tree = labels(cx);
+    assert!(tree.contains("Peaks near the limit") && tree.contains("Room  -60 dB") && tree.contains("Open Sound"));
+    assert!(tree.contains("Peak  0 dB"));
+    click(cx, "level-sound");
+    app.read_with(cx, |app, _| {
+        assert!(app.level_check.is_none());
+        assert_eq!(app.page, Page::Mic);
+        assert_eq!(app.sound_of, Source::Xdm100);
+    });
+    assert!(requests(&sent).iter().all(|r| matches!(r, Request::Spectrum(_))));
+    assert!(sent.gain.try_iter().next().is_none());
+}
+
+#[gpui::test]
+fn level_check_uses_the_meter_only_and_retries_from_silence(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    let state = idle(&app, cx);
+    past(&app, cx);
+    click(cx, "level-check");
+    assert!(on_screen(cx, "level-start") && !on_screen(cx, "level-room"));
+    click(cx, "level-start");
+    let start = Instant::now();
+    readings(&app, cx, start, 1..=22);
+    assert!(on_screen(cx, "level-room"));
+    readings(&app, cx, start, 23..=100);
+    assert!(on_screen(cx, "level-read") && !on_screen(cx, "level-room"));
+    readings(&app, cx, start, 101..=161);
+    assert!(on_screen(cx, "level-result") && on_screen(cx, "level-start"));
+    click(cx, "level-start");
+    assert!(on_screen(cx, "level-room") && !on_screen(cx, "level-result"));
+    click(cx, "level-close");
+    assert!(!on_screen(cx, "level-check-panel") && on_screen(cx, "level-check"));
+    assert_eq!(requests(&sent), []);
+    assert!(sent.gain.try_iter().next().is_none());
+    app.read_with(cx, |app, _| assert_eq!(app.state, state));
+}
+
+#[gpui::test]
+fn level_check_waits_for_call_and_listener_checks_and_never_unmutes(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    let safe = idle(&app, cx);
+    let listener = Listener {
+        id: 3,
+        name: "Browser".into(),
+        hears: Hears::Xdm100,
+        plain: false,
+    };
+    for bad in [
+        State {
+            mic: None,
+            ..safe.clone()
+        },
+        State {
+            mic: Some(MicState {
+                firmware: OLD,
+                muted: true,
+            }),
+            ..safe.clone()
+        },
+        State {
+            call_activity: CallActivity::Unavailable,
+            ..safe.clone()
+        },
+        State {
+            call_activity: CallActivity::Pending,
+            ..safe.clone()
+        },
+        State {
+            call_activity: CallActivity::Active,
+            ..safe.clone()
+        },
+        State {
+            listener_status: ListenerStatus::Checking,
+            ..safe.clone()
+        },
+        State {
+            listener_status: ListenerStatus::Unavailable,
+            ..safe.clone()
+        },
+        State {
+            listeners: vec![listener.clone()],
+            ..safe.clone()
+        },
+        State {
+            aside: Some(Aside::Starting),
+            ..safe.clone()
+        },
+        State {
+            aside: Some(Aside::On),
+            listeners: vec![Listener {
+                plain: true,
+                ..listener.clone()
+            }],
+            ..safe.clone()
+        },
+        State {
+            aside: Some(Aside::On),
+            listeners: vec![Listener {
+                hears: Hears::Other("Webcam".into()),
+                ..listener.clone()
+            }],
+            ..safe.clone()
+        },
+        State {
+            words: WordsState {
+                dictation: Dictation::Starting,
+                ..WordsState::default()
+            },
+            ..safe.clone()
+        },
+        State {
+            recorder: xdm100_core::recording::RecorderState {
+                recording: true,
+                ..Default::default()
+            },
+            ..safe.clone()
+        },
+        State {
+            recorder: xdm100_core::recording::RecorderState {
+                playing: Some("Library clip".into()),
+                ..Default::default()
+            },
+            ..safe.clone()
+        },
+        State {
+            check: Some(CheckState::default()),
+            ..safe.clone()
+        },
+        State {
+            tune: Some(Tune::Quiet { left: 3. }),
+            ..safe.clone()
+        },
+        State {
+            tune: Some(Tune::Speak { heard: 0.2 }),
+            ..safe.clone()
+        },
+        State {
+            pad_status: [(
+                1,
+                xdm100_core::mixer::PadStatus {
+                    preview: true,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..safe.clone()
+        },
+        State {
+            compare: CompareState {
+                recording: Some(1.0),
+                ..Default::default()
+            },
+            ..safe.clone()
+        },
+    ] {
+        tell(&app, cx, Event::State(bad));
+        assert!(!on_screen(cx, "level-start"));
+        click(cx, "level-blocked");
+        assert!(!on_screen(cx, "level-room"));
+    }
+    tell(
+        &app,
+        cx,
+        Event::State(State {
+            aside: Some(Aside::On),
+            listeners: vec![listener],
+            ..safe
+        }),
+    );
+    click(cx, "level-start");
+    assert!(on_screen(cx, "level-room"));
+    click(cx, "level-close");
+    app.read_with(cx, |app, _| assert!(app.private()));
+    assert_eq!(requests(&sent), []);
+}
+
+#[gpui::test]
+fn level_check_drops_the_prompt_before_a_call_is_confirmed(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    let state = idle(&app, cx);
+    click(cx, "level-start");
+    readings(&app, cx, Instant::now(), 1..=65);
+    assert!(on_screen(cx, "level-read"));
+    tell(
+        &app,
+        cx,
+        Event::State(State {
+            call_activity: CallActivity::Pending,
+            ..state.clone()
+        }),
+    );
+    assert!(on_screen(cx, "level-blocked") && !on_screen(cx, "level-read"));
+    tell(&app, cx, Event::State(state));
+    assert!(on_screen(cx, "level-start") && !on_screen(cx, "level-read"));
+    click(cx, "level-start");
+    tell(
+        &app,
+        cx,
+        Event::Call(Some(Call {
+            app: "Teams".into(),
+            ..Call::default()
+        })),
+    );
+    assert!(on_screen(cx, "call-timeline") && !on_screen(cx, "level-check-panel"));
+    tell(&app, cx, Event::Call(None));
+    assert!(!on_screen(cx, "level-room"));
+    assert_eq!(requests(&sent), []);
+}
+
+#[gpui::test]
+fn playback_between_frames_invalidates_the_level_check(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    idle(&app, cx);
+    for meters in [
+        Meters {
+            compare: Some(0.1),
+            ..Meters::default()
+        },
+        Meters {
+            check: Some(0.1),
+            ..Meters::default()
+        },
+        Meters {
+            taste: Some(0.1),
+            ..Meters::default()
+        },
+    ] {
+        click(cx, "level-start");
+        let start = Instant::now();
+        readings(&app, cx, start, 1..=58);
+        app.update(cx, |app, cx| {
+            app.receive(Update::Meters(Box::new(meters), start + Duration::from_secs(3)), cx);
+            app.receive(Update::Meters(Box::default(), start + Duration::from_millis(3050)), cx);
+        });
+        readings(&app, cx, start, 62..=161);
+        assert!(on_screen(cx, "level-start") && !on_screen(cx, "level-result"));
+    }
+    assert_eq!(requests(&sent), []);
+}
+
+#[gpui::test]
+fn level_check_requires_a_fresh_run_after_interruptions(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Calls);
+    let state = idle(&app, cx);
+    click(cx, "level-start");
+    readings(&app, cx, Instant::now(), 1..=55);
+    tell(
+        &app,
+        cx,
+        Event::State(State {
+            mic: None,
+            ..state.clone()
+        }),
+    );
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(!on_screen(cx, "level-read"));
+    click(cx, "level-start");
+    readings(&app, cx, Instant::now(), 40..=161);
+    assert!(!on_screen(cx, "level-result") && on_screen(cx, "level-start"));
+    click(cx, "level-start");
+    let mut changed = state.clone();
+    if !changed.settings.sound.enabled.remove(&Effect::Gate) {
+        changed.settings.sound.enabled.insert(Effect::Gate);
+    }
+    tell(&app, cx, Event::State(changed));
+    assert!(!on_screen(cx, "level-room"));
+    click(cx, "level-start");
+    readings(&app, cx, Instant::now(), 1..=161);
+    assert!(on_screen(cx, "level-result"));
+    app.update(cx, |app, cx| app.receive(Update::Gain(Some(33.)), cx));
+    cx.run_until_parked();
+    assert!(!on_screen(cx, "level-result"));
+    click(cx, "level-start");
+    app.update(cx, |app, cx| app.open_page(Page::Mic, cx));
+    app.update(cx, |app, cx| app.open_page(Page::Calls, cx));
+    cx.run_until_parked();
+    assert!(!on_screen(cx, "level-room"));
+    click(cx, "level-start");
+    app.update(cx, |app, cx| app.receive(Update::Connected(false), cx));
+    cx.run_until_parked();
+    assert!(on_screen(cx, "calls-waiting") && !on_screen(cx, "level-room"));
+    app.read_with(cx, |app, _| assert!(app.level_check.is_none()));
+}
+
+#[gpui::test]
+fn level_check_is_reachable_with_or_without_call_history(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Calls);
+    idle(&app, cx);
+    for (width, height) in [
+        (760., 540.),
+        (1100., 650.),
+        (1280., 800.),
+        (1896., 1000.),
+        (2196., 1648.),
+        (3052., 1648.),
+    ] {
+        cx.simulate_resize(size(px(width), px(height)));
+        let visible = |cx: &mut VisualTestContext, id| {
+            let bounds = cx.debug_bounds(id).expect(id);
+            assert!(
+                bounds.top() >= px(0.)
+                    && bounds.bottom() <= px(height)
+                    && bounds.left() >= px(0.)
+                    && bounds.right() <= px(width),
+                "{id} at {width} by {height}: {bounds:?}"
+            );
+        };
+        tell(&app, cx, Event::PastCalls(Vec::new()));
+        visible(cx, "level-start");
+        past(&app, cx);
+        visible(cx, "level-check");
+        click(cx, "level-check");
+        visible(cx, "level-start");
+        click(cx, "level-start");
+        let start = Instant::now();
+        readings(&app, cx, start, 1..=70);
+        visible(cx, "level-read");
+        visible(cx, "level-graph");
+        visible(cx, "level-close");
+        readings(&app, cx, start, 71..=161);
+        visible(cx, "level-result");
+        visible(cx, "level-graph");
+        visible(cx, "level-start");
+        click(cx, "level-close");
+    }
+}
+
+#[gpui::test]
+fn level_check_is_searchable_but_find_does_not_start_it(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mixer);
+    idle(&app, cx);
+    past(&app, cx);
+    cx.simulate_keystrokes("ctrl-k");
+    cx.simulate_input("check my level");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(on_screen(cx, "level-start") && !on_screen(cx, "level-room"));
+    app.read_with(cx, |app, _| assert_eq!(app.page, Page::Calls));
+    assert!(requests(&sent).iter().all(|r| matches!(
+        r,
+        Request::ListCalls | Request::ListRecordings | Request::Spectrum(_) | Request::FindSaid(_)
+    )));
+}
