@@ -46,6 +46,7 @@ case $cmd in
                     late-unknown) echo missing > "$HOME/phase" ;;
                     late-missing-helper) echo probe-missing > "$HOME/phase" ;;
                     late-lock) echo locked > "$HOME/phase" ;;
+                    late-save) echo device-saving > "$HOME/phase" ;;
                     interrupted) kill -TERM "$PPID" ;;
                 esac ;;
             daemon-reload|restart) ;;
@@ -55,6 +56,17 @@ case $cmd in
         [[ $1 == --pid && $2 == 42 ]] || exit 1
         case $(<"$HOME/phase") in
             locked) printf 'POSIX READ\nFLOCK WRITE\n' ;;
+            device|late-save)
+                # The old two-column query cannot distinguish the microphone from a take.
+                if [[ $* == *TYPE,MODE,PATH* ]]; then
+                    printf 'FLOCK WRITE /dev/hidraw13\n'
+                else
+                    printf 'FLOCK WRITE\n'
+                fi ;;
+            device-saving) printf 'FLOCK WRITE /dev/hidraw13\nFLOCK WRITE /recordings/take\n' ;;
+            saving-device) printf 'FLOCK WRITE /recordings/take\nFLOCK WRITE /dev/hidraw0\n' ;;
+            similar) printf 'FLOCK WRITE /dev/hidraw13/other\n' ;;
+            missing-path) printf 'FLOCK WRITE /dev/hidraw3\nFLOCK WRITE\n' ;;
             lock-error) exit 1 ;;
         esac ;;
     xdm100d)
@@ -145,6 +157,9 @@ test_case() {
     check "$@" || { echo "FAILED $1"; cat "$tree/home/log" "$tree/out"; exit 1; }
 }
 test_case idle idle new
+test_case device idle new
+for name in device-saving saving-device similar missing-path; do test_case "$name" busy; done
+test_case late-save busy new
 test_case v1-idle idle new
 for name in recording saving locked call notes changed pending active mid-probe; do test_case "$name" busy; done
 for name in unavailable starting no-pid new-pid no-service old zero future wrong-version missing no-state no-dir \
