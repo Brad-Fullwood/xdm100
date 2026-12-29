@@ -49,7 +49,7 @@ service_state() {
 
 activity() {
     local runtime=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
-    local unit key value state= pid= result locks current socket
+    local unit key value state= pid= result locks current socket kind mode path
     unit=$(service_state) || return 1
     while IFS='=' read -r key value; do
         case $key in
@@ -70,8 +70,15 @@ activity() {
     if [[ $result == idle ]]; then
         # lock_recording keeps an exclusive flock through finalisation, even
         # between parts of a long take. Do not compete for the recorder's lock.
-        locks=$(timeout 3s lslocks --pid "$pid" --raw --noheadings --output TYPE,MODE) || return 1
-        if [[ $locks == *"FLOCK WRITE"* ]]; then result=busy; fi
+        # Device::open also holds a write flock while the microphone is connected.
+        # Exclude only that device path. An unidentified lock still blocks the update.
+        locks=$(timeout 3s lslocks --pid "$pid" --raw --noheadings --notruncate --output TYPE,MODE,PATH) || return 1
+        while read -r kind mode path; do
+            if [[ $kind == FLOCK && $mode == WRITE* && ! $path =~ ^/dev/hidraw[0-9]+$ ]]; then
+                result=busy
+                break
+            fi
+        done <<< "$locks"
         current=$(service_state) || return 1
         [[ $current == "$unit" ]] || return 1
     fi
