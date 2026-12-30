@@ -673,8 +673,15 @@ impl MicApp {
                 }
             }
             Update::Service(Event::State(state)) => {
-                if self.level_check.is_some() && self.state.settings.sound != state.settings.sound {
-                    self.interrupt_level_check("The mic sound changed. Check again with the new settings.");
+                if self.level_check.is_some() {
+                    if self.state.settings.sound != state.settings.sound {
+                        self.interrupt_level_check("The mic sound changed. Check again with the new settings.");
+                    } else if self.state.studio != state.studio && (self.state.studio.is_active() || state.studio.is_active()) {
+                        self.interrupt_level_check("Studio changed. Check again with the new settings.");
+                    } else if state.studio.is_active() && self.state.aside != state.aside {
+                        // Private and public sound use separate Studio processors.
+                        self.interrupt_level_check("Mic privacy changed. Start the check again.");
+                    }
                 }
                 if !recent(self.edited) {
                     self.settings = state.settings.clone();
@@ -739,7 +746,7 @@ impl MicApp {
                     // Playback may start and stop between two frames.
                     self.interrupt_level_check("Playback interrupted the check. Try again when it’s quiet.");
                 } else {
-                    self.hear_level_check(at, meters.output);
+                    self.hear_level_check(at, &meters);
                 }
                 let make_up = if Step::Compressor.is_on(self) { self.sound().get(xdm100_core::settings::Param::CompressorGain) as f32 } else { 0.0 };
                 self.history.borrow_mut().make_up = make_up;

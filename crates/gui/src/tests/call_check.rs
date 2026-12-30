@@ -35,6 +35,17 @@ fn speak(
     ticks: std::ops::RangeInclusive<u64>,
     high: f32,
 ) {
+    feed(app, cx, start, ticks, high, |_| [0.; 2]);
+}
+
+fn feed(
+    app: &Entity<MicApp>,
+    cx: &mut VisualTestContext,
+    start: Instant,
+    ticks: std::ops::RangeInclusive<u64>,
+    high: f32,
+    pair: impl Fn(f32) -> [f32; 2],
+) {
     app.update(cx, |app, cx| {
         for i in ticks {
             let output = if i < 40 {
@@ -47,16 +58,12 @@ fn speak(
                 high
             };
             let at = start + Duration::from_millis(i * 50);
-            app.receive(
-                Update::Meters(
-                    Box::new(Meters {
-                        output,
-                        ..Meters::default()
-                    }),
-                    at,
-                ),
-                cx,
-            );
+            let mut meters = Meters {
+                output,
+                ..Meters::default()
+            };
+            meters.studio.peaks = pair(output);
+            app.receive(Update::Meters(Box::new(meters), at), cx);
         }
     });
     cx.run_until_parked();
@@ -64,6 +71,81 @@ fn speak(
 
 fn labels(cx: &mut VisualTestContext) -> String {
     cx.update(|window, _| window.debug_a11y_tree_json().expect("screen reader tree"))
+}
+
+#[gpui::test]
+fn studio_comparison_uses_one_line_and_opens_the_active_step_without_writes(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    cx.simulate_accessibility_activation();
+    let mut state = idle(&app, cx);
+    state.studio.on = true;
+    state.studio.steady.on = true;
+    state.aside = Some(Aside::On);
+    tell(&app, cx, Event::State(state.clone()));
+    past(&app, cx);
+    click(cx, "level-check");
+    assert!(labels(cx).contains("The mic stays private"));
+    click(cx, "level-start");
+    feed(&app, cx, Instant::now(), 1..=161, 0.16, |v| [v * 0.5, v * 0.05]);
+    let tree = labels(cx);
+    for text in [
+        "Quiet after Studio",
+        "20 dB quieter",
+        "Before Studio, room < -66 dB, your line -25 dB, peak -22 dB",
+        "After Studio, room < -66 dB, your line -45 dB, peak -42 dB",
+        "Mic peak  -16 dB",
+    ] {
+        assert!(tree.contains(text), "missing {text}");
+    }
+    assert!(!tree.contains("Good mic level"));
+    click(cx, "level-sound");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.state, state);
+        assert_eq!(app.page, Page::Mic);
+        assert_eq!(app.step, Step::Steady);
+    });
+    assert!(requests(&sent).iter().all(|r| matches!(r, Request::Spectrum(_))));
+    assert!(sent.gain.try_iter().next().is_none());
+}
+
+#[gpui::test]
+fn studio_changes_invalidate_the_measurement_and_missing_readings_are_not_silence(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    cx.simulate_accessibility_activation();
+    let mut state = idle(&app, cx);
+    state.studio.on = true;
+    tell(&app, cx, Event::State(state.clone()));
+    // The master switch alone leaves the plain check in place.
+    assert!(labels(cx).contains("before Studio sound"));
+    click(cx, "level-start");
+    readings(&app, cx, Instant::now(), 1..=60);
+    state.studio.clean.on = true;
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(labels(cx).contains("Studio changed"));
+    click(cx, "level-start");
+    readings(&app, cx, Instant::now(), 1..=161);
+    assert!(labels(cx).contains("Studio level unavailable") && !on_screen(cx, "level-studio"));
+    click(cx, "level-start");
+    feed(&app, cx, Instant::now(), 1..=161, 0.16, |v| [v, 0.]);
+    let tree = labels(cx);
+    assert!(tree.contains("fell below -66 dB") && !tree.contains("dB quieter"));
+    state.studio.clean.amount = 32.;
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(!on_screen(cx, "level-result") && !on_screen(cx, "level-studio"));
+    click(cx, "level-start");
+    feed(&app, cx, Instant::now(), 1..=161, 0.16, |v| [v, v]);
+    assert!(labels(cx).contains("Good level after Studio") && on_screen(cx, "level-studio"));
+    click(cx, "level-start");
+    assert!(!on_screen(cx, "level-studio"));
+    state.aside = Some(Aside::On);
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(labels(cx).contains("Mic privacy changed") && !on_screen(cx, "level-room"));
+    click(cx, "level-start");
+    state.studio.on = false;
+    tell(&app, cx, Event::State(state));
+    assert!(labels(cx).contains("Studio changed") && !on_screen(cx, "level-room"));
+    assert_eq!(requests(&sent), []);
+    assert!(sent.gain.try_iter().next().is_none());
 }
 
 #[gpui::test]
@@ -399,7 +481,11 @@ fn level_check_requires_a_fresh_run_after_interruptions(cx: &mut TestAppContext)
 #[gpui::test]
 fn level_check_is_reachable_with_or_without_call_history(cx: &mut TestAppContext) {
     let (app, _, cx) = open(cx, OLD, Page::Calls);
-    idle(&app, cx);
+    let plain = idle(&app, cx);
+    let mut studio = plain.clone();
+    studio.studio.on = true;
+    studio.studio.clean.on = true;
+    studio.calls.preset = Some("Meetings".into());
     for (width, height) in [
         (760., 540.),
         (1100., 650.),
@@ -435,7 +521,22 @@ fn level_check_is_reachable_with_or_without_call_history(cx: &mut TestAppContext
         visible(cx, "level-result");
         visible(cx, "level-graph");
         visible(cx, "level-start");
+        tell(&app, cx, Event::State(studio.clone()));
+        click(cx, "level-start");
+        feed(&app, cx, Instant::now(), 1..=161, 0.16, |v| [v, v * 0.1]);
+        for id in [
+            "level-result",
+            "level-graph",
+            "level-studio",
+            "level-scope",
+            "level-sound",
+            "level-start",
+            "level-close",
+        ] {
+            visible(cx, id);
+        }
         click(cx, "level-close");
+        tell(&app, cx, Event::State(plain.clone()));
     }
 }
 
