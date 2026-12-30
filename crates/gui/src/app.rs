@@ -300,6 +300,7 @@ pub struct MicApp {
     pub(crate) calls: CallSettings,
     calls_edited: Option<Instant>,
     pub(crate) call: Option<Call>,
+    pub(crate) level_check: Option<crate::call_check::Check>,
     pub(crate) call_known: bool,
     pub(crate) history_loaded: bool,
     pub(crate) history_error: Option<String>,
@@ -510,6 +511,7 @@ impl MicApp {
             calls: CallSettings::default(),
             calls_edited: None,
             call: None,
+            level_check: None,
             call_known: false,
             history_loaded: false,
             history_error: None,
@@ -671,6 +673,9 @@ impl MicApp {
                 }
             }
             Update::Service(Event::State(state)) => {
+                if self.level_check.is_some() && self.state.settings.sound != state.settings.sound {
+                    self.interrupt_level_check("The mic sound changed. Check again with the new settings.");
+                }
                 if !recent(self.edited) {
                     self.settings = state.settings.clone();
                 }
@@ -730,6 +735,12 @@ impl MicApp {
             // The reader of the socket gives these their time.
             Update::Service(Event::Meters(_)) => {}
             Update::Meters(meters, at) => {
+                if meters.compare.is_some() || meters.check.is_some() || meters.taste.is_some() {
+                    // Playback may start and stop between two frames.
+                    self.interrupt_level_check("Playback interrupted the check. Try again when it’s quiet.");
+                } else {
+                    self.hear_level_check(at, meters.output);
+                }
                 let make_up = if Step::Compressor.is_on(self) { self.sound().get(xdm100_core::settings::Param::CompressorGain) as f32 } else { 0.0 };
                 self.history.borrow_mut().make_up = make_up;
                 self.history.borrow_mut().hear(&meters, at);
@@ -861,6 +872,9 @@ impl MicApp {
             Update::Service(Event::Study(study)) => self.receive_study(*study),
             Update::Gain(gain) => {
                 if !recent(self.gain_edited) {
+                    if self.gain != gain {
+                        self.interrupt_level_check("The gain changed. Check again at the new level.");
+                    }
                     self.gain = gain;
                 }
             }
@@ -884,6 +898,9 @@ impl MicApp {
                 }
                 self.firmware_task = Some((task, progress));
             }
+        }
+        if !readings {
+            self.guard_level_check();
         }
         // While pictures move, the next one shows the new readings anyway.
         if !(readings && self.frame.is_some()) {
@@ -1246,6 +1263,9 @@ impl MicApp {
     }
 
     pub fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page != Page::Calls {
+            self.level_check = None;
+        }
         if self.lab.playing && page != Page::Voice {
             self.play_taste(false, cx);
         }
@@ -1973,6 +1993,8 @@ fn update_all<K: Ord>(shown: &mut BTreeMap<K, [Peak; 2]>, read: BTreeMap<K, [f32
 
 impl Render for MicApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A stalled service may never send a last reading or close its socket.
+        self.guard_level_check();
         self.move_needles();
         self.keep_keys(window, cx);
         // Readings come 20 times a second, which is smooth enough for a window in the background.

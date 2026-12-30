@@ -31,6 +31,7 @@ use xdm100_core::{
 };
 
 mod buttons;
+mod call_check;
 mod chapters;
 mod clips;
 mod dictate_settings;
@@ -980,6 +981,44 @@ fn firmware_does_not_install_while_a_check_fails(cx: &mut TestAppContext) {
     assert!(!on_screen(cx, "fw-install-yes"));
     click(cx, "fw-allow");
     assert_eq!(ran(&sent), vec![FirmwareTask::AllowAccess]);
+}
+
+#[gpui::test]
+fn header_record_and_stop_stay_visible_as_the_window_widens(cx: &mut TestAppContext) {
+    let (app, _, cx) = open(cx, OLD, Page::Calls);
+    let mut state = app.read_with(cx, |app, _| app.state.clone());
+    let mut clipped = Vec::new();
+    for (recording, busy) in [(false, false), (true, false), (true, true)] {
+        if recording {
+            state.recorder.recording = true;
+            state.recorder.elapsed_secs = 3800.;
+            state.listeners = vec![Listener {
+                id: 1,
+                name: "A conference in a browser with a long window title".into(),
+                hears: Hears::Xdm100,
+                plain: false,
+            }];
+        }
+        tell(&app, cx, Event::State(state.clone()));
+        if busy {
+            words_state(&app, cx, |w| w.dictation = Dictation::Listening);
+            app.update(cx, |app, _| crate::voice::Pedal::Robot.set_on(&mut app.mixer.voice, true));
+        }
+        for width in [760., 1099., 1100., 1152., 1200., 1280., 1400., 1500., 1799., 1800., 1896.] {
+            cx.simulate_resize(size(px(width), px(650.)));
+            cx.run_until_parked();
+            if busy && (1100.0..1400.0).contains(&width) {
+                let mute = cx.debug_bounds("mute").unwrap();
+                assert!(mute.size.width >= px(260.), "no space for the meter: {mute:?} at {width}");
+                assert!(mute.right() <= cx.debug_bounds("effects-off").unwrap().left());
+            }
+            let button = cx.debug_bounds("record").unwrap();
+            if button.right() > px(width) || button.left() < px(0.) {
+                clipped.push((recording, busy, width, button));
+            }
+        }
+    }
+    assert!(clipped.is_empty(), "{clipped:?}");
 }
 
 #[gpui::test]

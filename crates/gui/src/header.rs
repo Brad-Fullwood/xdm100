@@ -421,6 +421,10 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     };
     let ground = alarm.map_or(theme::rail(), |colour| theme::mix(theme::rail(), colour, 0.34));
     let live = there && !muted;
+    let effects = effects(app, small, cx);
+    let running = running(app, tight(window), cx);
+    // Use the meter inside Mute when extra stop buttons need the space.
+    let inline_meter = small || (tight(window) && (effects.is_some() || !running.is_empty()));
     div()
         .flex_none()
         .flex()
@@ -431,27 +435,24 @@ pub fn strip(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         .bg(ground)
         .border_b_2()
         .border_color(alarm.unwrap_or(theme::well()))
-        .child(state(app, there, small, cx))
+        .child(state(app, there, inline_meter, cx).when(inline_meter && !small, |s| s.min_w(px(300.))))
         .when(minutes(window), |s| {
-            // The level and who hears it stand together and keep their widths through a call. The last minute takes
-            // what is left before the sound menu.
+            // The last minute takes the space left before the sound menu.
             let (long, card) = if huge(window) { (560., 640.) } else if f32::from(window.viewport_size().width) > 2100.0 { (440., 440.) } else { (360., 380.) };
             s.child(device(app, cx))
-                .child(meter(app, live, muted || lost).flex_none().w(px(long)))
+                .child(meter(app, live, muted || lost).flex_initial().w(px(long)))
                 .child(level(app, live))
-                .child(who(app, false, 1.0, cx).w(px(card)).overflow_hidden())
+                .child(who(app, false, 1.0, cx).w(px(card)))
                 .child(div().flex_1().min_w(px(150.)).child(minute(app, there, if huge(window) { 620. } else { 262. })))
         })
-        .when(!small && !minutes(window), |s| {
-            // Everything keeps its place when the mic is muted.
-            // The meter takes what is left.
-            // The warning about effects needs its place in a tight window.
-            s.when(roomy(window) || !Pedal::ALL.into_iter().any(|p| p.is_on(&app.mixer.voice)), |s| s.child(device(app, cx)))
+        .when(!inline_meter && !minutes(window), |s| {
+            // At the first full-width layout the device name would crowd out who hears the mic.
+            s.when(window.viewport_size().width >= px(1200.), |s| s.child(device(app, cx)))
                 .child(meter(app, live, muted || lost))
                 .child(level(app, live))
         })
-        .children(effects(app, small, cx))
-        .children(running(app, small || tight(window), cx))
+        .children(effects)
+        .children(running)
         .when(!minutes(window), |s| s.child(who(app, small, if roomy(window) { 150. } else { 0. }, cx)))
         .child(sound(app, small, cx))
         // The Library has a large one of its own (at small widths, only on Recordings).
@@ -656,7 +657,10 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
         .aria_label(head.clone())
         .tab_index(0)
         .flex()
-        .flex_none()
+        // A long app name must give way to the buttons for recording and stopping.
+        .flex_initial()
+        .min_w(px(46.))
+        .overflow_hidden()
         .items_center()
         .gap_2()
         .h(px(46.))
@@ -686,6 +690,7 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
         .when(!small || call.is_some(), |s| {
             s.child(
                 div()
+                    .min_w_0()
                     .when((1.0..2.0).contains(&share), |s| s.flex_none())
                     // The words change while people talk, and the strip must not move with them.
                     .when(!small && call.is_some(), |s| s.min_w(px(158.)))
@@ -695,7 +700,7 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(title(head, 18.).text_color(ink).when(!small && share <= 0.0, |s| s.line_height(px(19.))))
+                            .child(title(head, 18.).truncate().text_color(ink).when(!small && share <= 0.0, |s| s.line_height(px(19.))))
                             .when(notes, |s| s.child(lamp(true, theme::red(), 9.))),
                     )
                     .child(
@@ -703,7 +708,7 @@ fn who(app: &MicApp, small: bool, share: f32, cx: &mut Context<MicApp>) -> State
                             .text_size(px(12.5))
                             .line_height(px(15.))
                             .text_color(if muted { theme::text() } else { theme::dim() })
-                            .whitespace_nowrap()
+                            .truncate()
                             .child(detail),
                     )
                     .children(call.filter(|_| !small && share <= 0.0).and_then(|c| c.talk.your_share()).map(|yours| {
@@ -779,6 +784,7 @@ fn sound(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
     div()
         // One width for every name, so that nothing beside it moves.
         .flex_none()
+        .max_w(px(150.))
         .when(!small, |s| s.w(px(150.)))
         .when(!small, |s| {
             s.child(

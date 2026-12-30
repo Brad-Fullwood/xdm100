@@ -3,6 +3,7 @@
 use crate::{
     bar::Scrolls,
     app::{Confirm, InputField, MicApp, Page},
+    call_check,
     chart::{Frame, Row},
     controls::{
         Look, button, choices, decibels, duration, icon, lamp, led_row_in, menu, note, on_rack, panel, plate, tip, title,
@@ -65,6 +66,7 @@ fn shown(app: &MicApp) -> Shown<'_> {
 impl MicApp {
     /// Open a past call, or the one going on now, with its notes.
     pub(crate) fn choose_call(&mut self, started: Option<u64>, cx: &mut Context<Self>) {
+        self.level_check = None;
         self.selected_call = started;
         self.finding.calls.set_offset(point(px(0.), px(0.)));
         self.call_settings_open = false;
@@ -151,8 +153,10 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let list = history(app, small, window, cx).flex_none();
     let mut main = page::stack().when(!small, |s| s.gap(px(16.)));
     // A low window has this in one line above the list instead.
-    if app.call.is_none() && !empty && (small || !header::low(window)) {
-        main = main.child(ready(app, small));
+    if !empty && app.level_check.is_some() {
+        main = main.child(call_check::render(app, cx));
+    } else if app.call.is_none() && !empty && (small || !header::low(window)) {
+        main = main.child(ready(app, small, cx));
     }
     match current {
         Shown::Live(call) => {
@@ -208,9 +212,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         // A line of settings that goes across a large window has its button far from its name.
         Shown::Nothing if width == Width::Large => {
             let half = |part: Div| part.flex_1().min_w_0().max_w(px(800.));
-            main = main.child(div().flex().items_start().gap(px(16.)).child(half(idle(app))).children(setup.take().map(half)));
+            main = main.child(div().flex().items_start().gap(px(16.)).child(half(idle(app, cx))).children(setup.take().map(half)));
         }
-        Shown::Nothing => main = main.child(idle(app)),
+        Shown::Nothing => main = main.child(idle(app, cx)).children(setup.take()),
     }
     if small {
         return page::stack().child(main).when(!empty, |s| s.child(settings_button(app, true, cx))).children(setup).child(list);
@@ -240,6 +244,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
 fn settings_button(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Stateful<Div> {
     let look = if app.call_settings_open { Look::Lit(theme::cream()) } else { Look::Quiet };
     button("call-settings", Some("settings"), if small { "Call settings" } else { "" }, look, cx, |app, _, cx| {
+        app.level_check = None;
         app.call_settings_open = !app.call_settings_open;
         app.finding.calls.set_offset(point(px(0.), px(0.)));
         app.menu = None;
@@ -267,8 +272,13 @@ fn waits(app: &MicApp) -> String {
 
 /// The strip of the call while there is none: the sound a call gets, whether the mic is right for it, and what happens by
 /// itself.
-fn ready(app: &MicApp, small: bool) -> Div {
-    let (words, advice, colour) = mic_view::verdict(app);
+fn ready(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
+    let (heading, tint) = call_check::status(app);
+    // Don't ask for speech while another app may hear it.
+    let (words, advice, colour) = match app.level_check_blocker() {
+        Some(why) if app.state.mic.is_some() && !app.muted() => ("Check on hold".into(), why, theme::amber()),
+        _ => mic_view::verdict(app),
+    };
     let sound = app.calls.preset.clone().unwrap_or_else(|| app.sound_name().0.to_string());
     let mut then: Vec<&str> = vec![];
     if app.calls.pause_music {
@@ -288,9 +298,9 @@ fn ready(app: &MicApp, small: bool) -> Div {
             .when(!more.is_empty(), |s| s.child(div().text_size(px(13.)).text_color(theme::dim()).truncate().child(more)))
     };
     panel().debug_selector(|| "call-ready".into()).flex_none().flex_row().flex_wrap().items_start().gap_x_5().gap_y_3().py_3()
-        .child(div().flex().flex_none().items_center().gap_3().w(px(if small { 300. } else { 320. }))
-            .child(icon("phone", 26., theme::dim()))
-            .child(div().flex_1().min_w_0().child(title("Ready for a call", 22.)).child(div().text_size(px(13.)).text_color(theme::dim()).child(waits(app)))))
+        .child(div().flex().flex_none().flex_col().items_start().gap_2().w(px(if small { 226. } else { 250. }))
+            .child(title(heading, 21.).id("call-status").role(Role::Status).aria_label(heading).text_color(tint).tooltip(tip(waits(app))))
+            .child(call_check::entry(cx)))
         .child(fact("Sound", sound, if app.calls.preset.is_some() { "Comes on with the call" } else { "The one in use now" }.into(), theme::text()))
         .child(fact("Mic", words, advice.into(), if colour == theme::red() || colour == theme::amber() || colour == theme::live() { colour } else { theme::text() }))
         .child(fact("When it starts", then, "Take notes is off until you press it".into(), theme::text()))
@@ -344,40 +354,13 @@ fn retry(cx: &mut Context<MicApp>) -> Stateful<Div> {
     })
 }
 
-fn idle(app: &MicApp) -> Div {
-    panel()
-        .items_center()
-        .justify_center()
-        .gap_3()
-        .p_8()
-        .min_h(px(300.))
-        .child(
-            div()
-                .flex_none()
-                .size(px(96.))
-                .rounded_full()
-                .bg(theme::well())
-                .border_4()
-                .border_color(theme::raised())
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon("phone", 40., theme::dim())),
-        )
-        .child(title("No call now", 30.))
-        .child(
-            note(format!(
-                "{} You then see here who talks and for how long, and afterwards the call is in the list.",
-                waits(app)
-            ))
-            .max_w(px(520.))
-            .text_center(),
-        )
-        .child(
-            note("Only how loud each side is gets measured. No sound is kept unless you press Take notes in a call.")
-                .max_w(px(520.))
-                .text_center(),
-        )
+fn idle(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+    let (heading, tint) = call_check::status(app);
+    page::stack().flex_none().child(call_check::render(app, cx))
+        .child(panel().flex_none()
+            .child(title(heading, 21.).id("call-status").role(Role::Status).aria_label(heading).text_color(tint))
+            .child(note(waits(app)))
+            .child(note("During a call you’ll see who talks and for how long. No call audio is saved unless you choose Take notes.")))
 }
 
 /// The same instant in the header and on the call. A turn can include a breath or an interruption.
@@ -980,29 +963,22 @@ fn history(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>)
             .child(title(duration(call.secs), 21.))
     });
     // Without a call the page shows the last one, so a window without room for the strip over it says here that none is on.
-    let none = (app.call.is_none() && !small && compact && !app.past_calls.is_empty()).then(|| {
+    let none = (app.call.is_none() && app.level_check.is_none() && !small && compact && !app.past_calls.is_empty()).then(|| {
+        let (heading, tint) = call_check::status(app);
         div()
             .debug_selector(|| "call-none".into())
             .flex()
             .flex_none()
-            .items_center()
-            .gap_3()
+            .flex_col()
+            .items_start()
+            .gap_2()
             .px_3()
             .py_2()
             .rounded_md()
             .border_1()
             .border_color(theme::line())
-            .child(lamp(false, theme::live(), 14.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(title("Ready for a call", 18.))
-                    .child(div().text_size(px(13.)).text_color(theme::dim()).truncate().child(match mic_view::verdict(app) {
-                        (words, ..) if words == "Say something" => "It shows here by itself".to_owned(),
-                        (words, ..) => format!("Your mic: {}", words.to_lowercase()),
-                    })),
-            )
+            .child(title(heading, 18.).id("call-status").role(Role::Status).aria_label(heading).text_color(tint).tooltip(tip(waits(app))))
+            .child(call_check::entry(cx))
     });
     let page = panel().debug_selector(|| "past-calls-panel".into()).children(now).children(none);
     if let Some(why) = &app.history_error {
