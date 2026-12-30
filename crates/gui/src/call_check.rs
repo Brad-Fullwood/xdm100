@@ -5,7 +5,7 @@ mod levels;
 use crate::{
     app::{Assist, MicApp, Page},
     chart,
-    controls::{Look, blocked, button, icon, note, panel, title},
+    controls::{Look, blocked, button, icon, note, panel, tip, title},
     history, recordings_view,
     sound_view::Step,
     theme,
@@ -86,6 +86,7 @@ impl MicApp {
     fn begin_level_check(&mut self, cx: &mut Context<Self>) {
         if self.page == Page::Calls && self.level_check_blocker().is_none() {
             let run = Run::new(Instant::now(), self.state.studio.is_active());
+            self.call_settings_open = false;
             self.level_check = Some(Check(Phase::Measuring(Box::new(run))));
             self.finding.calls.set_offset(point(px(0.), px(0.)));
         }
@@ -158,9 +159,94 @@ pub(crate) fn entry(cx: &mut Context<MicApp>) -> Stateful<Div> {
     )
 }
 
+pub(crate) struct CallPreset<'a> {
+    pub name: &'a str,
+    pub effect: &'static str,
+    pub colour: Hsla,
+}
+
+impl CallPreset<'_> {
+    pub fn label(&self) -> String {
+        format!("Your call preset “{}”. {}.", self.name, self.effect)
+    }
+}
+
+/// Use the same saved sound lookup as Sound, including presets with no Studio
+/// settings. A name alone cannot tell whether the sound has since been edited.
+pub(crate) fn call_preset(app: &MicApp) -> Option<CallPreset<'_>> {
+    let name = app.calls.preset.as_deref()?;
+    let effect = match app.saved(name) {
+        _ if app.calls.apps.is_empty() => "No call apps selected",
+        None => "Preset missing",
+        Some(_) if app.kept.is_some() => "The call ends this preview",
+        Some(preset) => {
+            let now = app.whole();
+            let mic = now.sound.complete() != preset.sound.complete();
+            let studio = preset.studio.complete();
+            match (mic, now.studio.is_active(), studio.is_active()) {
+                (false, true, false) => "Studio turns off",
+                (false, false, true) => "Studio turns on",
+                (true, true, false) => "Mic settings change and Studio turns off",
+                (true, false, true) => "Mic settings change and Studio turns on",
+                (true, _, _) if now.studio != studio => "Mic and Studio settings change",
+                (false, _, _) if now.studio != studio => "Studio settings change",
+                (true, _, _) => "Mic settings change",
+                _ => {
+                    return Some(CallPreset {
+                        name,
+                        effect: "Matches current settings",
+                        colour: theme::live(),
+                    });
+                }
+            }
+        }
+    };
+    Some(CallPreset {
+        name,
+        effect,
+        colour: theme::amber(),
+    })
+}
+
+fn preset_row(preset: CallPreset<'_>, review: bool, cx: &mut Context<MicApp>) -> Div {
+    let label = preset.label();
+    let summary = div()
+        .id("level-preset")
+        .debug_selector(|| "level-preset".into())
+        .role(Role::Label)
+        .aria_value(label.clone())
+        .tooltip(tip(label))
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .text_size(px(14.))
+        .child(icon("phone", 15., theme::dim()))
+        .child(div().flex_none().text_color(theme::dim()).child("Call preset"))
+        .child(div().min_w_0().truncate().child(preset.name.to_owned()))
+        .child(div().flex_none().text_color(preset.colour).child(preset.effect));
+    div().flex().items_center().gap_2().child(summary).when(review, |s| {
+        s.child(button(
+            "level-review",
+            None,
+            "Review preset",
+            Look::Quiet,
+            cx,
+            |app, _, cx| app.show_call_settings(true, cx),
+        ))
+    })
+}
+
 impl Advice {
     fn check_studio(self) -> bool {
-        matches!(self, Self::StudioQuiet | Self::StudioLoud | Self::StudioBackground)
+        matches!(
+            self,
+            Self::StudioQuiet
+                | Self::StudioLoud
+                | Self::StudioBackground
+                | Self::QuietEnding { check_studio: true, .. }
+        )
     }
 }
 
@@ -273,7 +359,7 @@ pub(crate) fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         Phase::Finished(report, peaks) => body
             .child(message(explanation(report)).debug_selector(|| "level-result".into()))
             .child(graph(peaks.clone(), TOTAL, Some(*report)))
-            .when_some(report.studio, |s, pair| s.child(comparison(pair))),
+            .when_some(report.studio, |s, pair| s.child(comparison(pair, report.advice))),
         Phase::Stopped(reason) => body.child(message(*reason).text_color(theme::amber())),
     };
     let scope = match phase {
@@ -290,19 +376,22 @@ pub(crate) fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     if app.private() {
         scope.push_str(" The mic stays private.");
     }
-    if app.calls.preset.is_some() {
-        scope.push_str(" Your call preset can change the sound.");
+    if app.kept.is_some() && app.calls.preset.is_none() && !app.calls.apps.is_empty() {
+        scope.push_str(" A call ends this sound preview.");
     }
-    body.child(
-        div()
-            .id("level-scope")
-            .debug_selector(|| "level-scope".into())
-            .role(Role::Label)
-            .aria_value(scope.clone())
-            .text_size(px(13.))
-            .text_color(theme::dim())
-            .child(scope),
-    )
+    // Without any history the preset selector already sits next to this check.
+    let review = !running && !app.call_settings_open && !app.past_calls.is_empty();
+    body.children(call_preset(app).map(|preset| preset_row(preset, review, cx)))
+        .child(
+            div()
+                .id("level-scope")
+                .debug_selector(|| "level-scope".into())
+                .role(Role::Label)
+                .aria_value(scope.clone())
+                .text_size(px(13.))
+                .text_color(theme::dim())
+                .child(scope),
+        )
 }
 
 fn message(text: impl Into<SharedString>) -> Stateful<Div> {
@@ -370,6 +459,15 @@ fn verdict(advice: Advice) -> (&'static str, &'static str, Hsla) {
             "There’s room for louder words.",
             theme::live(),
         ),
+        Advice::QuietEnding { check_studio, .. } => (
+            "Quieter at the end",
+            if check_studio {
+                "Check the Studio settings in Sound."
+            } else {
+                "Keep the same distance from the mic through the last word."
+            },
+            theme::amber(),
+        ),
     }
 }
 
@@ -390,6 +488,18 @@ fn db(value: f32) -> String {
 
 fn explanation(report: &Report) -> SharedString {
     let advice = verdict(report.advice).1;
+    if let Advice::QuietEnding { drop_db, .. } = report.advice {
+        let what = if report.studio.is_some() {
+            "After Studio, the end"
+        } else {
+            "The end"
+        };
+        let change = match drop_db {
+            Some(db) => format!("was about {db} dB quieter than the start"),
+            None => format!("fell below {:.0} dB", history::FLOOR),
+        };
+        return format!("{what} {change}. {advice}").into();
+    }
     let Some([before, after]) = report.studio else {
         return advice.into();
     };
@@ -418,12 +528,24 @@ fn change(what: &str, before: f32, after: f32) -> String {
 
 /// The same fixed dB scale for every bar. The live header meter only draws one
 /// signal and would hide changes below its lowest LED.
-fn comparison([before, after]: [Levels; 2]) -> Stateful<Div> {
-    let describe = |v: Levels| format!("room {}, your line {}, peak {}", db(v.room), db(v.speech), db(v.peak));
+fn comparison([before, after]: [Levels; 2], advice: Advice) -> Stateful<Div> {
+    // A gate can suppress the ending without changing either the whole line
+    // or its loudest peak. Show both sides for the highlighted interval.
+    let ending = match advice {
+        Advice::QuietEnding { levels, .. } => Some(levels),
+        _ => None,
+    };
+    let describe = |v: Levels, i: usize| {
+        let mut text = format!("room {}, your line {}, peak {}", db(v.room), db(v.speech), db(v.peak));
+        if let Some(levels) = ending {
+            text.push_str(&format!(", ending {}", db(levels[i])));
+        }
+        text
+    };
     let label = format!(
         "Before Studio, {}. After Studio, {}.",
-        describe(before),
-        describe(after)
+        describe(before, 0),
+        describe(after, 1)
     );
     let cell = |value, colour| {
         div()
@@ -443,12 +565,13 @@ fn comparison([before, after]: [Levels; 2]) -> Stateful<Div> {
             .child(div().w(px(62.)).text_right().child(db(value)))
     };
     let row = || div().flex().items_center().gap_4();
-    let readings = |name: &'static str, colour, v: Levels| {
+    let readings = |name: &'static str, colour, v: Levels, i: usize| {
         row()
             .child(div().w(px(110.)).child(chart::key(colour, name)))
             .child(cell(v.room, colour))
             .child(cell(v.speech, colour))
             .child(cell(v.peak, colour))
+            .when_some(ending, |s, levels| s.child(cell(levels[i], colour)))
     };
     div()
         .id("level-studio")
@@ -467,10 +590,13 @@ fn comparison([before, after]: [Levels; 2]) -> Stateful<Div> {
             row()
                 .text_color(theme::dim())
                 .child(div().w(px(110.)))
-                .children(["Room", "Your line", "Peak"].map(|title| div().flex_1().text_right().child(title))),
+                .children(["Room", "Your line", "Peak"].map(|title| div().flex_1().text_right().child(title)))
+                .when(ending.is_some(), |s| {
+                    s.child(div().flex_1().text_right().child("Ending"))
+                }),
         )
-        .child(readings("Before Studio", theme::cream(), before))
-        .child(readings("After Studio", theme::paint(7), after))
+        .child(readings("Before Studio", theme::cream(), before, 0))
+        .child(readings("After Studio", theme::paint(7), after, 1))
 }
 
 /// Both parts use the same fixed scale. Normalising each part as a recording would
@@ -479,6 +605,14 @@ fn graph(peaks: Vec<f32>, elapsed: Duration, result: Option<Report>) -> Stateful
     let split = ROOM as f32 / peaks.len() as f32;
     let room_colour = theme::cream();
     let voice_colour = theme::compressor();
+    let mut parts = vec![([0., split], room_colour)];
+    let ending = if let Some(Advice::QuietEnding { bins, .. }) = result.map(|r| r.advice) {
+        let range = bins.map(|i| i as f32 / peaks.len() as f32);
+        parts.push((range, theme::phones()));
+        Some(range.map(|fraction| fraction * TOTAL.as_secs_f32()))
+    } else {
+        None
+    };
     let played = (result.is_none()).then(|| elapsed.as_secs_f32() / TOTAL.as_secs_f32());
     let (room, line, end) = match result {
         Some(report) => (
@@ -499,11 +633,14 @@ fn graph(peaks: Vec<f32>, elapsed: Duration, result: Option<Report>) -> Stateful
             )
         }
     };
-    let label = match result {
+    let mut label = match result {
         Some(_) => format!("{room}, {line}, {end}"),
         None if elapsed < QUIET => format!("Room, {end}"),
         None => format!("Your line, {end}"),
     };
+    if let Some([from, to]) = ending {
+        label.push_str(&format!(". Ending highlighted from {from:.1} to {to:.1} seconds."));
+    }
     div()
         .id("level-graph")
         .debug_selector(|| "level-graph".into())
@@ -531,6 +668,9 @@ fn graph(peaks: Vec<f32>, elapsed: Duration, result: Option<Report>) -> Stateful
                 .items_center()
                 .child(div().w(relative(split)).child(chart::key(room_colour, room)))
                 .child(chart::key(voice_colour, line))
+                .when(ending.is_some(), |s| {
+                    s.child(chart::key(theme::phones(), "Ending").ml_4())
+                })
                 .child(div().flex_1().text_right().text_size(px(14.)).child(end)),
         )
         .child(div().h(px(44.)).child(recordings_view::waveform_to(
@@ -540,6 +680,6 @@ fn graph(peaks: Vec<f32>, elapsed: Duration, result: Option<Report>) -> Stateful
             voice_colour,
             vec![],
             vec![],
-            vec![([0., split], room_colour)],
+            parts,
         )))
 }

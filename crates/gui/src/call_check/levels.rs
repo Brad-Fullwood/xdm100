@@ -24,6 +24,12 @@ pub(super) enum Advice {
     StudioLoud,
     StudioBackground,
     StudioGood,
+    QuietEnding {
+        bins: [usize; 2],
+        levels: [f32; 2],
+        drop_db: Option<i32>,
+        check_studio: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -173,7 +179,17 @@ impl Run {
             (Advice::Good, None) if self.studio.is_some() => Advice::StudioMissing,
             (advice, _) => advice,
         };
-        Ok(Report { mic, studio, advice })
+        // A good overall level can hide a soft ending. Keep any stronger warning.
+        let ending = match (advice, studio, &self.studio) {
+            (Advice::Good, _, _) => quiet_ending(&self.peaks, &self.peaks, mic),
+            (Advice::StudioGood, Some([input, _]), Some([before, after])) => quiet_ending(before, after, input),
+            _ => None,
+        };
+        Ok(Report {
+            mic,
+            studio,
+            advice: ending.unwrap_or(advice),
+        })
     }
 
     fn mic_advice(
@@ -213,6 +229,49 @@ impl Run {
             Advice::Good
         }
     }
+}
+
+/// Compare the first and last thirds of sustained sound. The fixed six-second
+/// prompt usually has silence left over, so the last second alone is misleading.
+fn quiet_ending(before: &Peaks, after: &Peaks, input: Levels) -> Option<Advice> {
+    // Select intervals from the input even if processing removes the ending.
+    // An isolated bar (for example a key press after speaking) doesn't count.
+    let threshold = (input.room + 10.).max(input.speech - 20.);
+    let audible = |i: usize| (ROOM..COUNT).contains(&i) && before[i].is_some_and(|db| db >= threshold);
+    let active: Vec<_> = (ROOM..COUNT)
+        .filter(|&i| audible(i) && (audible(i - 1) || audible(i + 1)))
+        .filter_map(|i| Some((i, [before[i]?, after[i]?])))
+        .collect();
+    let n = (active.len() / 3).min(12);
+    if n < 6 {
+        return None;
+    }
+    let first = &active[..n];
+    let last = &active[active.len() - n..];
+    // Require at least 600 ms at each end, without stitching together widely
+    // separated bursts. The pause between sentences can be longer.
+    if [first, last].iter().any(|part| part[n - 1].0 - part[0].0 >= 2 * n) {
+        return None;
+    }
+    let louder = |part: &[(usize, [f32; 2])], channel: usize| {
+        let mut values: Vec<_> = part.iter().map(|(_, pair)| pair[channel]).collect();
+        values.sort_by(f32::total_cmp);
+        values[values.len() * 2 / 3]
+    };
+    let start = louder(first, 1);
+    let end = louder(last, 1);
+    let drop = start - end;
+    if start < history::FLOOR || drop < 6. {
+        return None;
+    }
+    let input_end = louder(last, 0);
+    let input_drop = louder(first, 0) - input_end;
+    Some(Advice::QuietEnding {
+        bins: [last[0].0, last[n - 1].0 + 1],
+        levels: [input_end, end],
+        drop_db: (end >= history::FLOOR).then(|| drop.round() as i32),
+        check_studio: drop - input_drop >= 3.,
+    })
 }
 
 pub(super) const INTERRUPTED: &str = "The mic meter stopped updating. Check the USB connection and try again.";
@@ -263,6 +322,79 @@ mod tests {
             assert_eq!(run.hear(at, &meters), Ok(None));
         }
         run.hear(start + TOTAL, &reading(1.)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn finds_a_sustained_drop_even_when_the_speaker_finishes_early() {
+        let line = |end| {
+            measure(|i| match i {
+                50..90 => phrase(i, -14.),
+                90..116 => phrase(i, end),
+                150 => -10., // one key tap after the line
+                _ => -58.,
+            })
+        };
+        assert_eq!(line(-14.).advice, Advice::Good);
+        assert_eq!(line(-17.).advice, Advice::Good);
+        let Advice::QuietEnding {
+            bins,
+            levels,
+            drop_db,
+            check_studio,
+        } = line(-24.).advice
+        else {
+            panic!("missed the quiet ending");
+        };
+        assert_eq!(drop_db, Some(10));
+        assert_eq!(levels.map(f32::round), [-24.; 2]);
+        assert!(!check_studio);
+        assert!(bins[0] >= 45 && bins[1] <= 58);
+    }
+
+    #[test]
+    fn a_pause_one_soft_syllable_or_a_short_line_is_not_a_fade() {
+        for (start, end) in [(52, 84), (52, 132), (52, 160)] {
+            let report = measure(|i| {
+                if !(start..end).contains(&i) || (88..106).contains(&i) {
+                    -57.
+                } else {
+                    phrase(i, if i >= end - 4 { -27. } else { -14. })
+                }
+            });
+            assert!(!matches!(report.advice, Advice::QuietEnding { .. }));
+        }
+    }
+
+    #[test]
+    fn only_warn_for_the_ending_that_leaves_studio_and_keep_stronger_advice() {
+        let compare =
+            |input, output| studio_run(-14., |i, v| if i < 118 { [v, v] } else { [v * input, v * output] }).advice;
+        assert_eq!(compare(0.25, 1.), Advice::StudioGood);
+        assert!(matches!(
+            compare(0.25, 0.25),
+            Advice::QuietEnding {
+                check_studio: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            compare(1., 0.25),
+            Advice::QuietEnding {
+                drop_db: Some(12),
+                check_studio: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            compare(1., 0.),
+            Advice::QuietEnding {
+                drop_db: None,
+                check_studio: true,
+                ..
+            }
+        ));
+        let loud = studio_run(-7., |i, v| [v, if i < 118 { v } else { v * 0.1 }]);
+        assert_eq!(loud.advice, Advice::Loud);
     }
 
     #[test]

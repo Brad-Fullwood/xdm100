@@ -64,6 +64,16 @@ fn shown(app: &MicApp) -> Shown<'_> {
 }
 
 impl MicApp {
+    pub(crate) fn show_call_settings(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.call_settings_open = open;
+        self.finding.calls.set_offset(point(px(0.), px(0.)));
+        if open {
+            self.finding.call_history.set_offset(point(px(0.), px(0.)));
+        }
+        self.menu = None;
+        cx.notify();
+    }
+
     /// Open a past call, or the one going on now, with its notes.
     pub(crate) fn choose_call(&mut self, started: Option<u64>, cx: &mut Context<Self>) {
         self.level_check = None;
@@ -141,9 +151,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         // The button that opened them can be at the other end of the window.
         div().relative().child(s).child(div().absolute().top(px(12.)).right(px(12.)).child(
             button("call-settings-close", Some("x"), "", Look::Quiet, cx, |app, _, cx| {
-                app.call_settings_open = false;
-                app.finding.calls.set_offset(point(px(0.), px(0.)));
-                cx.notify();
+                app.show_call_settings(false, cx);
             })
             .aria_label("Close call settings")
             .tooltip(tip("Close call settings")),
@@ -217,6 +225,11 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         Shown::Nothing => main = main.child(idle(app, cx)).children(setup.take()),
     }
     if small {
+        // Reviewing a preset from the check should show its selector immediately,
+        // even when the previous call fills the whole window.
+        if !empty && app.call_settings_open && app.level_check.is_some() {
+            return page::stack().children(setup).child(main).child(list);
+        }
         return page::stack().child(main).when(!empty, |s| s.child(settings_button(app, true, cx))).children(setup).child(list);
     }
     let left = if width == Width::Middle { 300. } else if header::huge(window) { 420. } else { 350. };
@@ -245,10 +258,7 @@ fn settings_button(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> State
     let look = if app.call_settings_open { Look::Lit(theme::cream()) } else { Look::Quiet };
     button("call-settings", Some("settings"), if small { "Call settings" } else { "" }, look, cx, |app, _, cx| {
         app.level_check = None;
-        app.call_settings_open = !app.call_settings_open;
-        app.finding.calls.set_offset(point(px(0.), px(0.)));
-        app.menu = None;
-        cx.notify();
+        app.show_call_settings(!app.call_settings_open, cx);
     })
     .aria_label("Call settings")
     .when(small, |s| s.min_h(px(38.)))
@@ -270,6 +280,17 @@ fn waits(app: &MicApp) -> String {
     }
 }
 
+fn preset_hint(preset: call_check::CallPreset<'_>, compact: bool) -> Stateful<Div> {
+    let label = preset.label();
+    div().id("ready-preset").debug_selector(|| "ready-preset".into())
+        .role(Role::Label).aria_value(label.clone()).tooltip(tip(label))
+        .when(compact, |s| s.w_full().child(title(format!("Call preset   {}", preset.name), 17.).truncate()))
+        .when(!compact, |s| s.flex_1().min_w(px(190.))
+            .child(div().text_size(px(13.)).text_color(theme::dim()).child("Call preset"))
+            .child(title(preset.name.to_owned(), 19.).truncate()))
+        .child(div().text_size(px(13.)).text_color(preset.colour).child(preset.effect))
+}
+
 /// The strip of the call while there is none: the sound a call gets, whether the mic is right for it, and what happens by
 /// itself.
 fn ready(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
@@ -279,7 +300,6 @@ fn ready(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
         Some(why) if app.state.mic.is_some() && !app.muted() => ("Check on hold".into(), why, theme::amber()),
         _ => mic_view::verdict(app),
     };
-    let sound = app.calls.preset.clone().unwrap_or_else(|| app.sound_name().0.to_string());
     let mut then: Vec<&str> = vec![];
     if app.calls.pause_music {
         then.push("Music pauses");
@@ -301,7 +321,10 @@ fn ready(app: &MicApp, small: bool, cx: &mut Context<MicApp>) -> Div {
         .child(div().flex().flex_none().flex_col().items_start().gap_2().w(px(if small { 226. } else { 250. }))
             .child(title(heading, 21.).id("call-status").role(Role::Status).aria_label(heading).text_color(tint).tooltip(tip(waits(app))))
             .child(call_check::entry(cx)))
-        .child(fact("Sound", sound, if app.calls.preset.is_some() { "Comes on with the call" } else { "The one in use now" }.into(), theme::text()))
+        .child(match call_check::call_preset(app) {
+            Some(preset) => preset_hint(preset, false).into_any_element(),
+            None => fact("Sound", app.sound_name().0, "The one in use now".into(), theme::text()).into_any_element(),
+        })
         .child(fact("Mic", words, advice.into(), if colour == theme::red() || colour == theme::amber() || colour == theme::live() { colour } else { theme::text() }))
         .child(fact("When it starts", then, "Take notes is off until you press it".into(), theme::text()))
 }
@@ -764,7 +787,7 @@ fn options(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     let calls = &app.calls;
     let mut sounds: Vec<String> = settings::builtin_presets().map(|(name, _)| name.to_owned()).into();
     sounds.extend(app.presets.keys().filter(|name| !sounds.contains(name)).cloned().collect::<Vec<_>>());
-    let gone = calls.preset.as_ref().filter(|name| !sounds.contains(name));
+    let gone = calls.preset.as_ref().is_some_and(|name| !sounds.contains(name));
     let shown = calls.preset.clone().unwrap_or_else(|| "Leave it as it is".into());
     let mut items: Vec<(SharedString, bool)> = vec![("Leave it as it is".into(), calls.preset.is_none())];
     items.extend(sounds.iter().map(|name| (name.clone().into(), calls.preset.as_ref() == Some(name))));
@@ -788,12 +811,10 @@ fn options(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                 .justify_between()
                 .gap_2()
                 .child("Use the sound")
-                .child(sound),
+                .child(sound.min_w_0().max_w_full()),
             "Your own sound comes back when the call ends, unless you change it in the call.",
         ))
-        .children(gone.map(|name| {
-            warning(format!("The sound {name} is gone, so calls start with the sound you have. Pick another."))
-        }))
+        .when(gone, |s| s.child(warning("This preset is missing. Calls will use your current sound until you choose another.".into())))
         .child(option(
             toggle("call-music", "Pause music", calls.pause_music, on_rack(theme::live()), cx, |app, cx| {
                 app.edit_calls(cx, |c| c.pause_music = !c.pause_music)
@@ -979,6 +1000,7 @@ fn history(app: &MicApp, small: bool, window: &Window, cx: &mut Context<MicApp>)
             .border_color(theme::line())
             .child(title(heading, 18.).id("call-status").role(Role::Status).aria_label(heading).text_color(tint).tooltip(tip(waits(app))))
             .child(call_check::entry(cx))
+            .when_some(call_check::call_preset(app), |s, preset| s.child(preset_hint(preset, true)))
     });
     let page = panel().debug_selector(|| "past-calls-panel".into()).children(now).children(none);
     if let Some(why) = &app.history_error {
