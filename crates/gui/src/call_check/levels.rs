@@ -1,6 +1,7 @@
-//! Timed peaks from the XDM-100's own meter. No audio, device writes or wall-clock timestamps.
-use crate::{controls::decibels, header::GOOD};
+//! Timed peaks from the XDM-100 and Studio. No audio, device writes or wall-clock timestamps.
+use crate::{controls::decibels, header::GOOD, history};
 use std::time::{Duration, Instant};
+use xdm100_core::ipc::Meters;
 
 pub(super) const QUIET: Duration = Duration::from_secs(2);
 pub(super) const TOTAL: Duration = Duration::from_secs(8);
@@ -8,6 +9,7 @@ const GAP: Duration = Duration::from_millis(500);
 const BUCKET_MS: usize = 100;
 pub(super) const ROOM: usize = QUIET.as_millis() as usize / BUCKET_MS;
 const COUNT: usize = TOTAL.as_millis() as usize / BUCKET_MS;
+type Peaks = [Option<f32>; COUNT];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Advice {
@@ -17,14 +19,50 @@ pub(super) enum Advice {
     NearLimit,
     Loud,
     Good,
+    StudioMissing,
+    StudioQuiet,
+    StudioLoud,
+    StudioBackground,
+    StudioGood,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Levels {
+    pub room: f32,
+    pub speech: f32,
+    pub peak: f32,
+    quiet: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Report {
-    pub room: f32,
-    pub speech: f32,
-    pub peak: f32,
+    pub mic: Levels,
+    pub studio: Option<[Levels; 2]>,
     pub advice: Advice,
+}
+
+fn add(bin: &mut Option<f32>, db: f32) {
+    *bin = Some(bin.map_or(db, |old| old.max(db)));
+}
+
+fn levels(peaks: &Peaks) -> Option<Levels> {
+    let sorted = |bins: &[Option<f32>]| {
+        let mut values: Vec<_> = bins.iter().flatten().copied().collect();
+        if values.len() * 5 < bins.len() * 4 {
+            return None;
+        }
+        values.sort_by(f32::total_cmp);
+        Some(values)
+    };
+    let room = sorted(&peaks[..ROOM])?;
+    let words = sorted(&peaks[ROOM..])?;
+    // Ignore a click as the check starts. Use the louder fifth for words, as in History.
+    Some(Levels {
+        room: room[room.len() * 3 / 4],
+        speech: words[words.len() * 4 / 5],
+        peak: words[words.len() - 1],
+        quiet: words[words.len() / 10],
+    })
 }
 
 /// History::loudness follows a rolling window. Here the two prompts need distinct intervals
@@ -32,16 +70,18 @@ pub(super) struct Report {
 pub(super) struct Run {
     start: Instant,
     last: Instant,
-    peaks: [Option<f32>; COUNT],
+    peaks: Peaks,
+    studio: Option<[Peaks; 2]>,
     line: Vec<(Duration, f32)>,
 }
 
 impl Run {
-    pub fn new(start: Instant) -> Self {
+    pub fn new(start: Instant, studio: bool) -> Self {
         Self {
             start,
             last: start,
             peaks: [None; COUNT],
+            studio: studio.then_some([[None; COUNT]; 2]),
             line: Vec::new(),
         }
     }
@@ -59,11 +99,14 @@ impl Run {
     }
 
     /// Each 100 ms interval counts once, even if the socket delivered several updates together.
-    pub fn hear(&mut self, at: Instant, peak: f32) -> Result<Option<Report>, &'static str> {
+    pub fn hear(&mut self, at: Instant, meters: &Meters) -> Result<Option<Report>, &'static str> {
         if at <= self.last {
             return Ok(None);
         }
-        if self.stalled(at) || Instant::now().saturating_duration_since(at) > GAP || !(0.0..=1.0).contains(&peak) {
+        if self.stalled(at)
+            || Instant::now().saturating_duration_since(at) > GAP
+            || !(0.0..=1.0).contains(&meters.output)
+        {
             return Err(INTERRUPTED);
         }
         self.last = at;
@@ -72,8 +115,19 @@ impl Run {
         }
         let elapsed = self.elapsed();
         let i = elapsed.as_millis() as usize / BUCKET_MS;
-        let db = decibels(peak);
-        self.peaks[i] = Some(self.peaks[i].map_or(db, |old| old.max(db)));
+        let db = decibels(meters.output);
+        add(&mut self.peaks[i], db);
+        // The USB meter has its own timing and may precede a software gate. Only
+        // Studio's own pair measures both ends of the same processing pass.
+        let pair = meters.studio.peaks;
+        if let Some(tracks) = &mut self.studio
+            && (pair != [0.; 2] || !meters.studio.before.is_empty())
+            && pair.iter().all(|v| (0.0..=1.0).contains(v))
+        {
+            for (track, peak) in tracks.iter_mut().zip(pair) {
+                add(&mut track[i], decibels(peak));
+            }
+        }
         // The meter normally arrives every 50 ms. Keep dips between the chart's
         // peaks, without counting a backlog delivered all at once as steady sound.
         if elapsed >= QUIET
@@ -88,21 +142,49 @@ impl Run {
     }
 
     fn report(&self) -> Result<Report, &'static str> {
-        let sorted = |bins: &[Option<f32>]| {
-            let mut values: Vec<_> = bins.iter().flatten().copied().collect();
-            if values.len() * 5 < bins.len() * 4 {
-                return Err(INTERRUPTED);
+        let mic = levels(&self.peaks).ok_or(INTERRUPTED)?;
+        let studio = self.studio.as_ref().and_then(|[before, after]| {
+            let before = levels(before)?;
+            let after = levels(after)?;
+            // A positive reading stuck on either side is inconclusive. A silent
+            // output with a moving input is useful evidence of a lost line.
+            if before.speech < history::FLOOR
+                || before.peak == before.quiet
+                || (after.peak >= history::FLOOR && after.peak == after.quiet)
+            {
+                return None;
             }
-            values.sort_by(f32::total_cmp);
-            Ok(values)
+            Some([before, after])
+        });
+        let advice = match (self.mic_advice(mic), studio) {
+            // Processing can bring a quiet mic into range. It cannot undo clipping
+            // or turn a reading without a clear line into a useful voice test.
+            (Advice::Good | Advice::Quiet, Some([_, after])) => {
+                if after.peak > GOOD[1] {
+                    Advice::StudioLoud
+                } else if after.speech < GOOD[0] {
+                    Advice::StudioQuiet
+                } else if after.speech - after.room < 12.0 {
+                    Advice::StudioBackground
+                } else {
+                    Advice::StudioGood
+                }
+            }
+            (Advice::Good, None) if self.studio.is_some() => Advice::StudioMissing,
+            (advice, _) => advice,
         };
-        let room = sorted(&self.peaks[..ROOM])?;
-        let words = sorted(&self.peaks[ROOM..])?;
-        // Ignore a click as the check starts. Use the louder fifth for words, as in History.
-        let room = room[room.len() * 3 / 4];
-        let speech = words[words.len() * 4 / 5];
-        let peak = words[words.len() - 1];
-        let quiet = words[words.len() / 10];
+        Ok(Report { mic, studio, advice })
+    }
+
+    fn mic_advice(
+        &self,
+        Levels {
+            room,
+            speech,
+            peak,
+            quiet,
+        }: Levels,
+    ) -> Advice {
         // Quick key taps can fill every chart bar. A syllable usually stays
         // audible for several readings. A level meter cannot identify voices.
         let audible = (room + 6.0).max(speech - 12.0);
@@ -111,7 +193,7 @@ impl Run {
             .windows(3)
             .filter(|run| run[2].0 - run[0].0 <= Duration::from_millis(250) && run.iter().all(|&(_, db)| db > audible))
             .count();
-        let advice = if speech < -50.0 {
+        if speech < -50.0 {
             Advice::NoSpeech
         } else if speech - room < 12.0 {
             Advice::Background
@@ -129,13 +211,7 @@ impl Run {
             Advice::Quiet
         } else {
             Advice::Good
-        };
-        Ok(Report {
-            room,
-            speech,
-            peak,
-            advice,
-        })
+        }
     }
 }
 
@@ -145,16 +221,26 @@ pub(super) const INTERRUPTED: &str = "The mic meter stopped updating. Check the 
 mod tests {
     use super::*;
 
+    fn reading(output: f32) -> Meters {
+        Meters {
+            output,
+            ..Meters::default()
+        }
+    }
+
     fn measure(db: impl Fn(usize) -> f32) -> Report {
         let start = Instant::now();
-        let mut run = Run::new(start);
+        let mut run = Run::new(start, false);
         for i in 1..160 {
             assert_eq!(
-                run.hear(start + Duration::from_millis(i * 50), 10f32.powf(db(i as usize) / 20.0)),
+                run.hear(
+                    start + Duration::from_millis(i * 50),
+                    &reading(10f32.powf(db(i as usize) / 20.0))
+                ),
                 Ok(None)
             );
         }
-        run.hear(start + TOTAL, 1.0).unwrap().unwrap()
+        run.hear(start + TOTAL, &reading(1.0)).unwrap().unwrap()
     }
 
     fn phrase(i: usize, high: f32) -> f32 {
@@ -166,6 +252,81 @@ mod tests {
         .min(0.)
     }
 
+    fn studio_run(voice: f32, pair: impl Fn(usize, f32) -> [f32; 2]) -> Report {
+        let start = Instant::now();
+        let mut run = Run::new(start, true);
+        for i in 1..160 {
+            let db = if i < 40 { -55. } else { phrase(i, voice) };
+            let mut meters = reading(10f32.powf(db / 20.));
+            meters.studio.peaks = pair(i, meters.output);
+            let at = start + Duration::from_millis(i as u64 * 50);
+            assert_eq!(run.hear(at, &meters), Ok(None));
+        }
+        run.hear(start + TOTAL, &reading(1.)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn compare_the_same_studio_frames_even_when_the_usb_meter_differs() {
+        // A different input level, then stronger noise removal during the quiet part.
+        let report = studio_run(-13., |i, peak| [peak * 0.5, peak * if i < 40 { 0.05 } else { 0.4 }]);
+        let [before, after] = report.studio.unwrap();
+        assert_eq!(report.advice, Advice::StudioGood);
+        assert_eq!(report.mic.speech.round(), -13.);
+        assert_eq!(before.speech.round(), -19.);
+        assert_eq!(after.speech.round(), -21.);
+        assert_eq!((after.room - before.room).round(), -20.);
+        assert_eq!((after.peak - before.peak).round(), -2.);
+    }
+
+    #[test]
+    fn judge_the_processed_line_but_keep_mic_warnings() {
+        for (voice, factor, expected) in [
+            (-13., 0.1, Advice::StudioQuiet),
+            (-13., 0., Advice::StudioQuiet),
+            (-13., 2.5, Advice::StudioLoud),
+            (-32., 4., Advice::StudioGood),
+            (-32., 1., Advice::StudioQuiet),
+            (-6., 0.2, Advice::Loud),
+            (-1., 0.2, Advice::NearLimit),
+            (-60., 100., Advice::NoSpeech),
+        ] {
+            let report = studio_run(voice, |_, v| [v, v * factor]);
+            assert_eq!(report.advice, expected, "{voice}, {factor}");
+        }
+        let noisy = studio_run(-16., |i, v| [v, if i < 40 { 0.1 } else { v }]);
+        assert_eq!(noisy.advice, Advice::StudioBackground);
+    }
+
+    #[test]
+    fn reject_frozen_missing_and_unpaired_studio_readings_without_losing_the_mic() {
+        for missing in [
+            [0., 0.],
+            [0.2, 0.2],
+            [0.1, f32::NAN],
+            [f32::INFINITY, 0.],
+            [0., -1.],
+            [1.1, 0.],
+        ] {
+            let report = studio_run(-15., |_, _| missing);
+            assert!(report.studio.is_none());
+            assert_eq!(report.advice, Advice::StudioMissing);
+            assert_eq!(report.mic.speech.round(), -15.);
+        }
+        // Losing ten of the forty room updates removes five distinct bins.
+        for (range, enough) in [(2..10, true), (2..12, false), (40..64, true), (40..66, false)] {
+            let report = studio_run(-14., |i, v| if range.contains(&i) { [v, f32::NAN] } else { [v, v] });
+            assert_eq!(report.studio.is_some(), enough, "{range:?}");
+        }
+        assert_eq!(studio_run(-1., |_, _| [0., 0.]).advice, Advice::NearLimit);
+    }
+
+    #[test]
+    fn a_stuck_output_during_the_line_cannot_earn_a_green_result() {
+        let report = studio_run(-15., |i, v| [v, if i < 40 { v } else { 0.1 }]);
+        assert_eq!(report.advice, Advice::StudioMissing);
+        assert!(report.studio.is_none());
+    }
+
     #[test]
     fn only_the_requested_intervals_count() {
         let report = measure(|i| match i {
@@ -175,7 +336,8 @@ mod tests {
             _ => phrase(i, -16.0),
         });
         assert_eq!(report.advice, Advice::Good);
-        for (got, want) in [(report.room, -53.), (report.speech, -16.), (report.peak, -8.)] {
+        let mic = report.mic;
+        for (got, want) in [(mic.room, -53.), (mic.speech, -16.), (mic.peak, -8.)] {
             assert!((got - want).abs() < 0.01);
         }
     }
@@ -244,23 +406,30 @@ mod tests {
     #[test]
     fn a_pause_or_too_few_distinct_readings_is_not_a_measurement() {
         let start = Instant::now();
-        let mut run = Run::new(start);
-        assert_eq!(run.hear(start - Duration::from_millis(5), 1.), Ok(None));
+        let mut run = Run::new(start, false);
+        assert_eq!(run.hear(start - Duration::from_millis(5), &reading(1.)), Ok(None));
         assert_eq!(run.elapsed(), Duration::ZERO);
         assert!(run.stalled(start + Duration::from_secs(1)));
-        assert_eq!(run.hear(start + Duration::from_secs(1), 0.), Err(INTERRUPTED));
+        assert_eq!(run.hear(start + Duration::from_secs(1), &reading(0.)), Err(INTERRUPTED));
         let old = start - Duration::from_secs(2);
         assert_eq!(
-            Run::new(old).hear(old + Duration::from_millis(50), 0.1),
+            Run::new(old, false).hear(old + Duration::from_millis(50), &reading(0.1)),
             Err(INTERRUPTED)
         );
         for peak in [-0.1, 1.01, f32::NAN, f32::INFINITY] {
-            assert!(Run::new(start).hear(start + Duration::from_millis(50), peak).is_err());
+            assert!(
+                Run::new(start, false)
+                    .hear(start + Duration::from_millis(50), &reading(peak))
+                    .is_err()
+            );
         }
-        let mut sparse = Run::new(start);
+        let mut sparse = Run::new(start, false);
         for i in 1..20 {
-            assert_eq!(sparse.hear(start + Duration::from_millis(i * 400), 0.2), Ok(None));
+            assert_eq!(
+                sparse.hear(start + Duration::from_millis(i * 400), &reading(0.2)),
+                Ok(None)
+            );
         }
-        assert_eq!(sparse.hear(start + TOTAL, 0.2), Err(INTERRUPTED));
+        assert_eq!(sparse.hear(start + TOTAL, &reading(0.2)), Err(INTERRUPTED));
     }
 }

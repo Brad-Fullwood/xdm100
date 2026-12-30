@@ -6,12 +6,18 @@ use crate::{
     app::{Assist, MicApp, Page},
     chart,
     controls::{Look, blocked, button, icon, note, panel, title},
-    history, recordings_view, theme,
+    history, recordings_view,
+    sound_view::Step,
+    theme,
 };
-use gpui::{Context, Div, Hsla, Role, Stateful, div, point, prelude::*, px, relative};
-use levels::{Advice, INTERRUPTED, QUIET, ROOM, Report, Run, TOTAL};
+use gpui::{Context, Div, Hsla, Role, SharedString, Stateful, div, point, prelude::*, px, relative};
+use levels::{Advice, INTERRUPTED, Levels, QUIET, ROOM, Report, Run, TOTAL};
 use std::time::{Duration, Instant};
-use xdm100_core::{ipc::CallActivity, studio::Tune, words::Dictation};
+use xdm100_core::{
+    ipc::{CallActivity, Meters},
+    studio::Tune,
+    words::Dictation,
+};
 
 pub(crate) struct Check(Phase);
 
@@ -79,7 +85,8 @@ impl MicApp {
 
     fn begin_level_check(&mut self, cx: &mut Context<Self>) {
         if self.page == Page::Calls && self.level_check_blocker().is_none() {
-            self.level_check = Some(Check(Phase::Measuring(Box::new(Run::new(Instant::now())))));
+            let run = Run::new(Instant::now(), self.state.studio.is_active());
+            self.level_check = Some(Check(Phase::Measuring(Box::new(run))));
             self.finding.calls.set_offset(point(px(0.), px(0.)));
         }
         cx.notify();
@@ -112,12 +119,12 @@ impl MicApp {
         }
     }
 
-    pub(crate) fn hear_level_check(&mut self, at: Instant, peak: f32) {
+    pub(crate) fn hear_level_check(&mut self, at: Instant, meters: &Meters) {
         let Some(Check(phase)) = &mut self.level_check else {
             return;
         };
         let Phase::Measuring(run) = phase else { return };
-        *phase = match run.hear(at, peak) {
+        *phase = match run.hear(at, meters) {
             Ok(None) => return,
             Ok(Some(report)) => Phase::Finished(report, heights(run)),
             Err(reason) => Phase::Stopped(reason),
@@ -151,28 +158,39 @@ pub(crate) fn entry(cx: &mut Context<MicApp>) -> Stateful<Div> {
     )
 }
 
+impl Advice {
+    fn check_studio(self) -> bool {
+        matches!(self, Self::StudioQuiet | Self::StudioLoud | Self::StudioBackground)
+    }
+}
+
 pub(crate) fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     let phase = app.level_check.as_ref().map_or(&Phase::Intro, |check| &check.0);
     let running = matches!(phase, Phase::Measuring(_));
     let mut body = panel().flex_none().debug_selector(|| "level-check-panel".into());
     let mut actions = div().flex().flex_none().items_center().gap_2();
     let blocker = app.level_check_blocker();
-    if let Phase::Finished(
-        Report {
-            advice: Advice::Loud | Advice::NearLimit | Advice::Quiet,
-            ..
-        },
-        _,
-    ) = phase
+    if let Phase::Finished(report, _) = phase
+        && (report.advice.check_studio() || matches!(report.advice, Advice::Loud | Advice::NearLimit | Advice::Quiet))
     {
+        let advice = report.advice;
         actions = actions.child(button(
             "level-sound",
             None,
             "Open Sound",
             Look::Quiet,
             cx,
-            |app, _, cx| {
+            move |app, _, cx| {
                 app.open_sound(cx);
+                if advice == Advice::StudioBackground {
+                    app.step = Step::Clean;
+                } else if advice.check_studio()
+                    && let Some(step) = [Step::Clean, Step::Deess, Step::Equaliser, Step::Steady]
+                        .into_iter()
+                        .find(|s| s.is_on(app))
+                {
+                    app.step = step;
+                }
             },
         ));
     }
@@ -253,30 +271,46 @@ pub(crate) fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
                 .child(graph(heights(run), run.elapsed(), None))
         }
         Phase::Finished(report, peaks) => body
-            .child(message(verdict(report.advice).1).debug_selector(|| "level-result".into()))
-            .child(graph(peaks.clone(), TOTAL, Some(*report))),
-        Phase::Stopped(reason) => body.child(message(reason).text_color(theme::amber())),
+            .child(message(explanation(report)).debug_selector(|| "level-result".into()))
+            .child(graph(peaks.clone(), TOTAL, Some(*report)))
+            .when_some(report.studio, |s, pair| s.child(comparison(pair))),
+        Phase::Stopped(reason) => body.child(message(*reason).text_color(theme::amber())),
     };
-    let scope = if app.private() {
-        "XDM-100 output before Studio sound. The mic stays private."
-    } else if app.calls.preset.is_some() {
-        "Current XDM-100 output before Studio sound. Your call preset can change it."
-    } else {
-        "XDM-100 output before Studio sound and the call app’s processing."
+    let scope = match phase {
+        _ if !app.state.studio.is_active() => "XDM-100 output before Studio sound and the call app’s processing.",
+        Phase::Finished(Report { studio: None, .. }, _) => {
+            "Only the mic level is shown. Studio readings were unavailable."
+        }
+        Phase::Finished(..) => {
+            "The graph shows the mic. Studio levels are measured before voice effects and the call app."
+        }
+        _ => "Compare the same line before and after Studio, ahead of voice effects and the call app.",
     };
+    let mut scope = scope.to_string();
+    if app.private() {
+        scope.push_str(" The mic stays private.");
+    }
+    if app.calls.preset.is_some() {
+        scope.push_str(" Your call preset can change the sound.");
+    }
     body.child(
         div()
             .id("level-scope")
+            .debug_selector(|| "level-scope".into())
             .role(Role::Label)
-            .aria_value(scope)
+            .aria_value(scope.clone())
             .text_size(px(13.))
             .text_color(theme::dim())
             .child(scope),
     )
 }
 
-fn message(text: &'static str) -> Stateful<Div> {
-    note(text).id("level-message").role(Role::Status).aria_label(text)
+fn message(text: impl Into<SharedString>) -> Stateful<Div> {
+    let text = text.into();
+    note(text.clone())
+        .id("level-message")
+        .role(Role::Status)
+        .aria_label(text)
 }
 
 fn verdict(advice: Advice) -> (&'static str, &'static str, Hsla) {
@@ -311,6 +345,31 @@ fn verdict(advice: Advice) -> (&'static str, &'static str, Hsla) {
             "Your level rose above the background and left room for louder words.",
             theme::live(),
         ),
+        Advice::StudioMissing => (
+            "Studio level unavailable",
+            "The mic level looked good. Try again to check Studio.",
+            theme::amber(),
+        ),
+        Advice::StudioQuiet => (
+            "Quiet after Studio",
+            "Check the Studio settings in Sound before raising the gain.",
+            theme::amber(),
+        ),
+        Advice::StudioLoud => (
+            "Loud after Studio",
+            "Check the Studio settings in Sound to leave room for louder words.",
+            theme::amber(),
+        ),
+        Advice::StudioBackground => (
+            "Room too loud after Studio",
+            "Move closer to the mic or check De-noise in Sound.",
+            theme::amber(),
+        ),
+        Advice::StudioGood => (
+            "Good level after Studio",
+            "There’s room for louder words.",
+            theme::live(),
+        ),
     }
 }
 
@@ -321,6 +380,99 @@ fn heights(run: &Run) -> Vec<f32> {
         .collect()
 }
 
+fn db(value: f32) -> String {
+    if value < history::FLOOR {
+        format!("< {:.0} dB", history::FLOOR)
+    } else {
+        format!("{} dB", value.round() as i32)
+    }
+}
+
+fn explanation(report: &Report) -> SharedString {
+    let advice = verdict(report.advice).1;
+    let Some([before, after]) = report.studio else {
+        return advice.into();
+    };
+    if !report.advice.check_studio() && report.advice != Advice::StudioGood {
+        return advice.into();
+    }
+    let voice = change("Your line", before.speech, after.speech);
+    if report.advice == Advice::StudioGood && before.room >= history::FLOOR && (before.room - after.room).abs() >= 3. {
+        return format!("{voice} {}", change("The room", before.room, after.room)).into();
+    }
+    format!("{voice} {advice}").into()
+}
+
+fn change(what: &str, before: f32, after: f32) -> String {
+    // Don't calculate a precise difference from a reading below the meter scale.
+    if after < history::FLOOR {
+        return format!("{what} fell below {:.0} dB.", history::FLOOR);
+    }
+    let difference = after.round() as i32 - before.round() as i32;
+    match difference {
+        0 => format!("{what} stayed at about the same level."),
+        1.. => format!("{what} was {difference} dB louder."),
+        _ => format!("{what} was {} dB quieter.", -difference),
+    }
+}
+
+/// The same fixed dB scale for every bar. The live header meter only draws one
+/// signal and would hide changes below its lowest LED.
+fn comparison([before, after]: [Levels; 2]) -> Stateful<Div> {
+    let describe = |v: Levels| format!("room {}, your line {}, peak {}", db(v.room), db(v.speech), db(v.peak));
+    let label = format!(
+        "Before Studio, {}. After Studio, {}.",
+        describe(before),
+        describe(after)
+    );
+    let cell = |value, colour| {
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .gap_2()
+            .child(
+                div().flex_1().h(px(5.)).rounded_sm().bg(theme::raised()).child(
+                    div()
+                        .h_full()
+                        .rounded_sm()
+                        .bg(colour)
+                        .w(relative(history::level_height(value))),
+                ),
+            )
+            .child(div().w(px(62.)).text_right().child(db(value)))
+    };
+    let row = || div().flex().items_center().gap_4();
+    let readings = |name: &'static str, colour, v: Levels| {
+        row()
+            .child(div().w(px(110.)).child(chart::key(colour, name)))
+            .child(cell(v.room, colour))
+            .child(cell(v.speech, colour))
+            .child(cell(v.peak, colour))
+    };
+    div()
+        .id("level-studio")
+        .debug_selector(|| "level-studio".into())
+        .role(Role::Image)
+        .aria_label(label)
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_1()
+        .rounded_md()
+        .p_3()
+        .bg(theme::well())
+        .text_size(px(14.))
+        .child(
+            row()
+                .text_color(theme::dim())
+                .child(div().w(px(110.)))
+                .children(["Room", "Your line", "Peak"].map(|title| div().flex_1().text_right().child(title))),
+        )
+        .child(readings("Before Studio", theme::cream(), before))
+        .child(readings("After Studio", theme::paint(7), after))
+}
+
 /// Both parts use the same fixed scale. Normalising each part as a recording would
 /// make a quiet room look as loud as the voice. Only the 100 ms peaks are shown.
 fn graph(peaks: Vec<f32>, elapsed: Duration, result: Option<Report>) -> Stateful<Div> {
@@ -328,18 +480,15 @@ fn graph(peaks: Vec<f32>, elapsed: Duration, result: Option<Report>) -> Stateful
     let room_colour = theme::cream();
     let voice_colour = theme::compressor();
     let played = (result.is_none()).then(|| elapsed.as_secs_f32() / TOTAL.as_secs_f32());
-    let db = |value: f32| {
-        if value < history::FLOOR {
-            format!("< {:.0} dB", history::FLOOR)
-        } else {
-            format!("{} dB", value.round() as i32)
-        }
-    };
     let (room, line, end) = match result {
         Some(report) => (
-            format!("Room  {}", db(report.room)),
-            format!("Your line  {}", db(report.speech)),
-            format!("Peak  {}", db(report.peak)),
+            format!("Room  {}", db(report.mic.room)),
+            format!("Your line  {}", db(report.mic.speech)),
+            format!(
+                "{}  {}",
+                if report.studio.is_some() { "Mic peak" } else { "Peak" },
+                db(report.mic.peak)
+            ),
         ),
         None => {
             let until = if elapsed < QUIET { QUIET } else { TOTAL };
