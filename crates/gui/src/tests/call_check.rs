@@ -73,6 +73,101 @@ fn labels(cx: &mut VisualTestContext) -> String {
     cx.update(|window, _| window.debug_a11y_tree_json().expect("screen reader tree"))
 }
 
+// AT-SPI gets a Label's accessible name from its value. A search of all the
+// fields in the debug tree also matches text a screen reader cannot read.
+fn assert_readable_label(cx: &mut VisualTestContext, expected: &str) {
+    let tree: serde_json::Value = serde_json::from_str(&labels(cx)).unwrap();
+    let found = tree["nodes"].as_object().unwrap().values().any(|node| {
+        let aria = &node["aria"];
+        aria["role"] == "Label" && aria["value"].as_str().is_some_and(|text| text.contains(expected))
+    });
+    assert!(found, "missing accessible label for {expected}");
+}
+
+#[gpui::test]
+fn a_quiet_ending_has_a_time_range_and_a_read_only_route_to_studio(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    cx.simulate_accessibility_activation();
+    let mut state = idle(&app, cx);
+    state.studio.on = true;
+    state.studio.steady.on = true;
+    state.calls.preset = Some("Clean".into());
+    tell(&app, cx, Event::State(state.clone()));
+    past(&app, cx);
+    assert!(on_screen(cx, "ready-preset"));
+    let summary = "Your call preset “Clean”. Studio turns off.";
+    assert_readable_label(cx, summary);
+    click(cx, "level-check");
+    assert_readable_label(cx, summary);
+    click(cx, "level-start");
+    let start = Instant::now();
+    feed(&app, cx, start, 1..=115, 0.16, |v| [v, v]);
+    feed(&app, cx, start, 116..=161, 0.16, |v| [v, v * 0.25]);
+    let tree = labels(cx);
+    for text in [
+        "Quieter at the end",
+        "After Studio, the end was about 12 dB quieter than the start",
+        "Ending highlighted from",
+        "Before Studio, room",
+        "ending -19 dB",
+        "ending -31 dB",
+        "Studio turns off",
+    ] {
+        assert!(tree.contains(text), "missing {text}");
+    }
+    assert!(!tree.contains("Good level after Studio"));
+    click(cx, "level-review");
+    assert!(on_screen(cx, "call-sound"));
+    click(cx, "call-settings-close");
+    assert!(labels(cx).contains("Quieter at the end"));
+    assert!(requests(&sent).is_empty());
+    click(cx, "level-sound");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.state, state);
+        assert_eq!(app.step, Step::Steady);
+    });
+    assert!(requests(&sent).iter().all(|r| matches!(r, Request::Spectrum(_))));
+    assert!(sent.gain.try_iter().next().is_none());
+}
+
+#[gpui::test]
+fn call_presets_follow_the_saved_settings_and_never_apply_them(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    cx.simulate_accessibility_activation();
+    let mut state = idle(&app, cx);
+    assert!(!on_screen(cx, "level-preset"));
+    state.calls.preset = Some("Clean".into());
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(labels(cx).contains("Matches current settings"));
+    state.calls.preset = Some("No typing noise".into());
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(labels(cx).contains("Mic settings change and Studio turns on"));
+    state.calls.preset = Some("Work calls".into());
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(labels(cx).contains("Your call preset “Work calls”. Preset missing."));
+
+    // An older preset that only stores the mic leaves Studio alone.
+    app.update(cx, |app, _| {
+        app.presets.insert("Work calls".into(), Preset::default());
+    });
+    state.studio.on = true;
+    state.studio.clean.on = true;
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(labels(cx).contains("Matches current settings"));
+    state.settings.sound.toggle(Effect::Compressor);
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(labels(cx).contains("Mic settings change"));
+    state.own = Some(Preset::default());
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(labels(cx).contains("The call ends this preview"));
+    state.calls.apps.clear();
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(labels(cx).contains("Your call preset “Work calls”. No call apps selected."));
+    assert_eq!(app.read_with(cx, |app, _| app.state.clone()), state);
+    assert!(requests(&sent).is_empty());
+    assert!(sent.gain.try_iter().next().is_none());
+}
+
 #[gpui::test]
 fn studio_comparison_uses_one_line_and_opens_the_active_step_without_writes(cx: &mut TestAppContext) {
     let (app, sent, cx) = open(cx, OLD, Page::Calls);
@@ -179,15 +274,7 @@ fn level_check_status_and_advice_are_accessible(cx: &mut TestAppContext) {
     assert!(labels(cx).contains("No XDM-100"));
     tell(&app, cx, Event::State(state));
     click(cx, "level-check");
-    // AT-SPI gets a Label's accessible name from its value.
-    let tree: serde_json::Value = serde_json::from_str(&labels(cx)).unwrap();
-    assert!(tree["nodes"].as_object().unwrap().values().any(|node| {
-        let aria = &node["aria"];
-        aria["role"] == "Label"
-            && aria["value"]
-                .as_str()
-                .is_some_and(|text| text.contains("before Studio sound"))
-    }));
+    assert_readable_label(cx, "before Studio sound");
     click(cx, "level-start");
     assert!(labels(cx).contains("Stay quiet"));
     let start = Instant::now();
@@ -485,7 +572,7 @@ fn level_check_is_reachable_with_or_without_call_history(cx: &mut TestAppContext
     let mut studio = plain.clone();
     studio.studio.on = true;
     studio.studio.clean.on = true;
-    studio.calls.preset = Some("Meetings".into());
+    studio.calls.preset = Some("Meetings 🎧 ".repeat(12));
     for (width, height) in [
         (760., 540.),
         (1100., 650.),
@@ -529,14 +616,43 @@ fn level_check_is_reachable_with_or_without_call_history(cx: &mut TestAppContext
             "level-graph",
             "level-studio",
             "level-scope",
+            "level-preset",
             "level-sound",
             "level-start",
             "level-close",
         ] {
             visible(cx, id);
         }
+        click(cx, "level-start");
+        let start = Instant::now();
+        feed(&app, cx, start, 1..=115, 0.16, |v| [v, v]);
+        feed(&app, cx, start, 116..=161, 0.16, |v| [v, v * 0.25]);
+        for id in [
+            "level-result",
+            "level-graph",
+            "level-preset",
+            "level-review",
+            "level-scope",
+            "level-sound",
+        ] {
+            visible(cx, id);
+        }
+        click(cx, "level-review");
+        visible(cx, "call-sound");
+        visible(cx, "call-settings-close");
+        // The selector can be inside the window but clipped by the history column.
+        let selector = cx.debug_bounds("call-sound").unwrap();
+        let close = cx.debug_bounds("call-settings-close").unwrap();
+        assert!(
+            selector.right() <= close.right(),
+            "clipped preset at {width}: {selector:?} {close:?}"
+        );
+        click(cx, "call-settings-close");
+        visible(cx, "level-result");
         click(cx, "level-close");
+        visible(cx, "ready-preset");
         tell(&app, cx, Event::State(plain.clone()));
+        assert!(!on_screen(cx, "ready-preset"));
     }
 }
 
