@@ -1,5 +1,7 @@
 //! A short check of the current mic level before a call. The existing meter is enough.
 //! MicCheck would capture and replay audio, and Tune would change the user's sound.
+mod desk;
+mod desk_view;
 mod levels;
 
 use crate::{
@@ -10,7 +12,7 @@ use crate::{
     sound_view::Step,
     theme,
 };
-use gpui::{Context, Div, Hsla, Role, SharedString, Stateful, div, point, prelude::*, px, relative};
+use gpui::{Context, Div, Hsla, Role, SharedString, Stateful, Window, div, point, prelude::*, px, relative};
 use levels::{Advice, INTERRUPTED, Levels, QUIET, ROOM, Report, Run, TOTAL};
 use std::time::{Duration, Instant};
 use xdm100_core::{
@@ -25,6 +27,7 @@ enum Phase {
     Intro,
     Measuring(Box<Run>),
     Finished(Report, Vec<f32>),
+    Desk(Box<desk::Desk>),
     Stopped(&'static str),
 }
 
@@ -38,7 +41,9 @@ impl MicApp {
         }
         self.call_settings_open = false;
         self.finding.calls.set_offset(point(px(0.), px(0.)));
-        self.level_check.get_or_insert(Check(Phase::Intro));
+        if matches!(self.level_check, None | Some(Check(Phase::Desk(_)))) {
+            self.level_check = Some(Check(Phase::Intro));
+        }
         cx.notify();
     }
 
@@ -97,6 +102,7 @@ impl MicApp {
         if let Some(Check(phase)) = &mut self.level_check {
             match phase {
                 Phase::Measuring(_) => *phase = Phase::Stopped(why),
+                Phase::Desk(desk) => desk.interrupt(why),
                 // An old result cannot describe a new mic or a new gain.
                 Phase::Finished(..) => *phase = Phase::Intro,
                 _ => {}
@@ -113,10 +119,15 @@ impl MicApp {
         } else if self.level_check_blocker().is_some() {
             // While blocked, render the current reason. Don't repeat it once it has cleared.
             self.interrupt_level_check("The check was interrupted. Start again when you’re ready.");
-        } else if let Some(Check(Phase::Measuring(run))) = &self.level_check
-            && run.stalled(Instant::now())
-        {
-            self.interrupt_level_check(INTERRUPTED);
+        } else if let Some(Check(phase)) = &self.level_check {
+            let stalled = match phase {
+                Phase::Measuring(run) => run.stalled(Instant::now()),
+                Phase::Desk(desk) => desk.stalled(Instant::now()),
+                _ => false,
+            };
+            if stalled {
+                self.interrupt_level_check(INTERRUPTED);
+            }
         }
     }
 
@@ -124,12 +135,21 @@ impl MicApp {
         let Some(Check(phase)) = &mut self.level_check else {
             return;
         };
-        let Phase::Measuring(run) = phase else { return };
-        *phase = match run.hear(at, meters) {
-            Ok(None) => return,
-            Ok(Some(report)) => Phase::Finished(report, heights(run)),
-            Err(reason) => Phase::Stopped(reason),
-        };
+        match phase {
+            Phase::Desk(desk) => {
+                if let Err(reason) = desk.hear(at, meters) {
+                    desk.interrupt(reason);
+                }
+            }
+            Phase::Measuring(run) => {
+                *phase = match run.hear(at, meters) {
+                    Ok(None) => return,
+                    Ok(Some(report)) => Phase::Finished(report, heights(run)),
+                    Err(reason) => Phase::Stopped(reason),
+                };
+            }
+            _ => {}
+        }
     }
 }
 
@@ -148,15 +168,29 @@ pub(crate) fn status(app: &MicApp) -> (&'static str, Hsla) {
     }
 }
 
-pub(crate) fn entry(cx: &mut Context<MicApp>) -> Stateful<Div> {
-    button(
-        "level-check",
-        Some("audio-lines"),
-        "Check my level",
-        Look::Quiet,
-        cx,
-        |app, _, cx| app.open_level_check(cx),
-    )
+pub(crate) fn entry(cx: &mut Context<MicApp>) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .child(button(
+            "level-check",
+            Some("audio-lines"),
+            "Check my level",
+            Look::Quiet,
+            cx,
+            |app, _, cx| app.open_level_check(cx),
+        ))
+        .child(desk_entry(cx))
+}
+
+fn desk_entry(cx: &mut Context<MicApp>) -> Stateful<Div> {
+    button("desk-open", None, "Desk test", Look::Quiet, cx, |app, _, cx| {
+        app.open_desk_test(cx)
+    })
+    .tooltip(tip(
+        "Compare your voice with typing or speaker sound at two mic positions",
+    ))
 }
 
 pub(crate) struct CallPreset<'a> {
@@ -240,22 +274,32 @@ fn preset_row(preset: CallPreset<'_>, review: bool, cx: &mut Context<MicApp>) ->
 
 impl Advice {
     fn check_studio(self) -> bool {
-        matches!(
-            self,
-            Self::StudioQuiet
-                | Self::StudioLoud
-                | Self::StudioBackground
-                | Self::QuietEnding { check_studio: true, .. }
-        )
+        self.studio_warning() || matches!(self, Self::QuietEnding { check_studio: true, .. })
     }
 }
 
-pub(crate) fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+pub(crate) fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let phase = app.level_check.as_ref().map_or(&Phase::Intro, |check| &check.0);
+    let (heading, tint) = match phase {
+        Phase::Desk(desk) => return desk_view::render(desk, app, window, cx),
+        Phase::Intro => ("Check your mic level", theme::cream()),
+        Phase::Measuring(run) if run.elapsed() < QUIET => ("1 of 2   Stay quiet", theme::cream()),
+        Phase::Measuring(_) => ("2 of 2   Read this aloud", theme::cream()),
+        Phase::Finished(report, _) => {
+            let (label, _, colour) = verdict(report.advice);
+            (label, colour)
+        }
+        Phase::Stopped(_) => ("Check stopped", theme::amber()),
+    };
     let running = matches!(phase, Phase::Measuring(_));
     let mut body = panel().flex_none().debug_selector(|| "level-check-panel".into());
     let mut actions = div().flex().flex_none().items_center().gap_2();
     let blocker = app.level_check_blocker();
+    if (matches!(phase, Phase::Intro) || matches!(phase, Phase::Finished(report, _) if desk::usable(*report)))
+        && blocker.is_none()
+    {
+        actions = actions.child(desk_entry(cx));
+    }
     if let Phase::Finished(report, _) = phase
         && (report.advice.check_studio() || matches!(report.advice, Advice::Loud | Advice::NearLimit | Advice::Quiet))
     {
@@ -314,16 +358,6 @@ pub(crate) fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
             },
         ));
     }
-    let (heading, tint) = match phase {
-        Phase::Intro => ("Check your mic level", theme::cream()),
-        Phase::Measuring(run) if run.elapsed() < QUIET => ("1 of 2   Stay quiet", theme::cream()),
-        Phase::Measuring(_) => ("2 of 2   Read this aloud", theme::cream()),
-        Phase::Finished(report, _) => {
-            let (label, _, colour) = verdict(report.advice);
-            (label, colour)
-        }
-        Phase::Stopped(_) => ("Check stopped", theme::amber()),
-    };
     body = body.child(
         div()
             .flex()
@@ -347,15 +381,8 @@ pub(crate) fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     }
     body = match phase {
         Phase::Intro => body.child(message("Stay quiet for two seconds, then read one line in your usual call voice. No recording or settings changes.")),
-        Phase::Measuring(run) => {
-            let (id, prompt) = if run.elapsed() < QUIET {
-                ("level-room", "Keep quiet while the mic measures the room.")
-            } else {
-                ("level-read", "“Good morning, everyone. Can you hear me clearly at the back?”")
-            };
-            body.child(div().id(id).role(Role::Status).aria_label(prompt).debug_selector(move || id.into()).text_size(px(24.)).line_height(px(30.)).child(prompt))
-                .child(graph(heights(run), run.elapsed(), None))
-        }
+        Phase::Measuring(run) => voice_prompt(body, run),
+        Phase::Desk(_) => unreachable!(),
         Phase::Finished(report, peaks) => body
             .child(message(explanation(report)).debug_selector(|| "level-result".into()))
             .child(graph(peaks.clone(), TOTAL, Some(*report)))
@@ -372,6 +399,32 @@ pub(crate) fn render(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
         }
         _ => "Compare the same line before and after Studio, ahead of voice effects and the call app.",
     };
+    footer(body, scope, running, app, cx)
+}
+
+fn voice_prompt(body: Div, run: &Run) -> Div {
+    let (id, prompt) = if run.elapsed() < QUIET {
+        ("level-room", "Keep quiet while the mic measures the room.")
+    } else {
+        (
+            "level-read",
+            "“Good morning, everyone. Can you hear me clearly at the back?”",
+        )
+    };
+    body.child(
+        div()
+            .id(id)
+            .role(Role::Status)
+            .aria_label(prompt)
+            .debug_selector(move || id.into())
+            .text_size(px(24.))
+            .line_height(px(30.))
+            .child(prompt),
+    )
+    .child(graph(heights(run), run.elapsed(), None))
+}
+
+fn footer(body: Div, scope: &str, running: bool, app: &MicApp, cx: &mut Context<MicApp>) -> Div {
     let mut scope = scope.to_string();
     if app.private() {
         scope.push_str(" The mic stays private.");
@@ -472,7 +525,8 @@ fn verdict(advice: Advice) -> (&'static str, &'static str, Hsla) {
 }
 
 fn heights(run: &Run) -> Vec<f32> {
-    run.peaks()
+    run.trace
+        .peaks
         .iter()
         .map(|db| db.map_or(0., history::level_height))
         .collect()

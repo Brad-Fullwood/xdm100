@@ -13,6 +13,7 @@ Linux software for the RØDE XDM-100 USB microphone. It replaces RØDE UNIFY, wh
 - **Voice.** Shows a recording of your voice as a landscape in 3D, with your words along its edge and the melody of your voice above it. Play it, switch between the plain and the studio sound while it plays, and hear it as a call, a colleague's laptop or a phone would play it. Turn a dial and the land changes shape. The page also says in plain words how high, lively, fast, sharp and noisy the voice is. "Live" draws what you say as you say it.
 - **Mic check.** Plays back what you say each time you stop talking, so you can compare settings while it plays. "Like a call" plays it at the quality a call sends.
 - **Check my level.** In Calls, start the eight-second check. Stay quiet for two seconds, then read the line once. The graph shows the XDM-100 output and marks a quiet ending in purple. With Studio on, you can compare room noise, voice level and peaks before and after processing. These readings come before voice effects and the call app. You can see whether your call preset would change the sound and open **Review preset** without losing the result. The check saves no audio and leaves your settings alone.
+- **Desk test.** In Calls, check your voice, then measure five seconds of typing or speech from your speakers. For speakers, play a clip in another app at your usual call volume. You can measure both sounds separately before you choose **Try position B**. Move the boom and repeat with the same words and sounds. A bigger **Voice gap** means your voice stands out more. If your voice and the keys both get 6 dB quieter, the gap stays the same. The test measures speaker pickup before echo cancellation in the call app. It saves no audio and clears the results when you close it.
 - **Voice effects.** Reverb, echo, pitch, robot, megaphone and disguise. These run on the computer, so programs hear them through the ordinary microphone too. The window lists the programs that are using a microphone and lets you choose, for each one, the plain XDM-100 or a mix with the effects.
 - **Go private.** Try a sound while the XDM-100, Call and Stream microphones send silence to other apps. Wait for confirmation. This leaves local monitoring, recording and any other microphone running. A call starting or ending leaves the XDM-100 private. Choose Resume or close the last XDM-100 window to let apps hear it again. If the mic or PipeWire reconnects, wait for confirmation again. For a private conversation, mute in the call app too.
 - **Mixer.** Combines the microphone, programs and pads, with a separate blend for a stream, a call, recordings, speakers and headphones. While it is on, it adds PipeWire devices whose names start with "Mixer:". They go away when it is turned off. The XDM-100 itself stays available as a normal microphone. "The last minute" shows how loud every channel was.
@@ -28,6 +29,8 @@ Linux software for the RØDE XDM-100 USB microphone. It replaces RØDE UNIFY, wh
 ![Voice in the Library, with a public domain reading from LibriVox](docs/images/voice.png)
 
 ![The Calls page](docs/images/calls.png)
+
+![Desk test comparing two mic positions with simulated typing and speech from speakers](docs/images/desk-test.png)
 
 ![A call's transcript in the Library](docs/images/transcript.png)
 
