@@ -43,6 +43,7 @@ enum Act {
     Mute(bool),
     Hear(bool),
     LevelCheck,
+    DeskTest,
     Record(bool),
     Dictate(bool),
     Notes,
@@ -291,6 +292,7 @@ impl MicApp {
                 self.send(Request::MicCheck(on));
             }
             Act::LevelCheck => self.open_level_check(cx),
+            Act::DeskTest => self.open_desk_test(cx),
             Act::SetUp => {
                 self.open_sound(cx);
                 tune_view::start(self, window, cx);
@@ -368,6 +370,10 @@ fn deeds(app: &MicApp) -> [Vec<Row>; 2] {
         later.push(
             Row::new(Act::LevelCheck, "audio-lines", "Check my level", "Calls", "before meeting test room noise soundcheck preflight")
                 .detail("Check the room and your voice in 8 seconds, without recording"),
+        );
+        later.push(
+            Row::new(Act::DeskTest, "monitor", "Desk test", "Calls", "keyboard typing speakers noise boom position placement")
+                .detail("Compare your voice with typing or speaker sound at two mic positions"),
         );
     }
     match state.words.dictation {

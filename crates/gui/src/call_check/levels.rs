@@ -5,10 +5,14 @@ use xdm100_core::ipc::Meters;
 
 pub(super) const QUIET: Duration = Duration::from_secs(2);
 pub(super) const TOTAL: Duration = Duration::from_secs(8);
+pub(super) const NEAR_LIMIT: f32 = -1.;
 const GAP: Duration = Duration::from_millis(500);
 const BUCKET_MS: usize = 100;
-pub(super) const ROOM: usize = QUIET.as_millis() as usize / BUCKET_MS;
-const COUNT: usize = TOTAL.as_millis() as usize / BUCKET_MS;
+pub(super) const fn bins(time: Duration) -> usize {
+    time.as_millis() as usize / BUCKET_MS
+}
+pub(super) const ROOM: usize = bins(QUIET);
+const COUNT: usize = bins(TOTAL);
 type Peaks = [Option<f32>; COUNT];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -32,6 +36,12 @@ pub(super) enum Advice {
     },
 }
 
+impl Advice {
+    pub fn studio_warning(self) -> bool {
+        matches!(self, Self::StudioQuiet | Self::StudioLoud | Self::StudioBackground)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Levels {
     pub room: f32,
@@ -43,6 +53,7 @@ pub(super) struct Levels {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Report {
     pub mic: Levels,
+    pub mic_in_range: bool,
     pub studio: Option<[Levels; 2]>,
     pub advice: Advice,
 }
@@ -51,15 +62,16 @@ fn add(bin: &mut Option<f32>, db: f32) {
     *bin = Some(bin.map_or(db, |old| old.max(db)));
 }
 
+pub(super) fn sorted(bins: &[Option<f32>]) -> Option<Vec<f32>> {
+    let mut values: Vec<_> = bins.iter().flatten().copied().collect();
+    if values.len() * 5 < bins.len() * 4 {
+        return None;
+    }
+    values.sort_by(f32::total_cmp);
+    Some(values)
+}
+
 fn levels(peaks: &Peaks) -> Option<Levels> {
-    let sorted = |bins: &[Option<f32>]| {
-        let mut values: Vec<_> = bins.iter().flatten().copied().collect();
-        if values.len() * 5 < bins.len() * 4 {
-            return None;
-        }
-        values.sort_by(f32::total_cmp);
-        Some(values)
-    };
     let room = sorted(&peaks[..ROOM])?;
     let words = sorted(&peaks[ROOM..])?;
     // Ignore a click as the check starts. Use the louder fifth for words, as in History.
@@ -71,24 +83,22 @@ fn levels(peaks: &Peaks) -> Option<Levels> {
     })
 }
 
-/// History::loudness follows a rolling window. Here the two prompts need distinct intervals
+/// History::loudness follows a rolling window. Each prompt needs a fixed interval
 /// starting at the button press, and gaps in the stream must not count as silence.
-pub(super) struct Run {
+pub(super) struct Trace<const N: usize> {
     start: Instant,
     last: Instant,
-    peaks: Peaks,
-    studio: Option<[Peaks; 2]>,
-    line: Vec<(Duration, f32)>,
+    pub peaks: [Option<f32>; N],
+    pub studio: Option<[[Option<f32>; N]; 2]>,
 }
 
-impl Run {
+impl<const N: usize> Trace<N> {
     pub fn new(start: Instant, studio: bool) -> Self {
         Self {
             start,
             last: start,
-            peaks: [None; COUNT],
-            studio: studio.then_some([[None; COUNT]; 2]),
-            line: Vec::new(),
+            peaks: [None; N],
+            studio: studio.then_some([[None; N]; 2]),
         }
     }
 
@@ -96,18 +106,15 @@ impl Run {
         self.last.duration_since(self.start)
     }
 
-    pub fn peaks(&self) -> &[Option<f32>] {
-        &self.peaks
-    }
-
     pub fn stalled(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.last) > GAP
     }
 
-    /// Each 100 ms interval counts once, even if the socket delivered several updates together.
-    pub fn hear(&mut self, at: Instant, meters: &Meters) -> Result<Option<Report>, &'static str> {
+    /// Each 100 ms interval counts once. The first reading past the end
+    /// finishes the trace without contributing to it.
+    pub fn finished(&mut self, at: Instant, meters: &Meters) -> Result<bool, &'static str> {
         if at <= self.last {
-            return Ok(None);
+            return Ok(false);
         }
         if self.stalled(at)
             || Instant::now().saturating_duration_since(at) > GAP
@@ -116,13 +123,11 @@ impl Run {
             return Err(INTERRUPTED);
         }
         self.last = at;
-        if self.elapsed() >= TOTAL {
-            return self.report().map(Some);
+        let i = bins(self.elapsed());
+        if i >= N {
+            return Ok(true);
         }
-        let elapsed = self.elapsed();
-        let i = elapsed.as_millis() as usize / BUCKET_MS;
-        let db = decibels(meters.output);
-        add(&mut self.peaks[i], db);
+        add(&mut self.peaks[i], decibels(meters.output));
         // The USB meter has its own timing and may precede a software gate. Only
         // Studio's own pair measures both ends of the same processing pass.
         let pair = meters.studio.peaks;
@@ -134,6 +139,36 @@ impl Run {
                 add(&mut track[i], decibels(peak));
             }
         }
+        Ok(false)
+    }
+}
+
+pub(super) struct Run {
+    pub trace: Trace<COUNT>,
+    line: Vec<(Duration, f32)>,
+}
+
+impl Run {
+    pub fn new(start: Instant, studio: bool) -> Self {
+        Self {
+            trace: Trace::new(start, studio),
+            line: Vec::new(),
+        }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.trace.elapsed()
+    }
+
+    pub fn stalled(&self, now: Instant) -> bool {
+        self.trace.stalled(now)
+    }
+
+    pub fn hear(&mut self, at: Instant, meters: &Meters) -> Result<Option<Report>, &'static str> {
+        if self.trace.finished(at, meters)? {
+            return self.report().map(Some);
+        }
+        let elapsed = self.elapsed();
         // The meter normally arrives every 50 ms. Keep dips between the chart's
         // peaks, without counting a backlog delivered all at once as steady sound.
         if elapsed >= QUIET
@@ -142,14 +177,14 @@ impl Run {
                 .last()
                 .is_none_or(|(t, _)| elapsed - *t >= Duration::from_millis(25))
         {
-            self.line.push((elapsed, db));
+            self.line.push((elapsed, decibels(meters.output)));
         }
         Ok(None)
     }
 
     fn report(&self) -> Result<Report, &'static str> {
-        let mic = levels(&self.peaks).ok_or(INTERRUPTED)?;
-        let studio = self.studio.as_ref().and_then(|[before, after]| {
+        let mic = levels(&self.trace.peaks).ok_or(INTERRUPTED)?;
+        let studio = self.trace.studio.as_ref().and_then(|[before, after]| {
             let before = levels(before)?;
             let after = levels(after)?;
             // A positive reading stuck on either side is inconclusive. A silent
@@ -162,7 +197,8 @@ impl Run {
             }
             Some([before, after])
         });
-        let advice = match (self.mic_advice(mic), studio) {
+        let mic_advice = self.mic_advice(mic);
+        let advice = match (mic_advice, studio) {
             // Processing can bring a quiet mic into range. It cannot undo clipping
             // or turn a reading without a clear line into a useful voice test.
             (Advice::Good | Advice::Quiet, Some([_, after])) => {
@@ -176,17 +212,18 @@ impl Run {
                     Advice::StudioGood
                 }
             }
-            (Advice::Good, None) if self.studio.is_some() => Advice::StudioMissing,
+            (Advice::Good, None) if self.trace.studio.is_some() => Advice::StudioMissing,
             (advice, _) => advice,
         };
         // A good overall level can hide a soft ending. Keep any stronger warning.
-        let ending = match (advice, studio, &self.studio) {
-            (Advice::Good, _, _) => quiet_ending(&self.peaks, &self.peaks, mic),
+        let ending = match (advice, studio, &self.trace.studio) {
+            (Advice::Good, _, _) => quiet_ending(&self.trace.peaks, &self.trace.peaks, mic),
             (Advice::StudioGood, Some([input, _]), Some([before, after])) => quiet_ending(before, after, input),
             _ => None,
         };
         Ok(Report {
             mic,
+            mic_in_range: mic_advice == Advice::Good,
             studio,
             advice: ending.unwrap_or(advice),
         })
@@ -215,7 +252,7 @@ impl Run {
             Advice::Background
         } else if speech - quiet < 4.0 || sustained < 8 {
             Advice::NoSpeech
-        } else if peak >= -1.0 {
+        } else if peak >= NEAR_LIMIT {
             Advice::NearLimit
         } else if peak > GOOD[1] {
             Advice::Loud
@@ -424,9 +461,11 @@ mod tests {
         ] {
             let report = studio_run(voice, |_, v| [v, v * factor]);
             assert_eq!(report.advice, expected, "{voice}, {factor}");
+            assert_eq!(report.mic_in_range, voice == -13.);
         }
         let noisy = studio_run(-16., |i, v| [v, if i < 40 { 0.1 } else { v }]);
         assert_eq!(noisy.advice, Advice::StudioBackground);
+        assert!(noisy.mic_in_range);
     }
 
     #[test]

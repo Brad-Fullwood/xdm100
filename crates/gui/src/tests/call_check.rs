@@ -672,3 +672,261 @@ fn level_check_is_searchable_but_find_does_not_start_it(cx: &mut TestAppContext)
         Request::ListCalls | Request::ListRecordings | Request::Spectrum(_) | Request::FindSaid(_)
     )));
 }
+
+fn desk_sound(app: &Entity<MicApp>, cx: &mut VisualTestContext, peak: f32) {
+    desk_sound_with_studio(app, cx, peak, 0.1);
+}
+
+fn desk_sound_with_studio(app: &Entity<MicApp>, cx: &mut VisualTestContext, peak: f32, factor: f32) {
+    click(cx, "desk-measure");
+    assert!(on_screen(cx, "desk-progress"));
+    app.update(cx, |app, cx| {
+        let start = Instant::now();
+        for i in 1u64..=101 {
+            let output = if i.is_multiple_of(5) { peak } else { 0.001 };
+            let at = start + Duration::from_millis(i * 50);
+            let mut meters = Meters {
+                output,
+                ..Meters::default()
+            };
+            meters.studio.peaks = [output, output * factor];
+            app.receive(Update::Meters(Box::new(meters), at), cx);
+        }
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn desk_test_compares_two_sounds_and_two_positions_without_audio_or_edits(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    cx.simulate_accessibility_activation();
+    let mut state = idle(&app, cx);
+    state.studio.on = true;
+    state.studio.clean.on = true;
+    tell(&app, cx, Event::State(state.clone()));
+    past(&app, cx);
+    click(cx, "level-check");
+    click(cx, "level-start");
+    feed(&app, cx, Instant::now(), 1..=161, 0.16, |v| [v, v]);
+    click(cx, "desk-open");
+    assert!(on_screen(cx, "desk-measure") && !on_screen(cx, "desk-start"));
+    // The typing exercise must not append its keys to an unfinished call name.
+    click(cx, "call-name-edit");
+    cx.simulate_input("Friday review");
+    click(cx, "desk-measure");
+    cx.simulate_keystrokes("a s d f space j k l 1 2 m");
+    assert!(on_screen(cx, "desk-progress"));
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.naming_call, Some((42, "Friday review".into())))
+    });
+    click(cx, "desk-cancel");
+    assert!(!on_screen(cx, "desk-plot"));
+
+    desk_sound(&app, cx, 0.02);
+    let tree = labels(cx);
+    assert!(tree.contains("Position A, Mic. Typing -34.0 dB") && tree.contains("Position A, Studio. Typing -54.0 dB"));
+    assert!(tree.contains("15 dB above typing"));
+    assert!(tree.contains("test speakers here first"));
+    click(cx, "desk-source-1");
+    assert!(labels(cx).contains("Play some speech"));
+    assert!(!on_screen(cx, "desk-plot") && !on_screen(cx, "desk-move"));
+    desk_sound(&app, cx, 0.04);
+    assert!(labels(cx).contains("Speakers -28.0 dB"));
+    assert!(!labels(cx).contains("here first"));
+    click(cx, "desk-move");
+    assert!(labels(cx).contains("Move the boom"));
+    click(cx, "desk-start");
+    feed(&app, cx, Instant::now(), 1..=161, 0.16, |v| [v, v]);
+    assert!(labels(cx).contains("Replay the same clip"));
+    desk_sound(&app, cx, 0.02);
+    let tree = labels(cx);
+    assert!(
+        tree.contains("B improved the voice gap by 6 dB") && tree.contains("Position B, Studio. Speakers -54.0 dB")
+    );
+    assert!(tree.contains("speaker sound was 6 dB quieter") && tree.contains("test typing at B too"));
+    assert_readable_label(cx, "After Studio, B’s voice gap was 6 dB larger");
+    click(cx, "desk-source-0");
+    assert!(!labels(cx).contains("Position B, Studio."));
+    desk_sound(&app, cx, 0.02);
+    assert!(labels(cx).contains("within 2 dB"));
+    desk_sound(&app, cx, 0.01);
+    assert!(labels(cx).contains("B for both typing and speakers"));
+    assert!(!labels(cx).contains("at B too"));
+    desk_sound(&app, cx, 0.04);
+    assert!(labels(cx).contains("A for typing, B for speakers"));
+    assert_readable_label(cx, "After Studio, A’s voice gap was 6 dB larger");
+    click(cx, "desk-source-1");
+    assert!(labels(cx).contains("A for typing, B for speakers"));
+    desk_sound(&app, cx, 0.08);
+    assert!(labels(cx).contains("A for both typing and speakers"));
+    // A five-decibel change in the processed column can be meter timing alone.
+    desk_sound_with_studio(&app, cx, 0.02, 0.112);
+    assert_readable_label(cx, "Too close to call");
+    assert!(!labels(cx).contains("dB larger"));
+    desk_sound_with_studio(&app, cx, 0.02, 1.);
+    assert_readable_label(cx, "After Studio, A’s voice gap was 14 dB larger");
+    desk_sound_with_studio(&app, cx, 0.02, 0.);
+    assert_readable_label(cx, "the Studio gap is a minimum");
+    let tree = labels(cx);
+    assert!(tree.contains("voice gap ≥ 47 dB") && !tree.contains("dB larger"));
+    desk_sound(&app, cx, 0.001);
+    assert!(labels(cx).contains("previous result is still shown"));
+    click(cx, "desk-back");
+    assert!(!labels(cx).contains("Position B"));
+    click(cx, "desk-close");
+    assert!(on_screen(cx, "desk-open") && !on_screen(cx, "desk-test"));
+    assert_eq!(requests(&sent), []);
+    assert!(sent.gain.try_iter().next().is_none());
+    app.read_with(cx, |app, _| assert_eq!(app.state, state));
+}
+
+#[gpui::test]
+fn desk_test_can_compare_clear_mic_readings_when_studio_has_a_problem(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    cx.simulate_accessibility_activation();
+    let mut state = idle(&app, cx);
+    state.studio.on = true;
+    state.studio.clean.on = true;
+    tell(&app, cx, Event::State(state));
+    past(&app, cx);
+    click(cx, "desk-open");
+    click(cx, "desk-start");
+    feed(&app, cx, Instant::now(), 1..=161, 0.04, |v| [v, v]);
+    assert!(on_screen(cx, "desk-start") && !on_screen(cx, "desk-measure"));
+    click(cx, "desk-start");
+    feed(&app, cx, Instant::now(), 1..=161, 0.16, |v| [v, v]);
+    desk_sound(&app, cx, 0.04);
+    click(cx, "desk-move");
+    for (factor, floor, warning) in [
+        (4., 0., "Loud after Studio at B"),
+        (0.1, 0., "Quiet after Studio at B"),
+        (1., 0.06, "Room too loud after Studio at B"),
+    ] {
+        click(cx, "desk-start");
+        feed(&app, cx, Instant::now(), 1..=161, 0.16, |v| {
+            [v, (v * factor).max(floor)]
+        });
+        assert_readable_label(cx, warning);
+        desk_sound(&app, cx, 0.02);
+        assert_readable_label(cx, warning);
+        let tree = labels(cx);
+        assert!(tree.contains("B improved the voice gap by 6 dB") && tree.contains("Position A, Studio."));
+        assert!(tree.contains("Position B, Mic.") && !tree.contains("Position B, Studio."));
+        assert!(!tree.contains("dB larger") && !tree.contains("unavailable"));
+        click(cx, "desk-move");
+    }
+    assert_eq!(requests(&sent), []);
+    assert!(sent.gain.try_iter().next().is_none());
+}
+
+#[gpui::test]
+fn desk_test_drops_both_positions_on_an_interruption(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Calls);
+    cx.simulate_accessibility_activation();
+    let state = idle(&app, cx);
+    let pending = State {
+        call_activity: CallActivity::Pending,
+        ..state.clone()
+    };
+    tell(&app, cx, Event::State(pending.clone()));
+    past(&app, cx);
+    click(cx, "desk-open");
+    assert!(!on_screen(cx, "desk-start") && labels(cx).contains("A call may be using the mic"));
+    tell(&app, cx, Event::State(state.clone()));
+    click(cx, "desk-start");
+    readings(&app, cx, Instant::now(), 1..=161);
+    desk_sound(&app, cx, 0.02);
+    click(cx, "desk-move");
+    click(cx, "desk-start");
+    readings(&app, cx, Instant::now(), 1..=161);
+    click(cx, "desk-measure");
+    tell(&app, cx, Event::State(pending));
+    assert!(!on_screen(cx, "desk-progress") && !on_screen(cx, "desk-start"));
+    tell(&app, cx, Event::State(state.clone()));
+    assert!(on_screen(cx, "desk-start") && !on_screen(cx, "desk-plot") && !on_screen(cx, "desk-back"));
+    click(cx, "desk-start");
+    readings(&app, cx, Instant::now(), 1..=161);
+    desk_sound(&app, cx, 0.02);
+    app.update(cx, |app, cx| app.receive(Update::Gain(Some(31.)), cx));
+    cx.run_until_parked();
+    assert!(!on_screen(cx, "desk-plot") && labels(cx).contains("gain changed"));
+    click(cx, "desk-start");
+    readings(&app, cx, Instant::now(), 1..=161);
+    click(cx, "desk-measure");
+    let mut changed = state;
+    changed.studio.on = true;
+    changed.studio.clean.on = true;
+    tell(&app, cx, Event::State(changed));
+    assert!(on_screen(cx, "desk-start") && !on_screen(cx, "desk-progress"));
+    assert!(labels(cx).contains("Studio changed"));
+    tell(&app, cx, Event::Call(Some(Call::default())));
+    assert!(!on_screen(cx, "desk-test"));
+    assert_eq!(requests(&sent), []);
+}
+
+#[gpui::test]
+fn desk_test_opens_from_find_and_keeps_the_comparison_visible(cx: &mut TestAppContext) {
+    let (app, sent, cx) = open(cx, OLD, Page::Mixer);
+    let mut state = idle(&app, cx);
+    state.studio.on = true;
+    state.studio.clean.on = true;
+    state.calls.preset = Some("A long work meetings sound 🎧 ".repeat(6));
+    tell(&app, cx, Event::State(state));
+    cx.simulate_keystrokes("ctrl-k");
+    cx.simulate_input("desk test");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(on_screen(cx, "desk-start") && !on_screen(cx, "level-room"));
+    assert!(on_screen(cx, "desk-placement"));
+    cx.simulate_resize(size(px(1100.), px(650.)));
+    let selector = cx.debug_bounds("call-sound").unwrap();
+    assert!(
+        selector.bottom() <= px(634.),
+        "clipped preset in empty history: {selector:?}"
+    );
+    click(cx, "desk-start");
+    feed(&app, cx, Instant::now(), 1..=161, 0.16, |v| [v, v]);
+    desk_sound(&app, cx, 0.02);
+    click(cx, "desk-move");
+    click(cx, "desk-start");
+    feed(&app, cx, Instant::now(), 1..=161, 0.16, |v| [v, v]);
+    desk_sound(&app, cx, 0.01);
+    for history in [false, true] {
+        if history {
+            past(&app, cx);
+        }
+        for (width, height) in [
+            (760., 540.),
+            (1100., 650.),
+            (1280., 800.),
+            (1896., 1000.),
+            (2196., 1648.),
+            (3052., 1648.),
+        ] {
+            cx.simulate_resize(size(px(width), px(height)));
+            for id in [
+                "desk-measure",
+                "desk-result",
+                "desk-plot",
+                "desk-back",
+                "desk-move",
+                "desk-close",
+                "level-preset",
+                "level-scope",
+            ] {
+                let bounds = cx.debug_bounds(id).expect(id);
+                assert!(
+                    bounds.top() >= px(0.)
+                        && bounds.bottom() <= px(height)
+                        && bounds.left() >= px(0.)
+                        && bounds.right() <= px(width),
+                    "{id} at {width} by {height}: {bounds:?}"
+                );
+            }
+        }
+    }
+    assert!(requests(&sent).iter().all(|r| matches!(
+        r,
+        Request::ListCalls | Request::ListRecordings | Request::Spectrum(_) | Request::FindSaid(_)
+    )));
+}

@@ -162,7 +162,7 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
     let mut main = page::stack().when(!small, |s| s.gap(px(16.)));
     // A low window has this in one line above the list instead.
     if !empty && app.level_check.is_some() {
-        main = main.child(call_check::render(app, cx));
+        main = main.child(call_check::render(app, window, cx));
     } else if app.call.is_none() && !empty && (small || !header::low(window)) {
         main = main.child(ready(app, small, cx));
     }
@@ -220,9 +220,9 @@ pub fn render(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
         // A line of settings that goes across a large window has its button far from its name.
         Shown::Nothing if width == Width::Large => {
             let half = |part: Div| part.flex_1().min_w_0().max_w(px(800.));
-            main = main.child(div().flex().items_start().gap(px(16.)).child(half(idle(app, cx))).children(setup.take().map(half)));
+            main = main.child(div().flex().items_start().gap(px(16.)).child(half(idle(app, window, cx))).children(setup.take().map(half)));
         }
-        Shown::Nothing => main = main.child(idle(app, cx)).children(setup.take()),
+        Shown::Nothing => main = main.child(idle(app, window, cx)).children(setup.take()),
     }
     if small {
         // Reviewing a preset from the check should show its selector immediately,
@@ -377,13 +377,17 @@ fn retry(cx: &mut Context<MicApp>) -> Stateful<Div> {
     })
 }
 
-fn idle(app: &MicApp, cx: &mut Context<MicApp>) -> Div {
+fn idle(app: &MicApp, window: &Window, cx: &mut Context<MicApp>) -> Div {
+    let check = page::stack().flex_none().child(call_check::render(app, window, cx));
+    // Keep the preset selector immediately below a check in a short window.
+    if app.level_check.is_some() {
+        return check;
+    }
     let (heading, tint) = call_check::status(app);
-    page::stack().flex_none().child(call_check::render(app, cx))
-        .child(panel().flex_none()
-            .child(title(heading, 21.).id("call-status").role(Role::Status).aria_label(heading).text_color(tint))
-            .child(note(waits(app)))
-            .child(note("During a call you’ll see who talks and for how long. No call audio is saved unless you choose Take notes.")))
+    check.child(panel().flex_none()
+        .child(title(heading, 21.).id("call-status").role(Role::Status).aria_label(heading).text_color(tint))
+        .child(note(waits(app)))
+        .child(note("During a call you’ll see who talks and for how long. No call audio is saved unless you choose Take notes.")))
 }
 
 /// The same instant in the header and on the call. A turn can include a breath or an interruption.
