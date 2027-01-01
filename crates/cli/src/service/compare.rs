@@ -1,7 +1,8 @@
 //! One take of the voice through several sounds: make it, work the sounds out, and play them.
 use super::{Service, tune::For};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use std::{
+    io::Read,
     path::PathBuf,
     sync::{Arc, mpsc::{Receiver, channel}},
     thread,
@@ -22,15 +23,35 @@ fn file() -> Result<PathBuf> {
 }
 
 fn load() -> Result<Option<(Vec<f32>, u64)>> {
-    let file = file()?;
-    if !file.exists() {
-        return Ok(None);
-    }
+    let path = file()?;
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+    };
+    // A replacement during loading must not give one take another take's date.
     let at = file.metadata()?.modified()?.duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
-    let bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
-    let sound = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect::<Vec<_>>();
-    ensure!(sound.iter().all(|s| s.is_finite()), "{} is damaged", file.display());
-    Ok((!sound.is_empty()).then_some((sound, at)))
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).with_context(|| format!("read {}", path.display()))?;
+    let sound = saved_take(&bytes).map_err(|why| anyhow::anyhow!("Could not use the saved take. {why} Record a new take."))?;
+    Ok(Some((sound, at)))
+}
+
+fn saved_take(bytes: &[u8]) -> Result<Vec<f32>, &'static str> {
+    let (samples, tail) = bytes.as_chunks::<4>();
+    if !tail.is_empty() {
+        return Err("It ends partway through a sample.");
+    }
+    if samples.is_empty() {
+        return Err("It is empty.");
+    }
+    let sound: Vec<_> = samples.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    if !sound.iter().all(|s| s.is_finite()) {
+        return Err("It contains damaged samples.");
+    }
+    // Apply the same silence and duration checks as a fresh take, keeping its original timing.
+    compare::trim(&sound)?;
+    Ok(sound)
 }
 
 fn save(sound: &[f32]) -> Result<()> {
@@ -231,5 +252,46 @@ impl Service {
             self.play_wanted();
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::saved_take;
+    use xdm100_audio::dsp::SAMPLE_RATE;
+
+    fn fixture() -> Vec<u8> {
+        0.25f32.to_le_bytes().repeat((1.5 * SAMPLE_RATE) as usize)
+    }
+
+    #[test]
+    fn saved_take_rejects_partial_samples_even_after_a_full_take() {
+        let mut bytes = fixture();
+        for _ in 1..4 {
+            bytes.push(0);
+            assert!(saved_take(&bytes).unwrap_err().contains("partway"));
+        }
+    }
+
+    #[test]
+    fn saved_take_rejects_empty_short_silent_and_damaged_audio() {
+        let mut bytes = fixture();
+        assert!(saved_take(&[]).unwrap_err().contains("empty"));
+        assert!(saved_take(&bytes[4..]).unwrap_err().contains("too short"));
+        assert!(saved_take(&vec![0; bytes.len()]).unwrap_err().contains("No words"));
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            bytes[..4].copy_from_slice(&value.to_le_bytes());
+            assert!(saved_take(&bytes).unwrap_err().contains("damaged"));
+        }
+    }
+
+    #[test]
+    fn saved_take_preserves_samples_and_timing() {
+        let mut bytes = fixture();
+        bytes[..4].copy_from_slice(&(-0.5f32).to_le_bytes());
+        assert_eq!(saved_take(&bytes).unwrap()[0], -0.5);
+        bytes.extend(vec![0; SAMPLE_RATE as usize * 4]);
+        let restored: Vec<_> = saved_take(&bytes).unwrap().into_iter().flat_map(f32::to_le_bytes).collect();
+        assert_eq!(restored, bytes);
     }
 }
